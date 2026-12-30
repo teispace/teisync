@@ -533,3 +533,33 @@ async fn a_live_bucket_is_read_a_few_pages_at_a_time() {
     assert_eq!(answers, [(4, true), (2, false)]);
     w.close();
 }
+
+/// What a pull reads fits what it reserves, also where the log it asks for is gone and records come instead: every page
+/// holds `pull_bytes`, or one record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pull_behind_the_log_reads_no_more_than_it_reserves() {
+    const NOTES: &str = "version = 1\n[collections.note]\nid = 1\n\
+                         fields = { title = { tag = 1, type = \"text\" }, body = { tag = 2, type = \"text\" } }\n";
+    let mut w = World::empty(NOTES, Config::default()).await;
+    for _ in 0..12 {
+        w.note("n", BODY / 2).await;
+    }
+    w.server.store().prune(w.tenant, w.space, Seq(13)).await.unwrap();
+    let session = w.session().await;
+    let mut ask = Outgoing::Pull { space: w.space, after: Seq::ZERO };
+    let mut got = Vec::new();
+    loop {
+        let room = w.server.room_for(&ask).unwrap();
+        let page = w.server.handle(&session, ask).await.unwrap().0;
+        let [Incoming::Snapshot { upto, next, records, more, .. }] = &page[..] else { panic!("{page:?}") };
+        let bytes: usize = records.iter().map(|r| postcard::to_stdvec(r).unwrap().len()).sum();
+        assert!(3 * bytes as u64 <= room, "{bytes} bytes read in {room}");
+        got.extend(records.iter().map(|r| r.id));
+        if !more {
+            break;
+        }
+        ask = Outgoing::PullSnapshot { space: w.space, upto: *upto, after: *next };
+    }
+    assert_eq!(got, w.notes);
+    w.close();
+}

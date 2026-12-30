@@ -113,14 +113,13 @@ type Raw = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<
 
 /// A raw device: connects and says hello, nothing else.
 async fn raw(f: &Fixture) -> (Raw, ClientCodec) {
+    raw_as(f, DeviceId::new_random()).await
+}
+
+async fn raw_as(f: &Fixture, device: DeviceId) -> (Raw, ClientCodec) {
     let (mut ws, _) = tokio_tungstenite::connect_async(&f.url).await.unwrap();
     let mut codec = ClientCodec::new(f.token.clone(), "test/1");
-    send(
-        &mut ws,
-        &mut codec,
-        Outgoing::Hello { device: DeviceId::new_random(), schema: 1, cursors: Vec::new(), account: None },
-    )
-    .await;
+    send(&mut ws, &mut codec, Outgoing::Hello { device, schema: 1, cursors: Vec::new(), account: None }).await;
     (ws, codec)
 }
 
@@ -288,6 +287,16 @@ async fn held(f: &Fixture) -> u64 {
     f.gw.server.reads().held()
 }
 
+/// The next error, which names a time to come back: 5 to 15 s.
+async fn refusal(ws: &mut Raw, codec: &mut ClientCodec) -> (ErrorKind, Option<About>) {
+    loop {
+        if let Incoming::Error { kind, about, retry_after_ms, .. } = next(ws, codec).await.unwrap() {
+            assert!((5_000..15_000).contains(&retry_after_ms), "{retry_after_ms}");
+            return (kind, about);
+        }
+    }
+}
+
 /// With its account's memory for reads taken, a device's requests are refused with a time to come back, about the pull
 /// or the connection; a live update it can't be sent closes the connection. With memory free, all is as ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -310,12 +319,6 @@ async fn a_read_with_no_memory_free_is_told_when_to_come_back() {
         have_filter: Vec::new(),
         positions: Vec::new(),
     };
-    let refusal = async |ws: &mut Raw, codec: &mut ClientCodec| loop {
-        if let Incoming::Error { kind, about, retry_after_ms, .. } = next(ws, codec).await.unwrap() {
-            return (kind, about, retry_after_ms);
-        }
-    };
-
     let (mut ws, mut codec) = raw(&f).await;
     send(&mut ws, &mut codec, subscribe(1)).await;
     assert!(matches!(answer(&mut ws, &mut codec).await, Incoming::Window { .. }));
@@ -323,9 +326,9 @@ async fn a_read_with_no_memory_free_is_told_when_to_come_back() {
 
     let taken = take().await;
     send(&mut ws, &mut codec, Outgoing::Pull { space: f.space, after: Seq::ZERO }).await;
-    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, Some(About::Pull(f.space)), 5000));
+    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, Some(About::Pull(f.space))));
     send(&mut ws, &mut codec, subscribe(2)).await;
-    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, None, 5000));
+    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, None));
     drop(taken);
     send(&mut ws, &mut codec, subscribe(2)).await;
     assert!(matches!(answer(&mut ws, &mut codec).await, Incoming::Window { id: 2, .. }));
@@ -333,16 +336,75 @@ async fn a_read_with_no_memory_free_is_told_when_to_come_back() {
     // The window it follows is published again, and there is no memory to read it.
     let taken = take().await;
     f.gw.publish_window(f.tenant, "feed", "", f.space, &[key]).await.unwrap();
-    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, None, 5000));
+    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, None));
     while next(&mut ws, &mut codec).await.is_some() {}
 
     // A new connection gets its welcome, is refused its catch-up, and closes too.
     let (mut ws, mut codec) = raw(&f).await;
     assert!(matches!(next(&mut ws, &mut codec).await, Some(Incoming::Welcome { .. })));
-    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, None, 5000));
+    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, None));
     assert_eq!(next(&mut ws, &mut codec).await, None);
     drop(taken);
     assert_eq!(held(&f).await, 0);
+}
+
+/// A device whose catch-up waits for memory: its account's is all taken, by the room returned.
+async fn waiting(f: &Fixture, device: DeviceId) -> (Raw, ClientCodec, teisync_server_core::ReadRoom) {
+    notes(f, 1..3, 10).await;
+    let account = ReadBy::Account(f.tenant, account_id(f.tenant, ISS, "rider-1"));
+    let taken = f.gw.server.reads().reserve(account, u64::MAX).await.unwrap();
+    let (mut ws, mut codec) = raw_as(f, device).await;
+    assert!(matches!(next(&mut ws, &mut codec).await, Some(Incoming::Welcome { .. })));
+    (ws, codec, taken)
+}
+
+/// A device removed while its catch-up is on the way gets no more of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_removed_during_its_catch_up_gets_no_more_of_it() {
+    let f = fixture(Bounds::default()).await;
+    let device = DeviceId::new_random();
+    let account = account_id(f.tenant, ISS, "rider-1");
+    let store = f.gw.server.store();
+    store.device_register(f.tenant, account, [1; 32], device, [2; 32], Vec::new(), 1, Vec::new()).await.unwrap();
+    let (mut ws, mut codec, taken) = waiting(&f, device).await;
+    store.device_revoke(f.tenant, account, device, 2, Vec::new()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    drop(taken);
+    let next = next(&mut ws, &mut codec).await;
+    assert!(matches!(next, Some(Incoming::DeviceRevoked { .. })), "{next:?}");
+}
+
+/// A server that shuts down says so to a device whose catch-up waits, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_catch_up_that_waits_ends_when_the_server_shuts_down() {
+    let f = fixture(Bounds::default()).await;
+    let (mut ws, mut codec, _taken) = waiting(&f, DeviceId::new_random()).await;
+    f.gw.drain.start();
+    let next = next(&mut ws, &mut codec).await;
+    assert!(matches!(next, Some(Incoming::Error { kind: ErrorKind::Retry, .. })), "{next:?}");
+}
+
+/// A page of the catch-up that can't be read ends the connection with a time to come back: the device has its `Welcome`
+/// already, so its own waits start from the shortest each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_catch_up_that_fails_says_when_to_come_back() {
+    use teisync_storage::{BatchEntry, CommitBatch, NewChange, SpaceWrite as _};
+    let f = fixture(Bounds::default()).await;
+    let broken = NewChange {
+        change_id: teisync_foundation::ChangeId::new_random(),
+        device_id: DeviceId::new_random(),
+        device_seq: teisync_foundation::DeviceSeq(1),
+        hlc: teisync_foundation::Hlc::new(1, 0),
+        body: vec![0xff; 9],
+        series: None,
+        kv: None,
+        months: Vec::new(),
+    };
+    let write = f.gw.server.store().begin_write(f.tenant, f.space).await.unwrap();
+    write.commit(CommitBatch { entries: vec![BatchEntry::Accept(broken)], ..CommitBatch::default() }).await.unwrap();
+    let (mut ws, mut codec) = raw(&f).await;
+    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Corrupt, None));
+    assert_eq!(next(&mut ws, &mut codec).await, None);
 }
 
 /// One change with notes numbered `ns`, each with a body of `bytes`.

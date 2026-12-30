@@ -149,7 +149,7 @@ impl<S: SyncStore> Export<S> {
                     self.phase = Phase::End;
                     return Ok(Some(out));
                 };
-                let page = self.store.snapshot_page(t, s, coll, after, PAGE).await?;
+                let page = self.store.snapshot_page(t, s, coll, after, Limit::page(PAGE)).await?;
                 for r in &page.records {
                     line(
                         &mut out,
@@ -288,7 +288,7 @@ mod tests {
         let batch = CommitBatch { entries: vec![BatchEntry::Accept(change(5, key(2)))], ..CommitBatch::default() };
         store.begin_write(t, s).await.unwrap().commit(batch).await.unwrap();
         let mut export = Export {
-            reads: ReadBudget::new(teisync_server_core::ReadLimits::default()),
+            reads: ReadBudget::new(teisync_server_core::ReadLimits::default(), 0),
             store: store.clone(),
             tenant: t,
             space: info,

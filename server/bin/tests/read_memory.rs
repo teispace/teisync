@@ -126,8 +126,10 @@ async fn slow_readers_fill_their_accounts_share_and_nobody_elses() {
     let auth = format!("Bearer {}", token(&greedy));
     let (status, head, body) = common::http_full(&addr, "GET", &path, &[("Authorization", &auth)], "").await;
     assert_eq!(status, 429, "{body}");
-    assert!(head.to_ascii_lowercase().contains("retry-after: 5"), "{head}");
-    assert!(body.contains(r#""kind":"quota""#) && body.contains(r#""retry_after_ms":5000"#), "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let ms = body["retry_after_ms"].as_u64().unwrap();
+    assert!(body["kind"] == "quota" && (5_000..15_000).contains(&ms), "{body}");
+    assert!(head.to_ascii_lowercase().contains(&format!("retry-after: {}", ms.div_ceil(1000))), "{head}");
 
     // Once they are gone the account reads again, and nothing stays held.
     drop(readers);

@@ -11,8 +11,14 @@
 //! reserves nothing.
 //!
 //! **Order.** A read that finds no room waits, at most [`ReadLimits::wait`], and is then refused ([`ReadsFull`]:
-//! retryable). An account's reads go in the order they came. Accounts take turns, one read each, and a read that waits
-//! for the node's bytes is never passed by a smaller one, so every read gets its turn.
+//! retryable). An account's reads go in the order they came. Accounts take turns, one read each: an account goes to the
+//! back of the line when its read got room or gave up. So a read's account comes to the front before the read's wait
+//! ends, whatever the others ask for, unless the account's own reads hold its share. At the front it gets the bytes as
+//! they come back, passed by none of its size; when too few come back in the time left, it is refused.
+//!
+//! **Small reads.** The pages a sync connection reads (changes, key events, a snapshot's records) have a line of their
+//! own, and an eighth of the accounts' bytes that larger reads never take: a device catches up while windows and pages of
+//! the read API fill the rest. While a large read waits, small ones keep to that part, so neither holds the other up.
 //!
 //! **No deadlock.** A read reserves once, before its first query, for the most it will hold: nothing waits for room
 //! while it holds some that ends only after it, nor while it holds a database connection.
@@ -40,8 +46,23 @@ pub const WINDOW_ROOM: u64 = 2 * teisync_proto::MAX_FRAME_BYTES as u64;
 /// The node's bytes are split in this many parts; one is the app's backend's.
 const BACKEND_PART: u64 = 4;
 
-/// How long a refused read is asked to stay away, in milliseconds. It has waited [`ReadLimits::wait`] already.
-const RETRY_AFTER_MS: u64 = 5000;
+/// The accounts' bytes are split in this many parts; one is for small reads only.
+const SMALL_PART: u64 = 8;
+
+/// The shortest and longest a refused read is asked to stay away, in milliseconds (it has waited [`ReadLimits::wait`]
+/// already): spread, so those refused together don't come back together.
+const RETRY_AFTER_MS: (u64, u64) = (5_000, 15_000);
+
+/// A wait between `lo` and `hi` milliseconds, picked at random.
+pub fn spread_ms((lo, hi): (u64, u64)) -> u64 {
+    let random = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), lo);
+    lo + random % hi.saturating_sub(lo).max(1)
+}
+
+/// How long to ask a device to stay away whose reads could not be done now: 5 to 15 s.
+pub fn retry_after_ms() -> u64 {
+    spread_ms(RETRY_AFTER_MS)
+}
 
 /// How much a node holds for reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +112,7 @@ pub enum ReadBy {
 pub struct ReadsFull {
     /// Whose bytes were taken: `account` (its own reads hold its share), `node` (all accounts together) or `backend`.
     pub scope: &'static str,
-    /// How long to stay away, in milliseconds.
+    /// How long to stay away, in milliseconds: 5 to 15 s, at random.
     pub retry_after_ms: u64,
 }
 
@@ -111,33 +132,47 @@ pub struct ReadBudget(Arc<Shared>);
 
 struct Shared {
     limits: ReadLimits,
+    /// A read of at most this many bytes is a small one.
+    small: u64,
     accounts: Mutex<Pool>,
     backend: Mutex<Pool>,
     observer: OnceLock<Arc<dyn ReadObserver>>,
 }
 
+/// The two lines reads wait in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Size {
+    Small,
+    Large,
+}
+
 /// Bytes that several readers share.
 struct Pool {
     name: &'static str,
-    /// The bytes there are, and the most one reader holds.
+    /// The bytes there are, those of them only small reads take, and the most one reader holds.
     bytes: u64,
+    slice: u64,
     share: u64,
-    held: u64,
+    /// What small and large reads hold.
+    small: u64,
+    large: u64,
     /// Readers that hold bytes or wait for some.
     readers: HashMap<ReadBy, Reading>,
-    /// Readers whose next read fits their share, in turn.
-    turns: VecDeque<ReadBy>,
+    /// Readers whose next read fits their share, in turn: those whose next read is small, and the others.
+    small_turns: VecDeque<ReadBy>,
+    large_turns: VecDeque<ReadBy>,
 }
 
 #[derive(Default)]
 struct Reading {
     held: u64,
     waiting: VecDeque<Waiting>,
-    /// Whether it is in [`Pool::turns`].
-    in_turn: bool,
+    /// The line it is in, if any.
+    in_turn: Option<Size>,
 }
 
 struct Waiting {
+    size: Size,
     bytes: u64,
     room: oneshot::Sender<ReadRoom>,
 }
@@ -151,64 +186,122 @@ const fn fits(held: u64, bytes: u64, limit: u64) -> bool {
 }
 
 impl Pool {
-    fn new(name: &'static str, bytes: u64, share: u64) -> Mutex<Self> {
-        Mutex::new(Self { name, bytes, share, held: 0, readers: HashMap::new(), turns: VecDeque::new() })
+    fn new(name: &'static str, bytes: u64, slice: u64, share: u64) -> Mutex<Self> {
+        Mutex::new(Self {
+            name,
+            bytes,
+            slice,
+            share,
+            small: 0,
+            large: 0,
+            readers: HashMap::new(),
+            small_turns: VecDeque::new(),
+            large_turns: VecDeque::new(),
+        })
+    }
+
+    const fn held(&self) -> u64 {
+        self.small.saturating_add(self.large)
+    }
+
+    const fn turns(&mut self, size: Size) -> &mut VecDeque<ReadBy> {
+        match size {
+            Size::Small => &mut self.small_turns,
+            Size::Large => &mut self.large_turns,
+        }
+    }
+
+    /// Whether there is room for a read of `size`, at the front of its line.
+    fn has(&self, size: Size, bytes: u64) -> bool {
+        let part = match size {
+            Size::Large => fits(self.large, bytes, self.bytes - self.slice),
+            Size::Small => self.large_turns.is_empty() || fits(self.small, bytes, self.slice),
+        };
+        part && fits(self.held(), bytes, self.bytes)
+    }
+
+    /// `by` holds `now` in place of `before` of its bytes.
+    fn change(&mut self, by: ReadBy, size: Size, before: u64, now: u64) {
+        let held = match size {
+            Size::Small => &mut self.small,
+            Size::Large => &mut self.large,
+        };
+        *held = held.saturating_sub(before).saturating_add(now);
+        let r = self.readers.entry(by).or_default();
+        r.held = r.held.saturating_sub(before).saturating_add(now);
     }
 
     /// Takes `bytes` for `by` when nobody waits before it and they fit.
-    fn take(&mut self, by: ReadBy, bytes: u64) -> bool {
+    fn take(&mut self, by: ReadBy, size: Size, bytes: u64) -> bool {
         let (held, waiting) = self.readers.get(&by).map_or((0, false), |r| (r.held, !r.waiting.is_empty()));
-        let free = self.turns.is_empty() && !waiting;
-        let ok = free && fits(held, bytes, self.share) && fits(self.held, bytes, self.bytes);
+        let ok = !waiting && self.turns(size).is_empty() && fits(held, bytes, self.share) && self.has(size, bytes);
         if ok {
-            self.held += bytes;
-            self.readers.entry(by).or_default().held += bytes;
+            self.change(by, size, 0, bytes);
         }
         ok
     }
 
-    /// Gives `by` a turn when its next read fits its share, and forgets it when it neither holds nor waits.
+    /// Gives `by` a turn when its next read fits its share, and forgets it when it neither holds nor waits. When the
+    /// read whose turn it was gave up, the next one starts at the back.
     fn turn(&mut self, by: ReadBy) {
         let Some(r) = self.readers.get_mut(&by) else { return };
+        let gone = r.waiting.front().is_none_or(|w| w.room.is_closed());
+        let left = if gone { r.in_turn.take() } else { None };
         r.waiting.retain(|w| !w.room.is_closed());
-        match r.waiting.front() {
-            Some(w) if !r.in_turn && fits(r.held, w.bytes, self.share) => {
-                r.in_turn = true;
-                self.turns.push_back(by);
-            }
-            None if r.held == 0 && !r.in_turn => {
-                self.readers.remove(&by);
-            }
-            _ => {}
+        let next = match r.waiting.front() {
+            Some(w) if r.in_turn.is_none() && fits(r.held, w.bytes, self.share) => Some(w.size),
+            _ => None,
+        };
+        r.in_turn = r.in_turn.or(next);
+        let idle = r.held == 0 && r.waiting.is_empty();
+        if let Some(size) = left {
+            self.turns(size).retain(|b| *b != by);
+        }
+        if let Some(size) = next {
+            self.turns(size).push_back(by);
+        }
+        if idle {
+            self.readers.remove(&by);
         }
     }
 
-    /// Gives room to the reads whose turn it is, until the next one doesn't fit.
+    /// Gives room to the reads whose turn it is, in each line until the next one doesn't fit.
     fn grant(&mut self) -> Vec<Granted> {
         let mut out = Vec::new();
-        while let Some(&by) = self.turns.front() {
-            let Some(r) = self.readers.get_mut(&by) else {
-                self.turns.pop_front();
-                continue;
+        // A read that got room may put its account's next one in the other line, or free that line to take more.
+        while self.grant_line(Size::Large, &mut out) | self.grant_line(Size::Small, &mut out) {}
+        out
+    }
+
+    /// [`Pool::grant`] for one line; whether anything moved in it.
+    fn grant_line(&mut self, size: Size, out: &mut Vec<Granted>) -> bool {
+        let mut moved = false;
+        while let Some(&by) = self.turns(size).front() {
+            let next = self.readers.get(&by).and_then(|r| {
+                r.waiting.front().filter(|w| !w.room.is_closed()).map(|w| (w.bytes, fits(r.held, w.bytes, self.share)))
+            });
+            let given = match next {
+                Some((bytes, true)) if !self.has(size, bytes) => break,
+                Some((bytes, true)) => Some(bytes),
+                // It gave up, or its account's share filled meanwhile.
+                _ => None,
             };
-            r.waiting.retain(|w| !w.room.is_closed());
-            if let Some(w) = r.waiting.front()
-                && fits(r.held, w.bytes, self.share)
-            {
-                if !fits(self.held, w.bytes, self.bytes) {
-                    break;
-                }
-                if let Some(w) = r.waiting.pop_front() {
-                    self.held += w.bytes;
-                    r.held += w.bytes;
+            moved = true;
+            self.turns(size).pop_front();
+            if let Some(r) = self.readers.get_mut(&by) {
+                r.in_turn = None;
+                if given.is_some()
+                    && let Some(w) = r.waiting.pop_front()
+                {
                     out.push((by, w));
                 }
             }
-            r.in_turn = false;
-            self.turns.pop_front();
+            if let Some(bytes) = given {
+                self.change(by, size, 0, bytes);
+            }
             self.turn(by);
         }
-        out
+        moved
     }
 }
 
@@ -229,13 +322,13 @@ impl Shared {
             pool.turn(by);
             let granted = pool.grant();
             if let Some(o) = self.observer.get() {
-                o.held(pool.name, pool.held);
+                o.held(pool.name, pool.held());
             }
             (out, granted)
         };
         for (by, w) in granted {
             // One that gave up meanwhile drops its room here, with the pool unlocked.
-            let _ = w.room.send(ReadRoom { shared: self.clone(), by, bytes: w.bytes });
+            let _ = w.room.send(ReadRoom { shared: self.clone(), by, size: w.size, bytes: w.bytes });
         }
         out
     }
@@ -248,14 +341,16 @@ impl fmt::Debug for ReadBudget {
 }
 
 impl ReadBudget {
-    /// A budget of `limits`.
-    pub fn new(limits: ReadLimits) -> Self {
+    /// A budget of `limits`, in which an account's reads of at most `small` bytes are small ones (see the module docs).
+    pub fn new(limits: ReadLimits, small: u64) -> Self {
         let backend = limits.backend_bytes();
         let accounts = limits.node_bytes.saturating_sub(backend);
+        let slice = if small == 0 { 0 } else { accounts / SMALL_PART };
         Self(Arc::new(Shared {
             limits,
-            accounts: Pool::new("accounts", accounts, limits.account_bytes.min(accounts)),
-            backend: Pool::new("backend", backend, backend),
+            small,
+            accounts: Pool::new("accounts", accounts, slice, limits.account_bytes.min(accounts)),
+            backend: Pool::new("backend", backend, 0, backend),
             observer: OnceLock::new(),
         }))
     }
@@ -267,8 +362,8 @@ impl ReadBudget {
 
     /// The bytes held now, for accounts and the app's backend.
     pub fn held(&self) -> u64 {
-        let backend = self.0.pool(ReadBy::Backend).held;
-        self.0.accounts.lock().unwrap_or_else(PoisonError::into_inner).held + backend
+        let backend = self.0.pool(ReadBy::Backend).held();
+        self.0.accounts.lock().unwrap_or_else(PoisonError::into_inner).held() + backend
     }
 
     /// Room for a read of `by` that holds at most `bytes` at once; waits for it in turn, at most
@@ -279,22 +374,26 @@ impl ReadBudget {
 
     /// [`ReadBudget::reserve`] with a wait of its own (an export, which is under way and can't be refused).
     pub async fn reserve_within(&self, by: ReadBy, bytes: u64, wait: Duration) -> Result<ReadRoom, ReadsFull> {
+        let size = match by {
+            ReadBy::Account(..) if bytes <= self.0.small => Size::Small,
+            _ => Size::Large,
+        };
         let (bytes, now) = {
             let mut pool = self.0.pool(by);
             let bytes = bytes.min(pool.share);
-            let now = pool.take(by, bytes);
+            let now = pool.take(by, size, bytes);
             if let Some(o) = self.0.observer.get().filter(|_| now) {
-                o.held(pool.name, pool.held);
+                o.held(pool.name, pool.held());
             }
             (bytes, now)
         };
         if now {
-            return Ok(ReadRoom { shared: self.0.clone(), by, bytes });
+            return Ok(ReadRoom { shared: self.0.clone(), by, size, bytes });
         }
         let start = Instant::now();
         let (tx, rx) = oneshot::channel();
         let mut place = Place { shared: &self.0, by, rx };
-        self.0.with(by, |p| p.readers.entry(by).or_default().waiting.push_back(Waiting { bytes, room: tx }));
+        self.0.with(by, |p| p.readers.entry(by).or_default().waiting.push_back(Waiting { size, bytes, room: tx }));
         let got = tokio::time::timeout(wait, &mut place.rx).await;
         if let Some(o) = self.0.observer.get() {
             o.waited(start.elapsed());
@@ -314,7 +413,7 @@ impl ReadBudget {
         if let Some(o) = self.0.observer.get() {
             o.refused(scope);
         }
-        Err(ReadsFull { scope, retry_after_ms: RETRY_AFTER_MS })
+        Err(ReadsFull { scope, retry_after_ms: retry_after_ms() })
     }
 }
 
@@ -338,6 +437,7 @@ impl Drop for Place<'_> {
 pub struct ReadRoom {
     shared: Arc<Shared>,
     by: ReadBy,
+    size: Size,
     bytes: u64,
 }
 
@@ -358,7 +458,7 @@ impl ReadRoom {
     pub fn settle(&mut self, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         let before = std::mem::replace(&mut self.bytes, bytes);
-        self.shared.with(self.by, |p| p.change(self.by, before, bytes));
+        self.shared.with(self.by, |p| p.change(self.by, self.size, before, bytes));
     }
 
     /// Takes `bytes` of it (all, when it has less) as room of its own: an answer that goes out in parts.
@@ -366,23 +466,14 @@ impl ReadRoom {
     pub fn split(&mut self, bytes: usize) -> Self {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX).min(self.bytes);
         self.bytes -= bytes;
-        Self { shared: self.shared.clone(), by: self.by, bytes }
-    }
-}
-
-impl Pool {
-    /// `by` holds `now` in place of `before` of its bytes.
-    fn change(&mut self, by: ReadBy, before: u64, now: u64) {
-        self.held = self.held.saturating_sub(before).saturating_add(now);
-        let r = self.readers.entry(by).or_default();
-        r.held = r.held.saturating_sub(before).saturating_add(now);
+        Self { shared: self.shared.clone(), by: self.by, size: self.size, bytes }
     }
 }
 
 impl Drop for ReadRoom {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.shared.with(self.by, |p| p.change(self.by, self.bytes, 0));
+            self.shared.with(self.by, |p| p.change(self.by, self.size, self.bytes, 0));
         }
     }
 }
@@ -396,11 +487,14 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     fn budget(node: u64, account: u64, wait_ms: u64) -> ReadBudget {
-        ReadBudget::new(ReadLimits {
-            node_bytes: node * MIB,
-            account_bytes: account * MIB,
-            wait: Duration::from_millis(wait_ms),
-        })
+        budget_of(node, account, wait_ms, 0)
+    }
+
+    /// One in which reads of at most `small` MiB are small.
+    fn budget_of(node: u64, account: u64, wait_ms: u64, small: u64) -> ReadBudget {
+        let wait = Duration::from_millis(wait_ms);
+        let limits = ReadLimits { node_bytes: node * MIB, account_bytes: account * MIB, wait };
+        ReadBudget::new(limits, small * MIB)
     }
 
     fn account(n: u8) -> ReadBy {
@@ -488,6 +582,101 @@ mod tests {
         assert_eq!(b.held(), 0);
     }
 
+    /// Account 1 asks for more than is free every 5 s, so one of its reads always waits when another gives up; the
+    /// reads of others that came after still get their turn, before their wait ends.
+    #[tokio::test(start_paused = true)]
+    async fn an_account_whose_reads_overlap_does_not_keep_the_others_out() {
+        let b = budget(400, 300, 10_000);
+        let _most = b.reserve(account(0), 260 * MIB).await.unwrap();
+        let greedy = tokio::spawn({
+            let b = b.clone();
+            async move {
+                loop {
+                    let b = b.clone();
+                    tokio::spawn(async move { b.reserve(account(1), 60 * MIB).await.map(drop) });
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for n in 0..20 {
+            assert!(b.reserve(account(2), 24 * MIB).await.is_ok(), "read {n}");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+        greedy.abort();
+    }
+
+    /// Of 300 MiB for accounts, 37.5 are for reads of 3 MiB and less.
+    #[tokio::test(start_paused = true)]
+    async fn small_reads_have_a_part_and_a_line_of_their_own() {
+        let b = budget_of(400, 60, 10_000, 3);
+        // Large reads never take it, and one waits at the front of their line.
+        let mut large = Vec::new();
+        for n in 0..10 {
+            large.push(b.reserve(account(n), 26 * MIB).await.unwrap());
+        }
+        let waits = tokio::spawn({
+            let b = b.clone();
+            async move { b.reserve(account(10), 26 * MIB).await }
+        });
+        settle().await;
+        let mut small = Vec::new();
+        for n in 0..12 {
+            small.push(b.reserve(account(20 + n), 3 * MIB).await.unwrap());
+        }
+        // The next small one waits, for a small one.
+        let next = tokio::spawn({
+            let b = b.clone();
+            async move { b.reserve(account(40), 3 * MIB).await }
+        });
+        settle().await;
+        assert!(!next.is_finished());
+        small.pop();
+        let next = next.await.unwrap().unwrap();
+        // Room that a large one gives back is the waiting large one's.
+        large.pop();
+        let last = waits.await.unwrap().unwrap();
+        // With no large read waiting, small ones take what is free of the rest too.
+        large.truncate(5);
+        for n in 0..24 {
+            small.push(b.reserve(account(50 + n), 3 * MIB).await.unwrap());
+        }
+        // Until one waits: then they keep to their part, and it gets the bytes that come back.
+        large.push(b.reserve(account(1), 26 * MIB).await.unwrap());
+        let waits = tokio::spawn({
+            let b = b.clone();
+            async move { b.reserve(account(2), 26 * MIB).await }
+        });
+        settle().await;
+        assert!(!waits.is_finished());
+        assert_eq!(b.reserve(account(90), 3 * MIB).await.unwrap_err().scope, "node");
+        assert!(waits.await.unwrap().is_err());
+        let waits = tokio::spawn({
+            let b = b.clone();
+            async move { b.reserve(account(2), 26 * MIB).await }
+        });
+        settle().await;
+        small.truncate(20);
+        assert!(waits.await.unwrap().is_ok());
+        drop((large, small, next, last));
+        assert_eq!(b.held(), 0);
+        assert!(b.0.pool(account(1)).readers.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_reads_are_told_different_times_to_come_back() {
+        let b = budget(400, 60, 100);
+        let _all = b.reserve(account(1), 60 * MIB).await.unwrap();
+        let mut waits = Vec::new();
+        for _ in 0..50 {
+            waits.push(b.reserve(account(1), MIB).await.unwrap_err().retry_after_ms);
+        }
+        assert!(waits.iter().all(|w| (5_000..15_000).contains(w)), "{waits:?}");
+        waits.sort_unstable();
+        waits.dedup();
+        assert!(waits.len() > 40, "{waits:?}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_read_given_up_leaves_its_place() {
         let b = budget(400, 60, 60_000);
@@ -533,14 +722,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn many_at_once_stay_within_the_bytes_and_all_get_through() {
-        let b = budget(400, 60, 60_000);
+        let b = budget_of(400, 60, 60_000, 3);
         let most = Arc::new(Mutex::new(0));
         let mut tasks = Vec::new();
         for i in 0..400u32 {
             let (b, most) = (b.clone(), most.clone());
             tasks.push(tokio::spawn(async move {
                 let who = if i % 4 == 0 { account((i / 4 % 7) as u8 + 1) } else { account(0) };
-                let mut room = b.reserve(who, 24 * MIB).await.unwrap();
+                let mut room = b.reserve(who, if i % 3 == 0 { 3 } else { 24 } * MIB).await.unwrap();
                 {
                     let mut most = most.lock().unwrap();
                     *most = b.held().max(*most);

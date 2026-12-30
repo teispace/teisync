@@ -1235,7 +1235,7 @@ impl SyncStore for PgStore {
         s: SpaceId,
         coll: CollectionId,
         after: Option<RecordId>,
-        limit: u32,
+        limit: Limit,
     ) -> Result<SnapshotPage, StoreError> {
         let mut client = self.client().await?;
         let tx = client
@@ -1247,7 +1247,7 @@ impl SyncStore for PgStore {
             .pg()?;
         let info = read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
         let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
-        let limit = limit.max(1);
+        let most = limit.rows.max(1);
         let stmt = tx
             .prepare_cached(&fitting(
                 "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
@@ -1262,13 +1262,13 @@ impl SyncStore for PgStore {
             &&s.as_bytes()[..],
             &i64::from(coll.0),
             &after,
-            &(i64::from(limit) + 1),
-            &i64::from(PAGE_BYTES),
+            &(i64::from(most) + 1),
+            &i64::from(limit.bytes),
         ];
         let rows = tx.query(&stmt, &args).await.pg()?;
         tx.commit().await.pg()?;
         let records = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<_, _>>()?;
-        Ok(row::snapshot(info.seq, records, limit, cut(&rows)?))
+        Ok(row::snapshot(info.seq, records, most, cut(&rows)?))
     }
 
     async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
@@ -3291,7 +3291,7 @@ impl SyncStore for PgStore {
         s: SpaceId,
         a: AccountId,
         after: Seq,
-        limit: u32,
+        limit: Limit,
     ) -> Result<KeyPage, StoreError> {
         let mut client = self.client().await?;
         let tx = client.build_transaction().isolation_level(IsolationLevel::RepeatableRead).start().await.pg()?;
@@ -3321,8 +3321,8 @@ impl SyncStore for PgStore {
                     &(after.0 as i64),
                     &head,
                     &&a.as_bytes()[..],
-                    &(i64::from(limit) + 1),
-                    &i64::from(PAGE_BYTES),
+                    &(i64::from(limit.rows) + 1),
+                    &i64::from(limit.bytes),
                 ],
             )
             .await
@@ -3330,7 +3330,7 @@ impl SyncStore for PgStore {
         tx.commit().await.pg()?;
         Ok(row::key_page(
             rows.iter().map(row::key_event).collect::<Result<_, _>>()?,
-            limit,
+            limit.rows,
             cut(&rows)?,
             Seq((head as u64).max(after.0)),
         ))

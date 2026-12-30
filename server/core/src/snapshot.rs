@@ -195,7 +195,7 @@ impl<S: SyncStore> Server<S> {
         colls.sort_unstable();
         let start = pos;
         let mut upto = upto;
-        let mut limit = self.config.pull_rows;
+        let mut limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
         loop {
             let Some(&(coll, latest)) = colls.iter().find(|(c, _)| *c >= pos.coll) else {
                 // Past the last collection (or none at all): an empty last page.
@@ -217,9 +217,8 @@ impl<S: SyncStore> Server<S> {
                 pos = SnapshotPos { coll, after: None };
             }
             let (as_of, after, records, kv, stored) = if latest {
-                // A latest kv collection: the change each key keeps, by key digest, within the pull's byte budget.
-                let budget = Limit { rows: limit, bytes: self.config.pull_bytes };
-                let page = self.store.kv_page(tenant, space.id, coll, pos.after.map(|r| *r.as_bytes()), budget).await?;
+                // A latest kv collection: the change each key keeps, by key digest.
+                let page = self.store.kv_page(tenant, space.id, coll, pos.after.map(|r| *r.as_bytes()), limit).await?;
                 let mut kv = page
                     .changes
                     .iter()
@@ -258,7 +257,7 @@ impl<S: SyncStore> Server<S> {
             if rows > 1
                 && let Some(fit) = crate::fitting(&reply, stored)?
             {
-                limit = crate::shorter(rows, fit);
+                limit.rows = crate::shorter(rows, fit);
                 continue;
             }
             return Ok(vec![reply]);

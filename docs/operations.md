@@ -456,7 +456,8 @@ devices do on their own.
 
 - **Sizing.** Connections, pushes and the rest of the process come on top: give the process about twice
   `read_memory_bytes`, and lower it on a small machine or container (96 MiB is the least). Raise the account's part, not
-  only the node's, for accounts with very many devices starting at once.
+  only the node's, for accounts with very many devices starting at once. An eighth of the accounts' memory is only for
+  the pages devices pull, so they catch up while the HTTP API's reads fill the rest.
 - **Watching.** `teisync_read_reserved_bytes{pool}` is what is held now; `teisync_read_wait_seconds` counts the reads
   that had to wait. `teisync_read_refused_total{scope="account"}` rising is usually one client that asks for much and
   doesn't read it; `scope="node"` means the node needs more memory for reads, or more nodes; `scope="backend"` that

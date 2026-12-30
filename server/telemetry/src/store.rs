@@ -179,7 +179,7 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         s: SpaceId,
         coll: CollectionId,
         after: Option<RecordId>,
-        limit: u32,
+        limit: Limit,
     ) -> Result<SnapshotPage, StoreError> {
         timed("snapshot_page", self.0.snapshot_page(t, s, coll, after, limit)).await
     }
@@ -936,7 +936,7 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
         s: SpaceId,
         a: AccountId,
         after: Seq,
-        limit: u32,
+        limit: Limit,
     ) -> Result<KeyPage, StoreError> {
         timed("key_events_after", self.0.key_events_after(t, s, a, after, limit)).await
     }

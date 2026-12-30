@@ -92,7 +92,7 @@ use teisync_foundation::{
 };
 use teisync_server_core::{
     CatchUp, ConnBuckets, CoreError, Greeting, KeyPosted, Limited, Pushed, Ranked, ReadBy, ReadRoom, ReadsFull,
-    RuleAnswer, Server, Session, SpaceErased, WINDOW_ROOM, Who,
+    RuleAnswer, Server, Session, SpaceErased, WINDOW_ROOM, Who, retry_after_ms,
 };
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
@@ -104,6 +104,8 @@ use tracing::Instrument;
 
 /// The shortest and longest wait a shut-down server asks of its devices, so they don't all come back at once.
 const RECONNECT_SPREAD_MS: (u64, u64) = (500, 3000);
+/// How long a catch-up may go on before storage is asked again whether the device is still its account's. Most end sooner.
+const DEVICE_CHECK_EVERY: Duration = Duration::from_secs(1);
 /// How long a connection waits before it sends the account's spaces again, so many changes at once (an account that
 /// joins a family with fifty spaces) cost one list.
 const REGRANT_AFTER: Duration = Duration::from_millis(50);
@@ -724,6 +726,16 @@ struct Covered {
     keys: HashMap<SpaceId, teisync_foundation::Seq>,
 }
 
+/// Where a handshake's catch-up is.
+struct CatchingUp {
+    /// What it told the device.
+    covered: Covered,
+    /// When the device was last known to be one of its account's.
+    checked: Instant,
+    /// Whether the server shuts down.
+    stop: tokio::sync::watch::Receiver<bool>,
+}
+
 impl Covered {
     /// Counts what `catch_up` told the device.
     fn see(&mut self, catch_up: &[Incoming]) {
@@ -865,7 +877,6 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             conn.cell = Some(self.inspect.opened(who, conn.read_only, *schema, &session.spaces, cursors));
         }
         tracing::debug!("connection open");
-        let mut covered = Covered::default();
         let granted = welcome.first().cloned();
         // The account feed's cursor, once the device reads it: what moved since is sent as a partial list.
         let mut feed_cursor = feed_of(granted.as_ref()).map(|f| f.cursor.clone());
@@ -873,14 +884,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return;
         }
         // The catch-up, a page at a time: each is read once the one before is queued.
+        let mut catching = CatchingUp { covered: Covered::default(), checked: Instant::now(), stop: stop.clone() };
         for step in catch_up {
-            if *stop.borrow_and_update() {
-                return self.go_elsewhere(&mut conn).await;
-            }
-            if !self.catch_up(&mut conn, &session, step, &mut covered).await {
+            if !self.catch_up(&mut conn, &session, step, &mut catching).await {
                 return;
             }
         }
+        let covered = catching.covered;
         // The handshake was read before the subscriptions above: what was committed in between reached neither.
         if let Some(cursor) = &mut feed_cursor {
             if !self.feed_past(&mut conn, &session, cursor, granted.as_ref()).await {
@@ -1092,39 +1102,75 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
 
     /// Sends one step of the handshake's catch-up; `false` ends the connection (the device comes back, from where these
     /// pages brought it).
-    async fn catch_up(&self, conn: &mut Conn, session: &Session, step: CatchUp, covered: &mut Covered) -> bool {
+    async fn catch_up(&self, conn: &mut Conn, session: &Session, step: CatchUp, at: &mut CatchingUp) -> bool {
+        if *at.stop.borrow_and_update() {
+            self.go_elsewhere(conn).await;
+            return false;
+        }
         let (msgs, room) = match step {
             CatchUp::Say(msg) => (vec![msg], None),
             CatchUp::Pull { space, after } => {
-                let room = match self.server.reads().reserve(reads_as(session), self.server.pull_room()).await {
-                    Ok(room) => room,
-                    Err(full) => {
+                let room = tokio::select! {
+                    biased;
+                    Ok(_) = at.stop.wait_for(|stop| *stop) => None,
+                    room = self.server.reads().reserve(reads_as(session), self.server.pull_room()) => Some(room),
+                };
+                let room = match room {
+                    Some(Ok(room)) => room,
+                    Some(Err(full)) => {
                         conn.reason = "reads";
                         conn.reads_full(&full, None).await;
                         return false;
                     }
+                    None => {
+                        self.go_elsewhere(conn).await;
+                        return false;
+                    }
                 };
+                // The account's own topic is read once the catch-up is sent: storage says meanwhile whether the
+                // device is still one of the account's.
+                if at.checked.elapsed() >= DEVICE_CHECK_EVERY {
+                    at.checked = Instant::now();
+                    if !self.still_registered(conn, session).await {
+                        return false;
+                    }
+                }
                 match self.server.pull(session, space, after).await {
                     Ok(msgs) => (msgs, Some(room)),
                     // Left or deleted since the handshake listed it: the account's own topic says so next.
                     Err(e) if matches!(e.kind(), ErrorKind::Forbidden | ErrorKind::NotFound) => return true,
-                    Err(e) => {
-                        log_failure("hello", &e);
-                        conn.error(e.kind(), e.to_string()).await;
-                        return false;
-                    }
+                    Err(e) => return self.catch_up_failed(conn, &e).await,
                 }
             }
         };
-        covered.see(&msgs);
+        at.covered.see(&msgs);
         conn.send_held(msgs, room).await
+    }
+
+    /// Ends a connection whose catch-up couldn't be read. It says when to come back: the device has its `Welcome`, after
+    /// which its own waits start from the shortest again.
+    async fn catch_up_failed(&self, conn: &mut Conn, e: &CoreError) -> bool {
+        log_failure("hello", e);
+        conn.reply_error(e.kind(), e.to_string(), None, retry_after_ms()).await;
+        false
+    }
+
+    /// Whether the session's device is still registered as it was at the handshake; ends its connection otherwise.
+    async fn still_registered(&self, conn: &mut Conn, session: &Session) -> bool {
+        match self.server.store().device(session.tenant, session.account, session.device).await {
+            Ok(Some(d)) if d.revoked_ms.is_some() => conn.revoked().await,
+            // Erasing the account removes its devices.
+            Ok(None) if session.sign_key.is_some() => {
+                conn.close("erased", ErrorKind::Unauthorized, "this account was erased").await
+            }
+            Ok(_) => true,
+            Err(e) => self.catch_up_failed(conn, &e.into()).await,
+        }
     }
 
     /// The server is shutting down: asks the device to reconnect after a short, spread-out wait (to another node).
     async fn go_elsewhere(&self, conn: &mut Conn) {
-        let (lo, hi) = RECONNECT_SPREAD_MS;
-        let wait = lo
-            + std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), next_id()) % (hi - lo);
+        let wait = teisync_server_core::spread_ms(RECONNECT_SPREAD_MS);
         conn.reason = "shutdown";
         conn.quiet = true;
         conn.reply_error(ErrorKind::Retry, "the server is restarting; connect again", None, wait).await;

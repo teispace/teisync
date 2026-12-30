@@ -327,7 +327,7 @@ impl<S: SyncStore> ExportLines<'_, S> {
         out: &mut Vec<u8>,
         file: &mut (dyn FnMut(&BlobRefBytes) -> Json + Send),
     ) -> Result<Option<RecordId>, CoreError> {
-        let page = self.server.store.snapshot_page(self.tenant, self.space.id, c.id, after, PAGE).await?;
+        let page = self.server.store.snapshot_page(self.tenant, self.space.id, c.id, after, Limit::page(PAGE)).await?;
         let fields: Vec<_> = c.live_fields().into_iter().filter(|f| f.may_export()).collect();
         let mut recs = Vec::with_capacity(page.records.len());
         for row in &page.records {

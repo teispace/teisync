@@ -57,8 +57,8 @@ use teisync_crypto::recovery::{Envelope, PasskeyWrap};
 use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId, TenantId};
 use teisync_schema::DEFAULT_WRITE_ROLES;
 use teisync_storage::{
-    AuditEntry, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, MLS_TREES_KEPT, Member, MemberState, NewIdentity,
-    NewKeyEvent, NewSpace, ParentUpdate, RecoveryPut, SpaceMode, StoreError, SyncStore,
+    AuditEntry, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, Limit, MLS_TREES_KEPT, Member, MemberState,
+    NewIdentity, NewKeyEvent, NewSpace, ParentUpdate, RecoveryPut, SpaceMode, StoreError, SyncStore,
 };
 
 use crate::{CoreError, ROLE_ADMIN, Server, Session};
@@ -1474,20 +1474,8 @@ impl<S: SyncStore> Server<S> {
         if !member.is_some_and(|m| matches!(m.state, MemberState::Active | MemberState::Invited)) {
             return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
         }
-        let mut page =
-            self.store.key_events_after(session.tenant, space, session.account, after, self.config.pull_rows).await?;
-        // Pages hold `pull_bytes` at most too (MLS events are up to 64 KiB each), and always at least one event.
-        let mut bytes = 0usize;
-        let budget = self.config.pull_bytes as usize;
-        let cut = page.events.iter().position(|e| {
-            bytes += e.payload.len();
-            bytes > budget
-        });
-        if let Some(cut) = cut.map(|c| c.max(1)).filter(|c| *c < page.events.len()) {
-            page.upto = page.events[cut - 1].seq;
-            page.events.truncate(cut);
-            page.has_more = true;
-        }
+        let limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
+        let page = self.store.key_events_after(session.tenant, space, session.account, after, limit).await?;
         let events = page.events.into_iter().map(|e| (e.seq, e.payload)).collect();
         // More after this page: the head comes first, so the device knows the page's end isn't the log's (a device
         // reading again after a restore judges the server's log only at its head).

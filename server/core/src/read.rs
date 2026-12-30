@@ -18,8 +18,8 @@ use teisync_foundation::{AccountId, CollectionId, DeviceId, ErrorKind, RecordId,
 use teisync_merge::{ChangeSet, MAX_REDIRECT_HOPS, Record};
 use teisync_schema::{Collection, Privacy, Schema};
 use teisync_storage::{
-    Member, MemberState, MonthsBehind, PAGE_BYTES, RecordKey, RecordRow, RecordSlot, SpaceAuthor, SpaceInfo, SpaceMode,
-    SyncStore,
+    Limit, Member, MemberState, MonthsBehind, PAGE_BYTES, RecordKey, RecordRow, RecordSlot, SpaceAuthor, SpaceInfo,
+    SpaceMode, SyncStore,
 };
 
 use crate::json::value_json;
@@ -248,7 +248,7 @@ impl<S: SyncStore> Server<S> {
         let mut kept = 0;
         for _ in 0..SCAN_PAGES {
             let want = limit.saturating_sub(u32::try_from(records.len()).unwrap_or(u32::MAX)).max(1);
-            let page = self.store.snapshot_page(tenant, space, coll.id, after, want).await?;
+            let page = self.store.snapshot_page(tenant, space, coll.id, after, Limit::page(want)).await?;
             as_of.get_or_insert(page.as_of);
             // Short of its rows with more to come: the page was full by its bytes.
             let cut = page.next.is_some() && page.records.len() < want as usize;

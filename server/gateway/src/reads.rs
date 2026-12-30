@@ -189,7 +189,7 @@ mod tests {
     use super::*;
 
     async fn parts(sizes: &[usize], length: usize) -> (Option<usize>, u64) {
-        let budget = ReadBudget::new(ReadLimits::default());
+        let budget = ReadBudget::new(ReadLimits::default(), 0);
         let room = budget.reserve(ReadBy::Backend, PAGE_ROOM).await.unwrap();
         let rest: Vec<_> = sizes.iter().map(|n| Ok(vec![1; *n])).collect();
         let res = answer_in_parts("text/plain", vec![0; 10], (futures_util::stream::iter(rest), length), room);

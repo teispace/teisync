@@ -71,6 +71,7 @@ use tokio::sync::oneshot;
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
 pub use budget::{
     PAGE_ROOM, ROOM_PAGES, ReadBudget, ReadBy, ReadLimits, ReadObserver, ReadRoom, ReadsFull, WINDOW_ROOM,
+    retry_after_ms, spread_ms,
 };
 pub use contacts::{ASK_TTL_MS, AskSide, CONTACTS_METHOD, MAX_ASK_ANSWER_BYTES, MAX_CONTACT_SET_BYTES, MAX_OPEN_ASKS};
 pub use devices::check_cert;
@@ -241,6 +242,18 @@ pub struct PersonalSpace {
     pub kind: String,
     /// Readable or private; server mode makes no sense for a personal space.
     pub mode: SpaceMode,
+}
+
+impl Config {
+    /// What a page a device pulls reserves: one change larger than `pull_bytes` still goes, alone.
+    fn pull_room(&self) -> u64 {
+        ROOM_PAGES * (self.pull_bytes as usize).max(self.limits.max_change_bytes) as u64
+    }
+
+    /// The node's bytes for reads, in which the pages devices pull are the small reads.
+    fn budget(&self) -> ReadBudget {
+        ReadBudget::new(self.limits.reads, self.pull_room())
+    }
 }
 
 impl Default for Config {
@@ -460,7 +473,7 @@ impl<S: SyncStore> Server<S> {
     pub fn new(store: Arc<S>, schema: Option<Arc<Schema>>, clock: Arc<dyn Clock>) -> Self {
         Self {
             limiter: Arc::new(Limiter::new(Limits::default(), clock.clone())),
-            reads: ReadBudget::new(ReadLimits::default()),
+            reads: Config::default().budget(),
             store,
             schema,
             clock,
@@ -525,7 +538,7 @@ impl<S: SyncStore> Server<S> {
     #[must_use]
     pub fn with_config(mut self, config: Config) -> Self {
         self.limiter = Arc::new(Limiter::new(config.limits.clone(), self.clock.clone()));
-        self.reads = ReadBudget::new(config.limits.reads);
+        self.reads = config.budget();
         self.config = config;
         self
     }
@@ -535,20 +548,16 @@ impl<S: SyncStore> Server<S> {
         &self.limiter
     }
 
-    /// What a page of changes reserves in [`Server::reads`].
+    /// What a page a device pulls reserves in [`Server::reads`]: changes, key events, a snapshot's records.
     pub fn pull_room(&self) -> u64 {
-        // One change larger than a page still goes, alone.
-        let page = (self.config.pull_bytes as usize).max(self.config.limits.max_change_bytes);
-        ROOM_PAGES * page as u64
+        self.config.pull_room()
     }
 
     /// What `msg` reserves in [`Server::reads`] before [`Server::handle`] answers it; `None` when it reads no page. (A
     /// subscription reserves on its own, as it reads.)
     pub fn room_for(&self, msg: &Outgoing) -> Option<u64> {
         match msg {
-            Outgoing::Pull { .. } => Some(self.pull_room()),
-            // Key events are read by the page and cut to `pull_bytes` after.
-            Outgoing::PullSnapshot { .. } | Outgoing::PullKeys { .. } => Some(PAGE_ROOM),
+            Outgoing::Pull { .. } | Outgoing::PullSnapshot { .. } | Outgoing::PullKeys { .. } => Some(self.pull_room()),
             _ => None,
         }
     }
