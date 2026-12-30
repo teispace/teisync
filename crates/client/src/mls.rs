@@ -18,7 +18,8 @@
 //!   phase-1 rotations came between) is kept, so a device that joins at epoch `n` walks back to every earlier epoch
 //!   its account may read.
 //! - **Storage.** The group's state goes to the key store sealed, its ratchet tree in pages of which a commit rewrites
-//!   only those it changed ([`RsGroup::tree_pages`]).
+//!   only those it changed ([`RsGroup::tree_pages`]). It is never ahead here of what is stored: a change that fails is
+//!   read back from the store ([`StoreKeyring::mls_change`]), so what comes again finds what it found the first time.
 //! - **Commits on their way.** The group takes a commit this device built only when the key log brings it back. Until
 //!   the log settles its epoch, the device keeps the group as that commit leaves it ([`StoreKeyring::mls_keep`]), so
 //!   a restart or an answer that got lost doesn't lose the one the log took: nobody else could upload its epoch's
@@ -227,8 +228,6 @@ struct Moved {
 struct SpaceMls {
     meta: Meta,
     group: Option<RsGroup>,
-    /// The group moved here, but writing it failed: written when the commit comes again.
-    unsaved: Option<Moved>,
     /// The hashes of the tree pages stored.
     pages: Vec<[u8; 32]>,
     /// Key packages of member devices not in the group, by account and device: the newest one each device posted
@@ -271,6 +270,8 @@ struct Inner {
     uploads: BTreeSet<(SpaceId, u32)>,
     /// This account's devices it revoked: their leaves go at the next commit, and they don't come back.
     revoked: BTreeSet<DeviceId>,
+    /// Spaces whose last change failed and that couldn't be read back yet: not in `spaces` until they are.
+    unread: BTreeSet<SpaceId>,
 }
 
 impl std::fmt::Debug for MlsState {
@@ -364,106 +365,143 @@ impl StoreKeyring {
 
     /// Loads the MLS state of every space from the store (at open). A group whose state no longer opens (the account
     /// moved to a new root key) is dropped: the device joins again.
-    pub(crate) fn mls_load(&self, store: &mut Store, logs: &BTreeMap<SpaceId, Log>) -> Result<(), StoreError> {
-        let mut inner = self.mls.lock();
+    pub(crate) fn mls_load(&self, store: &mut Store) -> Result<(), StoreError> {
         if let Some(b) = store.keyring_secret(REVOKED)? {
-            inner.revoked = b.as_chunks::<16>().0.iter().map(|c| DeviceId::from_bytes(*c)).collect();
+            self.mls.lock().revoked = b.as_chunks::<16>().0.iter().map(|c| DeviceId::from_bytes(*c)).collect();
         }
         for space in store.mls_spaces(META)? {
-            let mut sp = SpaceMls::default();
-            if let Some(b) = store.mls_row(space, META, &[])? {
-                sp.meta = postcard::from_bytes(&b).map_err(|_| corrupt("meta"))?;
-            }
-            let vault = self.account().vault();
-            let state = store.mls_row(space, STATE, &[])?;
-            let pages = store.mls_rows(space, PAGE)?;
-            if let Some(sealed) = state {
-                let opened = open_at_rest(vault, "mls-state", &space_ctx(space), &sealed).ok().map(Zeroizing::new);
-                let tree = join_tree_pages(&pages.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>());
-                let group = match opened {
-                    Some(s) => {
-                        if self.mls_device(&mut inner).is_err() {
-                            None
-                        } else {
-                            inner.device.as_ref().and_then(|d| d.load(&s, &tree).ok())
-                        }
-                    }
-                    None => None,
-                };
-                if let Some(g) = group {
-                    sp.group = Some(g);
-                    sp.pages = pages.iter().map(|(_, p)| sha256_page(p)).collect();
-                } else {
-                    sp.meta.stale = true;
-                    store.mls_write(space, &[STATE, PAGE], &[])?;
-                }
-            }
-            for (id, row) in store.mls_rows(space, MADE)? {
-                let (Ok(hash), Ok((r, _))) =
-                    (<[u8; 32]>::try_from(id.as_slice()), postcard::take_from_bytes::<MadeRow>(&row))
-                else {
-                    continue;
-                };
-                sp.kept.push(Kept {
-                    n: r.n,
-                    epoch: r.epoch,
-                    hash,
-                    external: r.external,
-                    entry: r.entry,
-                    pages: r.pages,
-                    conflict: false,
-                });
-            }
-            sp.kept.sort_by_key(|k| k.n);
-            if let Some(log) = logs.get(&space) {
-                sp.drop_settled(store, space, log)?;
-            }
-            for (id, kp) in store.mls_rows(space, PACKAGE)? {
-                let Some((a, d)) = id.split_first_chunk::<32>() else { continue };
-                let Ok(d) = <[u8; 16]>::try_from(d) else { continue };
-                sp.packages.insert((*a, d), kp);
-            }
-            for (id, b) in store.mls_rows(space, LINK)? {
-                if let (Ok(e), Ok(l)) = (<[u8; 4]>::try_from(id.as_slice()), postcard::from_bytes::<ChainLink>(&b)) {
-                    sp.links.insert(u32::from_be_bytes(e), l);
-                }
-            }
-            if let Some(sealed) = store.mls_row(space, OWN, &[])? {
-                sp.own = open_at_rest(vault, "mls-key-package", &space_ctx(space), &sealed).ok().map(Zeroizing::new);
-            }
-            if let Some(b) = store.mls_row(space, INFO, &[])?
-                && let Some((e, m)) = b.split_first_chunk::<4>()
-            {
-                sp.info = Some((u32::from_be_bytes(*e), m.to_vec()));
-            }
-            // A welcome and the commits after it, with the log each was checked against, as far as it went then.
-            let prefix = |len: u64| -> Option<Log> {
-                let log = logs.get(&space)?;
-                let n = usize::try_from(len).ok()?.min(log.len());
-                Log::replay(space, log.entries()[..n].iter().cloned()).ok()
-            };
-            if let Some(b) = store.mls_row(space, WELCOME, &[])?
-                && let Some((e, rest)) = b.split_first_chunk::<4>()
-                && let Some((len, m)) = rest.split_first_chunk::<8>()
-                && let Some(log) = prefix(u64::from_be_bytes(*len))
-            {
-                sp.welcome = Some((u32::from_be_bytes(*e), m.to_vec(), log));
-                for (_, b) in store.mls_rows(space, QUEUE)? {
-                    let Some((len, ev)) = b.split_first_chunk::<8>() else { continue };
-                    if let (Ok(KeyPayload::Mls(ev)), Some(log)) =
-                        (KeyPayload::from_bytes(ev), prefix(u64::from_be_bytes(*len)))
-                    {
-                        sp.queue.push((ev, log));
-                    }
-                }
-            }
-            for (id, _) in store.mls_rows(space, UPLOAD)? {
-                if let Ok(e) = <[u8; 4]>::try_from(id.as_slice()) {
-                    inner.uploads.insert((space, u32::from_be_bytes(e)));
-                }
-            }
-            inner.spaces.insert(space, sp);
+            self.mls_load_space(store, space)?;
         }
+        Ok(())
+    }
+
+    /// Makes a change to `space`'s MLS state, here and in the store. When it fails, the state here is dropped and read
+    /// back from the store, as a restart would: else a later write could store a part of what failed, or what failed
+    /// would count as done and never be tried again.
+    fn mls_change<T, E: From<StoreError>>(
+        &self,
+        store: &mut Store,
+        space: SpaceId,
+        change: impl FnOnce(&mut Store) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.mls_read_back(store, space)?;
+        let done = change(store);
+        if done.is_err() {
+            {
+                let mut inner = self.mls.lock();
+                inner.spaces.remove(&space);
+                inner.unread.insert(space);
+            }
+            // When the store can't be read now either: before the next change, or on the next pass.
+            let _ = self.mls_read_back(store, space);
+        }
+        done
+    }
+
+    /// Reads `space`'s MLS state from the store if a failed change left it unread.
+    fn mls_read_back(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        let unread = self.mls.lock().unread.contains(&space);
+        if unread { self.mls_load_space(store, space) } else { Ok(()) }
+    }
+
+    fn mls_load_space(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
+        let log = self.log(space);
+        let mut inner = self.mls.lock();
+        let mut sp = SpaceMls::default();
+        if let Some(b) = store.mls_row(space, META, &[])? {
+            sp.meta = postcard::from_bytes(&b).map_err(|_| corrupt("meta"))?;
+        }
+        let vault = self.account().vault();
+        let state = store.mls_row(space, STATE, &[])?;
+        let pages = store.mls_rows(space, PAGE)?;
+        if let Some(sealed) = state {
+            let opened = open_at_rest(vault, "mls-state", &space_ctx(space), &sealed).ok().map(Zeroizing::new);
+            let tree = join_tree_pages(&pages.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>());
+            let group = match opened {
+                Some(s) => {
+                    if self.mls_device(&mut inner).is_err() {
+                        None
+                    } else {
+                        inner.device.as_ref().and_then(|d| d.load(&s, &tree).ok())
+                    }
+                }
+                None => None,
+            };
+            if let Some(g) = group {
+                sp.group = Some(g);
+                sp.pages = pages.iter().map(|(_, p)| sha256_page(p)).collect();
+            } else {
+                sp.meta.stale = true;
+                let meta = postcard::to_stdvec(&sp.meta).map_err(|_| corrupt("meta"))?;
+                store.mls_write(space, &[STATE, PAGE], &[(META, Vec::new(), Some(meta))])?;
+            }
+        }
+        for (id, row) in store.mls_rows(space, MADE)? {
+            let (Ok(hash), Ok((r, _))) =
+                (<[u8; 32]>::try_from(id.as_slice()), postcard::take_from_bytes::<MadeRow>(&row))
+            else {
+                continue;
+            };
+            sp.kept.push(Kept {
+                n: r.n,
+                epoch: r.epoch,
+                hash,
+                external: r.external,
+                entry: r.entry,
+                pages: r.pages,
+                conflict: false,
+            });
+        }
+        sp.kept.sort_by_key(|k| k.n);
+        if let Some(log) = &log {
+            sp.drop_settled(store, space, log)?;
+        }
+        for (id, kp) in store.mls_rows(space, PACKAGE)? {
+            let Some((a, d)) = id.split_first_chunk::<32>() else { continue };
+            let Ok(d) = <[u8; 16]>::try_from(d) else { continue };
+            sp.packages.insert((*a, d), kp);
+        }
+        for (id, b) in store.mls_rows(space, LINK)? {
+            if let (Ok(e), Ok(l)) = (<[u8; 4]>::try_from(id.as_slice()), postcard::from_bytes::<ChainLink>(&b)) {
+                sp.links.insert(u32::from_be_bytes(e), l);
+            }
+        }
+        if let Some(sealed) = store.mls_row(space, OWN, &[])? {
+            sp.own = open_at_rest(vault, "mls-key-package", &space_ctx(space), &sealed).ok().map(Zeroizing::new);
+        }
+        if let Some(b) = store.mls_row(space, INFO, &[])?
+            && let Some((e, m)) = b.split_first_chunk::<4>()
+        {
+            sp.info = Some((u32::from_be_bytes(*e), m.to_vec()));
+        }
+        // A welcome and the commits after it, with the log each was checked against, as far as it went then.
+        let prefix = |len: u64| -> Option<Log> {
+            let log = log.as_ref()?;
+            let n = usize::try_from(len).ok()?.min(log.len());
+            Log::replay(space, log.entries()[..n].iter().cloned()).ok()
+        };
+        if let Some(b) = store.mls_row(space, WELCOME, &[])?
+            && let Some((e, rest)) = b.split_first_chunk::<4>()
+            && let Some((len, m)) = rest.split_first_chunk::<8>()
+            && let Some(log) = prefix(u64::from_be_bytes(*len))
+        {
+            sp.welcome = Some((u32::from_be_bytes(*e), m.to_vec(), log));
+            for (_, b) in store.mls_rows(space, QUEUE)? {
+                let Some((len, ev)) = b.split_first_chunk::<8>() else { continue };
+                if let (Ok(KeyPayload::Mls(ev)), Some(log)) =
+                    (KeyPayload::from_bytes(ev), prefix(u64::from_be_bytes(*len)))
+                {
+                    sp.queue.push((ev, log));
+                }
+            }
+        }
+        for (id, _) in store.mls_rows(space, UPLOAD)? {
+            if let Ok(e) = <[u8; 4]>::try_from(id.as_slice()) {
+                inner.uploads.insert((space, u32::from_be_bytes(e)));
+            }
+        }
+        inner.spaces.insert(space, sp);
+        inner.unread.remove(&space);
         Ok(())
     }
 
@@ -522,9 +560,20 @@ impl StoreKeyring {
             _ => None,
         });
         let (Some(log), Some(entry)) = (self.log(space), entry) else { return Ok(false) };
+        self.mls_change(store, space, |store| self.keep_commits(store, space, &log, &entry, hashes))
+    }
+
+    fn keep_commits(
+        &self,
+        store: &mut Store,
+        space: SpaceId,
+        log: &Log,
+        entry: &Entry,
+        hashes: Vec<[u8; 32]>,
+    ) -> Result<bool, StoreError> {
         let mut inner = self.mls.lock();
         let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(false) };
-        sp.drop_settled(store, space, &log)?;
+        sp.drop_settled(store, space, log)?;
         for hash in hashes {
             if sp.kept.iter().any(|k| k.hash == hash) {
                 continue;
@@ -601,10 +650,12 @@ impl StoreKeyring {
             return Ok(None);
         }
         let Some(log) = self.log(space) else { return Ok(None) };
-        let mut inner = self.mls.lock();
-        let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(None) };
-        sp.drop_settled(store, space, &log)?;
-        Ok(sp.kept.iter().rev().find(|k| !k.conflict).map(|k| k.epoch))
+        self.mls_change(store, space, |store| {
+            let mut inner = self.mls.lock();
+            let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(None) };
+            sp.drop_settled(store, space, &log)?;
+            Ok(sp.kept.iter().rev().find(|k| !k.conflict).map(|k| k.epoch))
+        })
     }
 
     /// The server didn't take `events` for `space`: it refused them, or they never reached it. Their commits are
@@ -624,18 +675,22 @@ impl StoreKeyring {
         if hashes.is_empty() {
             return Ok(());
         }
-        let mut inner = self.mls.lock();
-        let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(()) };
-        if conflict {
-            sp.kept.iter_mut().filter(|k| hashes.contains(&k.hash)).for_each(|k| k.conflict = true);
-            return Ok(());
-        }
-        sp.drop_made(store, space, |_, hash| hashes.contains(hash))
+        self.mls_change(store, space, |store| {
+            let mut inner = self.mls.lock();
+            let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(()) };
+            if conflict {
+                sp.kept.iter_mut().filter(|k| hashes.contains(&k.hash)).for_each(|k| k.conflict = true);
+                return Ok(());
+            }
+            sp.drop_made(store, space, |_, hash| hashes.contains(hash))
+        })
     }
 
     /// Forgets the kept commits that `space`'s log, now `log`, shows the server never took, and those it is past.
     pub(crate) fn mls_settle(&self, store: &mut Store, space: SpaceId, log: &Log) -> Result<(), StoreError> {
-        self.mls.lock().spaces.get_mut(&space).map_or(Ok(()), |sp| sp.drop_settled(store, space, log))
+        self.mls_change(store, space, |store| {
+            self.mls.lock().spaces.get_mut(&space).map_or(Ok(()), |sp| sp.drop_settled(store, space, log))
+        })
     }
 
     fn save_meta(store: &mut Store, space: SpaceId, meta: &Meta) -> Result<(), StoreError> {
@@ -644,40 +699,18 @@ impl StoreKeyring {
     }
 
     /// Writes the group's state and the tree pages that changed, with what else `moved` brings: all of it or nothing,
-    /// so the group is never stored past an epoch whose key isn't. What a failed write left goes with the next one.
+    /// so the group is never stored past an epoch whose key isn't.
     fn save_group(&self, store: &mut Store, space: SpaceId, sp: &mut SpaceMls, moved: Moved) -> Result<(), StoreError> {
-        let mut all = sp.unsaved.take().unwrap_or_default();
-        all.clear.extend(moved.clear);
-        all.rows.extend(moved.rows);
-        all.keys.extend(moved.keys);
-        match self.write_group(store, space, sp, &all) {
-            Ok(()) => {
-                self.hold_epoch_keys(space, all.keys);
-                Ok(())
-            }
-            Err(e) => {
-                sp.unsaved = Some(all);
-                Err(e)
-            }
-        }
-    }
-
-    fn write_group(
-        &self,
-        store: &mut Store,
-        space: SpaceId,
-        sp: &mut SpaceMls,
-        moved: &Moved,
-    ) -> Result<(), StoreError> {
         let seal = |k: &EpochKey| Ok((k.epoch, self.sealed_epoch(k).ok_or_else(|| corrupt("epoch key"))?));
         let keys = moved.keys.iter().map(seal).collect::<Result<Vec<_>, StoreError>>()?;
-        let mut rows = moved.rows.clone();
+        let mut rows = moved.rows;
         let Some(group) = sp.group.as_mut() else {
             // No group (removed, or it fell out of step): its bookkeeping still goes, so a restart keeps it.
             let b = postcard::to_stdvec(&sp.meta).map_err(|_| corrupt("meta"))?;
             rows.push((META, Vec::new(), Some(b)));
             store.mls_write_with_keys(space, &[&moved.clear[..], &[STATE, PAGE]].concat(), &rows, &keys)?;
             sp.pages.clear();
+            self.hold_epoch_keys(space, moved.keys);
             return Ok(());
         };
         let state = group.save().map_err(|_| corrupt("state"))?;
@@ -698,13 +731,24 @@ impl StoreKeyring {
         rows.push((META, Vec::new(), Some(b)));
         store.mls_write_with_keys(space, &moved.clear, &rows, &keys)?;
         sp.pages = hashes;
+        self.hold_epoch_keys(space, moved.keys);
         Ok(())
     }
 
     /// Takes one MLS key event of `space`'s log (in order), with `log` the membership log as it stands there. A
     /// commit that gives this device the epoch's key returns it, sealed for the store, like a wrap would.
-    #[allow(clippy::too_many_lines)] // one arm per kind of MLS event
     pub(crate) fn mls_receive(
+        &self,
+        store: &mut Store,
+        space: SpaceId,
+        ev: MlsEvent,
+        log: impl FnOnce() -> Option<Log>,
+    ) -> Result<Option<Applied>, StoreError> {
+        self.mls_change(store, space, |store| self.mls_take(store, space, ev, log))
+    }
+
+    #[allow(clippy::too_many_lines)] // one arm per kind of MLS event
+    fn mls_take(
         &self,
         store: &mut Store,
         space: SpaceId,
@@ -826,10 +870,7 @@ impl StoreKeyring {
                     return Ok(None);
                 }
                 if epoch == sp.meta.group_epoch {
-                    // Taken before, but not all of it was stored then, or the event's cursor wasn't.
-                    if sp.unsaved.is_some() {
-                        self.save_group(store, space, sp, Moved::default())?;
-                    }
+                    // Taken before, but the event's cursor wasn't stored then.
                     let key = self.epoch(space, epoch).filter(|_| sp.group.is_some());
                     return Ok(key.and_then(|k| self.sealed_epoch(&k).map(|s| Applied::Epoch(s, k))));
                 }
@@ -850,12 +891,15 @@ impl StoreKeyring {
     /// doesn't name yet count only for what this device commits ([`Self::commit_fn`]): checking others' commits
     /// against them would leave this account's devices alone out of step until its revocation lands.
     fn certified_fn(&self, space: SpaceId) -> impl Fn(&Leaf) -> bool + use<> {
+        let barred = self.mls.lock().spaces.get(&space).map(|s| s.meta.barred.clone()).unwrap_or_default();
+        self.certified_but(space, &barred)
+    }
+
+    /// [`Self::certified_fn`], with the `barred` devices of the space's [`Meta`].
+    fn certified_but(&self, space: SpaceId, barred: &[PackageKey]) -> impl Fn(&Leaf) -> bool + use<> {
         let by = self.certified_by_of(space);
-        let inner = self.mls.lock();
-        let barred: BTreeSet<([u8; 32], [u8; 16])> =
-            inner.spaces.get(&space).map(|s| s.meta.barred.iter().copied().collect()).unwrap_or_default();
-        drop(inner);
-        move |l: &Leaf| by.get(&l.device) == Some(&l.account) && !barred.contains(&(l.account.0, *l.device.as_bytes()))
+        let barred: BTreeSet<PackageKey> = barred.iter().copied().collect();
+        move |l: &Leaf| by.get(&l.device) == Some(&l.account) && !barred.contains(&package_key(l))
     }
 
     /// The devices this device's commits keep or add in `space` (by `log`): certified ([`Self::certified_fn`]), not
@@ -919,7 +963,7 @@ impl StoreKeyring {
             .or_else(|| held.into_iter().next_back().filter(|k| k.epoch + 1 == epoch))
     }
 
-    /// Applies a commit to this device's group; returns the epoch key.
+    /// Applies a commit to this device's group and stores it; returns the epoch key.
     fn mls_apply(
         &self,
         store: &mut Store,
@@ -927,32 +971,49 @@ impl StoreKeyring {
         ev: &MlsEvent,
         log: &Log,
     ) -> Result<Option<Applied>, StoreError> {
-        let certified = self.certified_fn(space);
+        let mut guard = self.mls.lock();
+        let Inner { spaces, revoked, .. } = &mut *guard;
+        let Some(sp) = spaces.get_mut(&space) else { return Ok(None) };
+        let mut moved = Moved::default();
+        let key = self.mls_step(space, sp, revoked, ev, log, &mut moved);
+        self.save_group(store, space, sp, moved)?;
+        Ok(key.and_then(|key| self.sealed_epoch(&key).map(|s| Applied::Epoch(s, key))))
+    }
+
+    /// Applies a commit to this device's group, here only: [`Self::save_group`] stores it, with what this adds to
+    /// `moved`. Returns the epoch key; `None` when the commit takes this device out, or the group is out of step after it.
+    fn mls_step(
+        &self,
+        space: SpaceId,
+        sp: &mut SpaceMls,
+        own_revoked: &BTreeSet<DeviceId>,
+        ev: &MlsEvent,
+        log: &Log,
+        moved: &mut Moved,
+    ) -> Option<EpochKey> {
+        let certified = self.certified_but(space, &sp.meta.barred);
         // A commit sent by one of this account's devices it revoked, though the log doesn't name the device yet, is
         // refused here when it takes the account's other devices out. Any other one it takes, as every member does:
         // refused, this device would fall out of step and never get the key of what was written in that epoch. The
         // revoked device holds that key, as it does the epoch's before; the rekey that names it ends both. (Which leaves
         // others' commits keep goes by the log alone.)
         let me = self.account().identity_public();
-        let own_revoked = self.mls.lock().revoked.clone();
-        let harmless = move |c: &mls::CommitInfo| {
+        let harmless = |c: &mls::CommitInfo| {
             let revoked = |l: &Leaf| l.account == me && own_revoked.contains(&l.device);
             !revoked(&c.committer) || c.removes.iter().all(|l| l.account != me || revoked(l))
         };
-        let mut guard = self.mls.lock();
-        let inner = &mut *guard;
-        let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(None) };
+        let group = sp.group.as_mut()?;
         let Some(anchor) = self.mls_anchor(space, ev.epoch(), &sp.meta.committed) else {
             // No anchor here (this account never got a phase-1 key of the space): nothing to derive the key with.
             sp.meta.stale = true;
-            Self::save_meta(store, space, &sp.meta)?;
-            return Ok(None);
+            return None;
         };
-        let Some(group) = sp.group.as_mut() else { return Ok(None) };
         let before = group.leaves();
-        let result = mls::apply_commit_from(group, log, ev, &certified, &harmless, &anchor);
-        let key = match result {
-            Ok(k) => k,
+        match mls::apply_commit_from(group, log, ev, &certified, harmless, &anchor) {
+            Ok(key) => {
+                self.mls_moved(space, sp, &before, &key, log, moved);
+                Some(key)
+            }
             Err(_) if group.removed() => {
                 // Removed. Its account still a member: the account revoked this device, which never joins again by
                 // itself. Its account gone: it posts a key package again if the account is added back.
@@ -962,19 +1023,16 @@ impl StoreKeyring {
                 sp.meta.posted = revoked;
                 sp.meta.removed = revoked;
                 sp.meta.group_epoch = ev.epoch();
-                self.save_group(store, space, sp, Moved { clear: vec![OWN], ..Moved::default() })?;
-                return Ok(None);
+                moved.clear.push(OWN);
+                None
             }
             Err(_) => {
                 // Refused, or the group is out of step: it can't follow the log any more. It joins again.
                 group.clear_pending();
                 sp.meta.stale = true;
-                Self::save_meta(store, space, &sp.meta)?;
-                return Ok(None);
+                None
             }
-        };
-        self.mls_moved(store, space, sp, &before, &key, log)?;
-        Ok(self.sealed_epoch(&key).map(|s| Applied::Epoch(s, key)))
+        }
     }
 
     /// Applies this device's own commit, `made`, back from the key log, checked against it like any other; returns the
@@ -1011,7 +1069,9 @@ impl StoreKeyring {
         // In the group: a key package it posted meanwhile (its switch lost by a restart) isn't needed.
         sp.own = None;
         sp.meta.posted = false;
-        self.mls_moved(store, space, sp, &before, &key, log)?;
+        let mut moved = Moved::default();
+        self.mls_moved(space, sp, &before, &key, log, &mut moved);
+        self.save_group(store, space, sp, moved)?;
         Self::queue_upload(store, space, ev.epoch(), sp, &mut inner.uploads)?;
         Ok(self.sealed_epoch(&key).map(|s| Applied::Epoch(s, key)))
     }
@@ -1049,17 +1109,17 @@ impl StoreKeyring {
         self.mls_joined(store, space, log, made.epoch)
     }
 
-    /// The group moved to `key`'s epoch from one with the leaves `before`: stored, with that key, those its links open
-    /// and the bookkeeping that goes with it.
+    /// The group moved to `key`'s epoch from one with the leaves `before`: the bookkeeping that goes with it, here and
+    /// in `moved`, with that key and those its links open.
     fn mls_moved(
         &self,
-        store: &mut Store,
         space: SpaceId,
         sp: &mut SpaceMls,
         before: &[Leaf],
         key: &EpochKey,
         log: &Log,
-    ) -> Result<(), StoreError> {
+        moved: &mut Moved,
+    ) {
         sp.meta.group_epoch = key.epoch;
         let leaves = sp.group.as_ref().map(MlsGroup::leaves).unwrap_or_default();
         // Leaves taken out while their account stays: revoked devices, which don't come back in.
@@ -1073,29 +1133,29 @@ impl StoreKeyring {
         for k in &gone {
             sp.packages.remove(k);
         }
-        let rows = gone.iter().map(|k| (PACKAGE, package_id(k), None)).collect();
-        let clear = if sp.own.is_none() { vec![OWN] } else { Vec::new() };
-        let keys = self.mls_opened(space, sp, key);
-        self.save_group(store, space, sp, Moved { clear, rows, keys })
+        moved.rows.extend(gone.iter().map(|k| (PACKAGE, package_id(k), None)));
+        if sp.own.is_none() {
+            moved.clear.push(OWN);
+        }
+        self.mls_opened(space, sp, key, &mut moved.keys);
     }
 
-    /// `key`, and the keys of the epochs before it that its chain links open here.
-    fn mls_opened(&self, space: SpaceId, sp: &SpaceMls, key: &EpochKey) -> Vec<EpochKey> {
-        let mut keys = vec![key.clone()];
+    /// Adds `key` to `keys`, and the keys of the epochs before it that its chain links open here.
+    fn mls_opened(&self, space: SpaceId, sp: &SpaceMls, key: &EpochKey, keys: &mut Vec<EpochKey>) {
         let mut k = key.clone();
         while let Some(link) = sp.links.get(&k.epoch) {
-            if self.epoch_key_held(space, link.epoch()) {
+            if self.epoch_key_held(space, link.epoch()) || keys.iter().any(|h| h.epoch == link.epoch()) {
                 break;
             }
             let Ok(prev) = link.open(&k) else { break };
-            keys.push(prev.clone());
-            k = prev;
+            keys.push(std::mem::replace(&mut k, prev));
         }
-        keys
+        keys.push(k);
     }
 
     /// After this device joined the group at `epoch` (a welcome or its external commit): the epoch's key, the keys
-    /// before it its links open, and the commits that queued meanwhile.
+    /// before it its links open, and the commits that queued meanwhile. All of it is stored at once, so the welcome and
+    /// its queue stay until then, and the join starts over after an error or a crash.
     fn mls_joined(
         &self,
         store: &mut Store,
@@ -1103,31 +1163,39 @@ impl StoreKeyring {
         log: &Log,
         epoch: u32,
     ) -> Result<Option<Applied>, StoreError> {
-        let certified = self.certified_fn(space);
-        let mut inner = self.mls.lock();
-        let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(None) };
+        let mut guard = self.mls.lock();
+        let Inner { spaces, revoked, .. } = &mut *guard;
+        let Some(sp) = spaces.get_mut(&space) else { return Ok(None) };
+        let certified = self.certified_but(space, &sp.meta.barred);
         let anchor = self.mls_anchor(space, epoch, &sp.meta.committed);
         let Some(group) = sp.group.as_ref() else { return Ok(None) };
         let ok = mls::check_leaves(log, &group.leaves(), &certified).is_ok();
         let key = anchor.and_then(|a| mls::epoch_key(group, space, epoch, &a).ok());
+        sp.welcome = None;
+        let queue = std::mem::take(&mut sp.queue);
+        let mut moved = Moved { clear: vec![WELCOME, QUEUE], ..Moved::default() };
         let Some(key) = key.filter(|_| ok) else {
             sp.group = None;
             sp.meta.stale = true;
-            self.save_group(store, space, sp, Moved { clear: vec![WELCOME], ..Moved::default() })?;
+            self.save_group(store, space, sp, moved)?;
             return Ok(None);
         };
         sp.meta.group_epoch = epoch;
         sp.meta.stale = false;
         sp.own = None;
         sp.meta.posted = false;
-        let keys = self.mls_opened(space, sp, &key);
-        self.save_group(store, space, sp, Moved { clear: vec![OWN, WELCOME], rows: Vec::new(), keys })?;
-        let queue = std::mem::take(&mut sp.queue);
-        store.mls_write(space, &[QUEUE], &[])?;
-        drop(inner);
-        for (ev, log) in queue.into_iter().filter(|(e, _)| e.epoch() > epoch) {
-            self.mls_apply(store, space, &ev, &log)?;
+        moved.clear.push(OWN);
+        self.mls_opened(space, sp, &key, &mut moved.keys);
+        for (ev, log) in queue {
+            if sp.group.is_none() || sp.meta.stale {
+                break;
+            }
+            // (One the server sent again is there twice.)
+            if ev.epoch() > sp.meta.group_epoch {
+                self.mls_step(space, sp, revoked, &ev, &log, &mut moved);
+            }
         }
+        self.save_group(store, space, sp, moved)?;
         Ok(None)
     }
 
@@ -1191,6 +1259,16 @@ impl StoreKeyring {
         epoch: u32,
         tree: Option<&[u8]>,
     ) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
+        self.mls_change(store, space, |store| self.mls_join(store, space, epoch, tree))
+    }
+
+    fn mls_join(
+        &self,
+        store: &mut Store,
+        space: SpaceId,
+        epoch: u32,
+        tree: Option<&[u8]>,
+    ) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
         let log = self.log(space);
         let certified = self.certified_fn(space);
         let certificates = self.certified_by_of(space).len();
@@ -1220,8 +1298,8 @@ impl StoreKeyring {
                 // The tree is gone (or doesn't fit): join by an external commit instead.
                 sp.queue.clear();
                 sp.meta.stale = true;
-                store.mls_write(space, &[WELCOME, QUEUE], &[])?;
-                Self::save_meta(store, space, &sp.meta)?;
+                let meta = postcard::to_stdvec(&sp.meta).map_err(|_| corrupt("meta"))?;
+                store.mls_write(space, &[WELCOME, QUEUE], &[(META, Vec::new(), Some(meta))])?;
                 return Ok(None);
             };
             sp.group = Some(group);
@@ -1290,10 +1368,12 @@ impl StoreKeyring {
     /// The external commit this device built for `space` from the group info of `epoch` ([`Self::mls_trees_wanted`])
     /// wasn't posted (the server refused it): not tried again from that group info.
     pub fn mls_external_failed(&self, store: &mut Store, space: SpaceId, epoch: u32) -> Result<(), StoreError> {
-        let mut inner = self.mls.lock();
-        let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(()) };
-        sp.meta.tried = Some(epoch);
-        Self::save_meta(store, space, &sp.meta)
+        self.mls_change(store, space, |store| {
+            let mut inner = self.mls.lock();
+            let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(()) };
+            sp.meta.tried = Some(epoch);
+            Self::save_meta(store, space, &sp.meta)
+        })
     }
 
     /// Keeps the tree of the epoch this device's commit started until the server has it.
@@ -1331,6 +1411,11 @@ impl StoreKeyring {
     /// Key packages this device posts: in each space where it belongs in the group and isn't (an MLS space, or a
     /// phase-1 space the policy would switch), once. Post each, then [`Self::mls_key_package_posted`].
     pub fn mls_key_package_events(&self, store: &mut Store) -> Result<Vec<(SpaceId, Vec<u8>)>, KeysError> {
+        // The first step of a pass: what a failed change left unread comes back for the others.
+        let unread: Vec<SpaceId> = self.mls.lock().unread.iter().copied().collect();
+        for space in unread {
+            self.mls_read_back(store, space)?;
+        }
         let me = self.account().identity_public();
         let policy = self.group_keys_policy();
         let spaces = self.private_logs();
@@ -1340,8 +1425,9 @@ impl StoreKeyring {
         // Key packages a commit couldn't add go from the store too.
         for (space, sp) in &mut inner.spaces {
             if !sp.dropped.is_empty() {
-                let rows: Vec<_> = sp.dropped.drain(..).map(|k| (PACKAGE, package_id(&k), None)).collect();
+                let rows: Vec<_> = sp.dropped.iter().map(|k| (PACKAGE, package_id(k), None)).collect();
                 store.mls_write(*space, &[], &rows)?;
+                sp.dropped.clear();
             }
         }
         for (space, log) in spaces {
@@ -1390,11 +1476,13 @@ impl StoreKeyring {
     /// This device's key package of `space` is posted.
     pub fn mls_key_package_posted(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
         let epoch = self.log(space).map(|l| l.epoch());
-        let mut inner = self.mls.lock();
-        let sp = inner.spaces.entry(space).or_default();
-        sp.meta.posted = true;
-        sp.meta.posted_at = epoch;
-        Self::save_meta(store, space, &sp.meta)
+        self.mls_change(store, space, |store| {
+            let mut inner = self.mls.lock();
+            let sp = inner.spaces.entry(space).or_default();
+            sp.meta.posted = true;
+            sp.meta.posted_at = epoch;
+            Self::save_meta(store, space, &sp.meta)
+        })
     }
 
     /// Records the devices this account keeps at a revocation ([`StoreKeyring::rotate_box`]): its other leaves go at
@@ -1430,11 +1518,12 @@ impl StoreKeyring {
     pub(crate) fn mls_note_revoked(&self, store: &mut Store, devices: &[DeviceId]) -> Result<(), StoreError> {
         let me = self.device_id();
         let mut inner = self.mls.lock();
-        let before = inner.revoked.len();
-        inner.revoked.extend(devices.iter().copied().filter(|d| *d != me));
-        if inner.revoked.len() != before {
-            let bytes: Vec<u8> = inner.revoked.iter().flat_map(|d| *d.as_bytes()).collect();
+        let mut revoked = inner.revoked.clone();
+        revoked.extend(devices.iter().copied().filter(|d| *d != me));
+        if revoked.len() != inner.revoked.len() {
+            let bytes: Vec<u8> = revoked.iter().flat_map(|d| *d.as_bytes()).collect();
             store.set_keyring_secret(REVOKED, &bytes)?;
+            inner.revoked = revoked;
         }
         Ok(())
     }
@@ -1618,18 +1707,23 @@ impl StoreKeyring {
         if !log.group_keys().is_mls() || log.pending_rotation() {
             return Ok(false);
         }
-        let mut inner = self.mls.lock();
-        let sp = inner.spaces.entry(space).or_default();
-        let newest =
-            self.held_keys(space, log.epoch() + 1).into_iter().rev().find(|k| !sp.meta.committed.contains(&k.epoch));
-        let Some(newest) = newest else { return Ok(false) };
-        // Seen for the first time: the timer starts now.
-        if sp.meta.phase1.is_none_or(|(e, ms)| e < newest.epoch || ms == 0) {
-            sp.meta.phase1 = Some((newest.epoch, now_ms));
-            Self::save_meta(store, space, &sp.meta)?;
+        let last = self.mls_change(store, space, |store| {
+            let mut inner = self.mls.lock();
+            let sp = inner.spaces.entry(space).or_default();
+            let held = self.held_keys(space, log.epoch() + 1);
+            let Some(newest) = held.into_iter().rev().find(|k| !sp.meta.committed.contains(&k.epoch)) else {
+                return Ok(None);
+            };
+            // Seen for the first time: the timer starts now.
+            if sp.meta.phase1.is_none_or(|(e, ms)| e < newest.epoch || ms == 0) {
+                sp.meta.phase1 = Some((newest.epoch, now_ms));
+                Self::save_meta(store, space, &sp.meta)?;
+            }
+            Ok::<_, StoreError>(sp.meta.phase1.map(|(_, ms)| ms))
+        })?;
+        if last.is_none() {
+            return Ok(false);
         }
-        let last = sp.meta.phase1.map(|(_, ms)| ms);
-        drop(inner);
         Ok(self.group_keys_policy().pq_rotation_due(
             &log,
             &self.account().identity_public(),
@@ -2779,13 +2873,8 @@ mod tests {
     /// The store fails while a device takes its own commit back: the event comes again, and it takes it then.
     #[test]
     fn a_failed_write_while_taking_its_commit_back_loses_nothing() {
-        let path = std::env::temp_dir().join(format!("teisync-mls-{}.db", DeviceId::new_random()));
-        let alice = Arc::new(AccountKeys::generate().unwrap());
-        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
-        let mut store = Store::open(&path, schema, Arc::new(SystemClock)).unwrap();
-        let ring = StoreKeyring::open(&mut store, alice.clone()).unwrap();
-        ring.set_group_keys_policy(GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(0));
-        let mut a1 = Dev { ring, store };
+        let disk = Disk::new();
+        let mut a1 = disk.open(&Arc::new(AccountKeys::generate().unwrap()));
         let space = SpaceId::new_v7(9);
         let mut w = World { space, trees: BTreeMap::new(), log: a1.ring.create_events(space, 1).unwrap() };
         w.catch_up(&mut a1);
@@ -2793,7 +2882,6 @@ mod tests {
         assert!(a1.ring.mls_keep(&mut a1.store, space, &switch).unwrap());
         let at = w.log.len();
         w.log.extend(switch);
-        let other = rusqlite::Connection::open(&path).unwrap();
         let mut failed = 0;
         for (i, e) in w.log.clone().iter().enumerate().skip(at) {
             let commit = matches!(
@@ -2801,11 +2889,9 @@ mod tests {
                 Ok(KeyPayload::Mls(ev)) if matches!(ev.kind(), MlsKind::Commit { .. })
             );
             if commit {
-                let full = "CREATE TRIGGER full BEFORE INSERT ON _ts_key_mls WHEN NEW.kind = 1 \
-                            BEGIN SELECT RAISE(ABORT, 'full'); END";
-                other.execute_batch(full).unwrap();
+                disk.fail("INSERT ON _ts_key_mls WHEN NEW.kind = 1");
                 failed += u32::from(a1.ring.receive(&mut a1.store, space, Seq(i as u64 + 1), e).is_err());
-                other.execute_batch("DROP TRIGGER full").unwrap();
+                disk.heal();
             }
             a1.ring.receive(&mut a1.store, space, Seq(i as u64 + 1), e).unwrap();
         }
@@ -2814,20 +2900,56 @@ mod tests {
         let n = a1.ring.log(space).unwrap().epoch();
         assert!(key(&a1, space, n).is_some() && w.trees.contains_key(&n));
         assert_eq!(made_rows(&a1, space), 0);
-        drop((a1, other));
-        for end in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+    }
+
+    /// A device's store in a file, where writes can be made to fail; the file goes with this, also when a test fails.
+    struct Disk {
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for Disk {
+        fn drop(&mut self) {
+            for end in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{end}", self.path.display()));
+            }
         }
     }
 
+    impl Disk {
+        fn new() -> Self {
+            Self { path: std::env::temp_dir().join(format!("teisync-mls-{}.db", DeviceId::new_random())) }
+        }
+
+        /// The device with this store: a new one, or the same after a restart.
+        fn open(&self, account: &Arc<AccountKeys>) -> Dev {
+            let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+            let mut store = Store::open(&self.path, schema, Arc::new(SystemClock)).unwrap();
+            let ring = StoreKeyring::open(&mut store, account.clone()).unwrap();
+            ring.set_group_keys_policy(GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(0));
+            Dev { ring, store }
+        }
+
+        fn sql(&self, sql: &str) {
+            rusqlite::Connection::open(&self.path).unwrap().execute_batch(sql).unwrap();
+        }
+
+        /// From here on, the write `what` ("INSERT ON some_table") fails.
+        fn fail(&self, what: &str) {
+            self.sql(&format!("CREATE TRIGGER full BEFORE {what} BEGIN SELECT RAISE(ABORT, 'full'); END"));
+        }
+
+        fn heal(&self) {
+            self.sql("DROP TRIGGER full");
+        }
+    }
+
+    const KEY_WRITE: &str = "INSERT ON _ts_key_epoch";
+    const CURSOR_WRITE: &str = "UPDATE OF cursor ON _ts_key_space";
+
     /// Alice's device and Bob's, whose store is a file; she switched their space to MLS, and he has the welcome.
-    fn with_store_on_disk(bob: &Arc<AccountKeys>) -> (World, Dev, Dev, std::path::PathBuf) {
-        let path = std::env::temp_dir().join(format!("teisync-mls-{}.db", DeviceId::new_random()));
-        let mut a1 = dev(&Arc::new(AccountKeys::generate().unwrap()));
-        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
-        let mut store = Store::open(&path, schema, Arc::new(SystemClock)).unwrap();
-        let ring = StoreKeyring::open(&mut store, bob.clone()).unwrap();
-        let mut b1 = Dev { ring, store };
+    fn with_store_on_disk(bob: &Arc<AccountKeys>) -> (World, Dev, Dev, Disk) {
+        let disk = Disk::new();
+        let (mut a1, mut b1) = (dev(&Arc::new(AccountKeys::generate().unwrap())), disk.open(bob));
         let space = SpaceId::new_v7(9);
         let mut w = World { space, trees: BTreeMap::new(), log: a1.ring.create_events(space, 1).unwrap() };
         w.catch_up(&mut a1);
@@ -2836,100 +2958,201 @@ mod tests {
         w.log.push(b1.ring.device_event(1).unwrap());
         w.catch_up(&mut a1);
         w.catch_up(&mut b1);
-        b1.ring.set_group_keys_policy(GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(1));
         post_packages(&mut w, &mut [&mut b1]);
         w.catch_up(&mut a1);
         let switch = a1.ring.switch_events(space).unwrap().unwrap();
         w.post(&mut [&mut a1, &mut b1], switch);
-        (w, a1, b1, path)
+        (w, a1, b1, disk)
     }
 
-    /// `d` after a restart from its store on disk.
-    fn reopen(d: Dev, account: &Arc<AccountKeys>, path: &std::path::Path) -> Dev {
-        drop(d);
-        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
-        let mut store = Store::open(path, schema, Arc::new(SystemClock)).unwrap();
-        let ring = StoreKeyring::open(&mut store, account.clone()).unwrap();
-        Dev { ring, store }
-    }
-
-    fn remove_db(path: &std::path::Path) {
-        for end in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+    /// Both hold the same keys of the epochs `from` on, and the group goes on for both.
+    fn assert_in_step(w: &mut World, a1: &mut Dev, b1: &mut Dev, from: u32, what: &str) {
+        let space = w.space;
+        w.catch_up(b1);
+        w.catch_up(a1);
+        let next = rotate(b1, space, false);
+        w.post(&mut [&mut *a1, &mut *b1], next);
+        for e in from..=a1.ring.log(space).unwrap().epoch() {
+            assert!(key(b1, space, e).is_some() && key(b1, space, e) == key(a1, space, e), "epoch {e}: {what}");
         }
     }
 
-    /// The same for a join by a welcome: the write fails, the device restarts, and it joins by that welcome again.
-    #[test]
-    fn a_failed_write_while_joining_keeps_the_welcome() {
-        let bob = Arc::new(AccountKeys::generate().unwrap());
-        let (w, a1, mut b1, path) = with_store_on_disk(&bob);
-        let space = w.space;
-        let n = a1.ring.log(space).unwrap().epoch();
-        assert_eq!(b1.ring.mls_trees_wanted(), vec![(space, n)]);
-        let other = rusqlite::Connection::open(&path).unwrap();
-        let full = "CREATE TRIGGER full BEFORE INSERT ON _ts_key_epoch BEGIN SELECT RAISE(ABORT, 'full'); END";
-        other.execute_batch(full).unwrap();
-        assert!(b1.ring.mls_tree(&mut b1.store, space, n, Some(&w.trees[&n])).is_err());
-        other.execute_batch("DROP TRIGGER full").unwrap();
-        b1 = reopen(b1, &bob, &path);
-        assert!(w.fetch(&mut [&mut b1]).is_empty(), "no external commit needed");
-        assert!(key(&b1, space, n).is_some() && key(&b1, space, n) == key(&a1, space, n));
-        drop((b1, other));
-        remove_db(&path);
-    }
-
-    /// The group and its epoch's key are stored together: a write that fails while a commit is taken, this device's own
-    /// or another's, loses neither, whether the device goes on or restarts before the event comes again.
+    /// The group and its epoch's key are stored together: writes that fail while a commit is taken, this device's own
+    /// or another's, lose neither, whatever the device does before the event comes again.
     #[test]
     fn a_failed_write_never_leaves_the_group_past_an_epoch_without_its_key() {
-        let key_write = "BEFORE INSERT ON _ts_key_epoch";
-        let cursor_write = "BEFORE UPDATE OF cursor ON _ts_key_space";
-        for (own, restarts, full) in [
-            (true, true, key_write),
-            (true, false, key_write),
-            (false, true, key_write),
-            (false, false, key_write),
-            (true, true, cursor_write),
-            (true, false, cursor_write),
-            (false, true, cursor_write),
-            (false, false, cursor_write),
-        ] {
-            let what = format!("own commit: {own}, restarts: {restarts}, {full}");
-            let bob = Arc::new(AccountKeys::generate().unwrap());
-            let (mut w, mut a1, mut b1, path) = with_store_on_disk(&bob);
-            let space = w.space;
-            w.fetch(&mut [&mut b1]);
-            let commit = rotate(if own { &b1 } else { &a1 }, space, false);
-            if own {
-                assert!(b1.ring.mls_keep(&mut b1.store, space, &commit).unwrap());
-            }
-            let at = w.log.len();
-            w.log.extend(commit);
-            let other = rusqlite::Connection::open(&path).unwrap();
-            // The `Rotate`, then its commit, whose write fails.
-            b1.ring.receive(&mut b1.store, space, Seq(at as u64 + 1), &w.log[at]).unwrap();
-            other.execute_batch(&format!("CREATE TRIGGER full {full} BEGIN SELECT RAISE(ABORT, 'full'); END")).unwrap();
-            assert!(b1.ring.receive(&mut b1.store, space, Seq(at as u64 + 2), &w.log[at + 1]).is_err(), "{what}");
-            other.execute_batch("DROP TRIGGER full").unwrap();
-            if restarts {
-                b1 = reopen(b1, &bob, &path);
-            }
-            let changed = b1.ring.receive(&mut b1.store, space, Seq(at as u64 + 2), &w.log[at + 1]).unwrap();
-            assert!(changed, "what waits for the key opens now ({what})");
-            w.catch_up(&mut b1);
-            w.catch_up(&mut a1);
-            let n = b1.ring.log(space).unwrap().epoch();
-            assert!(key(&b1, space, n).is_some() && key(&b1, space, n) == key(&a1, space, n), "{what}");
-            assert_eq!(b1.store.keyring_rows().unwrap().epochs.iter().filter(|(_, e, _)| *e == n).count(), 1);
-            assert_eq!(made_rows(&b1, space), 0);
-            // And both go on from there.
-            let next = rotate(&b1, space, false);
-            w.post(&mut [&mut a1, &mut b1], next);
-            assert!(key(&b1, space, n + 1).is_some() && key(&b1, space, n + 1) == key(&a1, space, n + 1), "{what}");
-            drop((b1, other));
-            remove_db(&path);
+        #[derive(Clone, Copy, Debug)]
+        enum Then {
+            Nothing,
+            /// The event comes again and fails again.
+            FailAgain,
+            /// The space's bookkeeping is written for another reason.
+            WriteMeta,
         }
+        for own in [true, false] {
+            for restarts in [true, false] {
+                for full in [KEY_WRITE, CURSOR_WRITE] {
+                    for then in [Then::Nothing, Then::FailAgain, Then::WriteMeta] {
+                        let what = format!("own commit: {own}, restarts: {restarts}, {full}, {then:?}");
+                        let bob = Arc::new(AccountKeys::generate().unwrap());
+                        let (mut w, mut a1, mut b1, disk) = with_store_on_disk(&bob);
+                        let space = w.space;
+                        w.fetch(&mut [&mut b1]);
+                        let commit = rotate(if own { &b1 } else { &a1 }, space, false);
+                        if own {
+                            assert!(b1.ring.mls_keep(&mut b1.store, space, &commit).unwrap());
+                        }
+                        let at = w.log.len();
+                        w.log.extend(commit);
+                        // The `Rotate`, then its commit, whose write fails.
+                        b1.ring.receive(&mut b1.store, space, Seq(at as u64 + 1), &w.log[at]).unwrap();
+                        let take =
+                            |b1: &mut Dev| b1.ring.receive(&mut b1.store, space, Seq(at as u64 + 2), &w.log[at + 1]);
+                        disk.fail(full);
+                        assert!(take(&mut b1).is_err(), "{what}");
+                        if matches!(then, Then::FailAgain) {
+                            assert!(take(&mut b1).is_err(), "{what}");
+                        }
+                        disk.heal();
+                        if matches!(then, Then::WriteMeta) {
+                            b1.ring.pq_rotation_due(&mut b1.store, space, 1).unwrap();
+                        }
+                        if restarts {
+                            drop(b1);
+                            b1 = disk.open(&bob);
+                        }
+                        assert!(take(&mut b1).unwrap(), "what waits for the key opens now ({what})");
+                        assert_eq!(made_rows(&b1, space), 0);
+                        let n = b1.ring.log(space).unwrap().epoch();
+                        assert_in_step(&mut w, &mut a1, &mut b1, n, &what);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A join by a welcome whose write fails starts over, with or without a restart: the welcome stays, and so do the
+    /// commits that came after it, whichever of their keys couldn't be written.
+    #[test]
+    fn a_failed_write_while_joining_keeps_the_welcome_and_what_came_after() {
+        for restarts in [true, false] {
+            for failing in [Some(0), Some(1), Some(2), None] {
+                let what = format!("restarts: {restarts}, failing key: {failing:?}");
+                let bob = Arc::new(AccountKeys::generate().unwrap());
+                let (mut w, mut a1, mut b1, disk) = with_store_on_disk(&bob);
+                let space = w.space;
+                let n = a1.ring.log(space).unwrap().epoch();
+                for _ in 0..2 {
+                    let commit = rotate(&a1, space, false);
+                    w.post(&mut [&mut a1], commit);
+                }
+                // The last commit comes twice, as its cursor wasn't stored the first time.
+                let last = w.log.iter().rposition(|e| !commit_hashes(std::slice::from_ref(e)).is_empty()).unwrap();
+                for (i, e) in w.log.iter().enumerate().skip(b1.ring.key_cursor(space).unwrap().0 as usize) {
+                    if i == last {
+                        disk.fail(CURSOR_WRITE);
+                        assert!(b1.ring.receive(&mut b1.store, space, Seq(i as u64 + 1), e).is_err());
+                        disk.heal();
+                    }
+                    b1.ring.receive(&mut b1.store, space, Seq(i as u64 + 1), e).unwrap();
+                }
+                assert_eq!(b1.ring.mls_trees_wanted(), vec![(space, n)]);
+                if let Some(failing) = failing {
+                    disk.fail(&format!("{KEY_WRITE} WHEN NEW.epoch = {}", n + failing));
+                    assert!(b1.ring.mls_tree(&mut b1.store, space, n, Some(&w.trees[&n])).is_err(), "{what}");
+                    disk.heal();
+                }
+                if restarts {
+                    drop(b1);
+                    b1 = disk.open(&bob);
+                }
+                assert_eq!(b1.ring.mls_trees_wanted(), vec![(space, n)], "it asks again ({what})");
+                assert!(w.fetch(&mut [&mut b1]).is_empty(), "no external commit needed");
+                assert_eq!(b1.ring.mls_trees_wanted(), []);
+                assert_in_step(&mut w, &mut a1, &mut b1, n, &what);
+            }
+        }
+    }
+
+    /// A store that can't be read either after a failed write: the device shows no group meanwhile, and has it again on
+    /// the next pass, without a restart.
+    #[test]
+    fn a_space_that_could_not_be_read_back_is_read_on_the_next_pass() {
+        let bob = Arc::new(AccountKeys::generate().unwrap());
+        let (mut w, mut a1, mut b1, disk) = with_store_on_disk(&bob);
+        let space = w.space;
+        w.fetch(&mut [&mut b1]);
+        let n = b1.ring.log(space).unwrap().epoch();
+        let commit = rotate(&a1, space, false);
+        let at = w.log.len();
+        w.log.extend(commit);
+        b1.ring.receive(&mut b1.store, space, Seq(at as u64 + 1), &w.log[at]).unwrap();
+        disk.sql("ALTER TABLE _ts_key_mls RENAME TO away");
+        assert!(b1.ring.receive(&mut b1.store, space, Seq(at as u64 + 2), &w.log[at + 1]).is_err());
+        assert_eq!(b1.ring.mls_spaces(), vec![]);
+        assert!(b1.ring.mls_key_package_events(&mut b1.store).is_err());
+        disk.sql("ALTER TABLE away RENAME TO _ts_key_mls");
+        assert_eq!(b1.ring.mls_key_package_events(&mut b1.store).unwrap(), vec![]);
+        assert_eq!(b1.ring.mls_spaces(), vec![space]);
+        assert_in_step(&mut w, &mut a1, &mut b1, n, "read back");
+    }
+
+    /// A group whose stored state doesn't open is gone, and the device joins again, also after another restart.
+    #[test]
+    fn a_group_that_does_not_open_is_joined_again() {
+        let bob = Arc::new(AccountKeys::generate().unwrap());
+        let (w, _, mut b1, disk) = with_store_on_disk(&bob);
+        let space = w.space;
+        w.fetch(&mut [&mut b1]);
+        assert_eq!(b1.ring.mls_trees_wanted(), vec![]);
+        b1.store.mls_write(space, &[], &[(STATE, vec![], Some(vec![0]))]).unwrap();
+        for _ in 0..2 {
+            drop(b1);
+            b1 = disk.open(&bob);
+            assert_eq!(b1.ring.mls_spaces(), vec![]);
+            assert_eq!(b1.ring.mls_trees_wanted().len(), 1, "for an external join");
+        }
+    }
+
+    /// A commit that couldn't be kept isn't posted, and leaves nothing behind: the device builds another and takes that
+    /// one, be it a switch, a rekey or an external join.
+    #[test]
+    fn a_commit_that_could_not_be_kept_is_built_again() {
+        let bob = Arc::new(AccountKeys::generate().unwrap());
+        let (mut w, mut a1, mut b1, disk) = with_store_on_disk(&bob);
+        let space = w.space;
+        w.fetch(&mut [&mut b1]);
+        let own = SpaceId::new_v7(10);
+        let mut mine = World { space: own, trees: BTreeMap::new(), log: b1.ring.create_events(own, 1).unwrap() };
+        mine.catch_up(&mut b1);
+        let keep = |w: &mut World, b1: &mut Dev, build: &dyn Fn(&mut Dev) -> Vec<Vec<u8>>| {
+            let events = build(b1);
+            disk.fail("INSERT ON _ts_key_mls WHEN NEW.kind = 11");
+            assert!(b1.ring.mls_keep(&mut b1.store, w.space, &events).is_err());
+            disk.heal();
+            assert_eq!(made_rows(b1, w.space), 0);
+            let events = build(b1);
+            assert!(b1.ring.mls_keep(&mut b1.store, w.space, &events).unwrap());
+            w.log.extend(events);
+            w.catch_up(b1);
+            let n = b1.ring.log(w.space).unwrap().epoch();
+            assert!(key(b1, w.space, n).is_some() && w.trees.contains_key(&n));
+            n
+        };
+        keep(&mut mine, &mut b1, &|d| d.ring.switch_events(own).unwrap().unwrap());
+        keep(&mut w, &mut b1, &|d| rotate(d, space, false));
+        {
+            let mut inner = b1.ring.mls.lock();
+            let meta = &mut inner.spaces.get_mut(&space).unwrap().meta;
+            meta.stale = true;
+            StoreKeyring::save_meta(&mut b1.store, space, meta).unwrap();
+        }
+        let trees = w.trees.clone();
+        let n = keep(&mut w, &mut b1, &|d| {
+            let (space, epoch) = d.ring.mls_trees_wanted()[0];
+            d.ring.mls_tree(&mut d.store, space, epoch, Some(&trees[&epoch])).unwrap().unwrap()
+        });
+        assert_in_step(&mut w, &mut a1, &mut b1, n, "after an external join");
     }
 
     /// The first kept commit stays though the server answered it with a conflict: a proxy may have posted it twice, and

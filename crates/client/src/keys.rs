@@ -420,8 +420,6 @@ impl StoreKeyring {
         }
         (st.received, st.wraps_due, st.set_aside) = (kept(RECEIVED)?, kept(WRAPS_DUE)?, kept(SET_ASIDE)?);
         st.top_up = !st.boxes.is_empty();
-        #[cfg(feature = "mls")]
-        let logs = st.logs.clone();
         let ring = Self {
             account,
             schema: store.shared_schema(),
@@ -434,7 +432,7 @@ impl StoreKeyring {
             mls: crate::mls::MlsState::default(),
         };
         #[cfg(feature = "mls")]
-        ring.mls_load(store, &logs)?;
+        ring.mls_load(store)?;
         Ok(ring)
     }
 
