@@ -33,6 +33,16 @@ newer node's back-fill has read them (at start, then hourly). The first start af
 private space once, in the background; later starts read only what is new. The migration (`0052_change_months` on
 Postgres and SQLite, `0048_change_months` on MySQL) adds an empty table and a column with a constant default to `spaces`.
 
+### A refusal asked about again keeps its reason (#444)
+
+When the answer to a push is lost, the device sends the push again. A change the server had refused for good now comes
+back with the first answer's message (`missing_ref: …`) instead of its bare code (`invalid`). Nothing to change in
+apps. The migration (`0053_refusal_messages` on Postgres and SQLite, `0049_refusal_messages` on MySQL) adds a nullable
+column to `dedupe`, filled for refused changes only. Nodes on the older build work beside newer ones; what they refused,
+and refusals from before the upgrade, still come back as the code. So do refusals worded by an app's own mutation
+handler or access policy when the schema has `server_encrypt` fields: the wording may quote such a value, so it isn't
+stored. Messages are at most 1,024 bytes; a longer one is cut in the first answer too.
+
 ### Sign-out and local spaces on Swift and Kotlin (#213)
 
 Additive, nothing to change. Apps on the bindings can now do the whole sign-out of design §8b, not just the wipe:

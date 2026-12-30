@@ -707,7 +707,7 @@ impl<S: SyncStore> Server<S> {
                 if let (Envelope::Plain(cs), Verdict::Accept(_)) = (e, &*v)
                     && cs.ops.iter().any(|op| writes_encrypted(schema, op))
                 {
-                    *v = Verdict::Refuse(ErrorKind::Unsupported, why.clone());
+                    *v = Verdict::refuse(ErrorKind::Unsupported, why.as_str());
                 }
             }
             return Ok(Sealed::AsTheyAre);
@@ -734,7 +734,7 @@ impl<S: SyncStore> Server<S> {
                     Ok(ops) => ops.map(|ops| Envelope::Plain(with_ops(cs, ops))),
                     Err((kind, why)) => {
                         waits = kind == ErrorKind::Retry;
-                        *v = if waits { Verdict::Later(kind, why) } else { Verdict::Refuse(kind, why) };
+                        *v = if waits { Verdict::Later(kind, why) } else { Verdict::refuse(kind, why) };
                         None
                     }
                 },

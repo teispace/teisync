@@ -557,6 +557,10 @@ The server merges and delivers records without opening sealed values, so these a
 - **A mutation's arguments are dropped** from a change that writes to a collection with encrypted fields, or with
   visibility (§6.3.2): they repeat field values in a shape only the app knows. The handler gets them; the log and other devices get the name and
   version with null arguments. The ops are the truth (§4.3).
+- **A refusal is remembered as its code only** when an app's mutation handler or access policy worded it, as those
+  words may quote a value. The server keeps a refused change's code and message, to answer a push that comes again
+  the same way, until the space is deleted or its history pruned. With a schema that has no `server_encrypt` field
+  the app's words are kept too, in the clear, so they shouldn't quote what mustn't stay.
 - Refused with `invalid`: an encrypted `subject_key` field on a record with no subject yet, a subject that isn't an
   id, another subject for a record that has one, and an op that doesn't fit an encrypted field (merging would skip
   it, but the log would keep its value).

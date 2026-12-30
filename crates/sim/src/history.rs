@@ -138,19 +138,6 @@ impl History {
         seen.kv.retain(|(s, c, k), _| *s != space || !keys.contains(&(*c, k.as_slice())));
     }
 
-    /// Whether change `change` points a strict ref at a record (null clears one and is never refused).
-    pub(crate) fn points_strict_ref(&self, change: ChangeId) -> bool {
-        let Some((_, cs)) = self.changes.get(&change) else { return false };
-        let strict = |coll: CollectionId, tag: FieldTag| {
-            self.schema.by_id(coll).and_then(|c| c.field_by_tag(tag)).is_some_and(|f| f.strict)
-        };
-        cs.ops.iter().any(|op| match op {
-            Op::Create { coll, fields, .. } => fields.iter().any(|(t, v)| strict(*coll, *t) && !v.is_null()),
-            Op::Set { coll, tag, value, .. } => strict(*coll, *tag) && !value.is_null(),
-            _ => false,
-        })
-    }
-
     fn kind(&self, coll: CollectionId, tag: FieldTag) -> MergeKind {
         self.schema.by_id(coll).and_then(|c| c.merge_kind(tag)).unwrap_or(MergeKind::Lww)
     }
