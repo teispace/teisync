@@ -90,6 +90,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0050_mls_trees.sql"),
     include_str!("migrations/0051_record_redirects.sql"),
     include_str!("migrations/0052_change_months.sql"),
+    include_str!("migrations/0053_refusal_messages.sql"),
 ];
 
 /// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
@@ -368,7 +369,7 @@ async fn known_changes<C: GenericClient>(
     let ids: Vec<&[u8]> = ids.iter().map(|i| &i.as_bytes()[..]).collect();
     let stmt = c
         .prepare_cached(
-            "SELECT change_id, device_id, device_seq, seq, rejected FROM dedupe
+            "SELECT change_id, device_id, device_seq, seq, rejected, message FROM dedupe
              WHERE tenant_id = $1 AND space_id = $2 AND change_id = ANY($3)",
         )
         .await
@@ -381,7 +382,7 @@ async fn known_changes<C: GenericClient>(
                 device_id: r.id(1, DeviceId::from_slice, "device id")?,
                 device_seq: DeviceSeq(get::<i64>(r, 2)? as u64),
                 outcome: match get::<Option<String>>(r, 4)? {
-                    Some(code) => KnownOutcome::Rejected(code),
+                    Some(code) => KnownOutcome::Rejected { code, message: get(r, 5)? },
                     None => KnownOutcome::Accepted(r.seq(3)?),
                 },
             })
@@ -5360,6 +5361,7 @@ impl PgWrite {
         let mut at = head;
         let mut dedupe_seq = Vec::with_capacity(batch.entries.len());
         let mut rejected: Vec<Option<&str>> = Vec::with_capacity(batch.entries.len());
+        let mut messages: Vec<Option<&str>> = Vec::with_capacity(batch.entries.len());
         let (mut col_seq, mut col_device, mut col_device_seq, mut col_hlc, mut col_body, mut col_change) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut indexed = Vec::new();
@@ -5375,12 +5377,16 @@ impl PgWrite {
                     col_hlc.push(ch.hlc.as_u64() as i64);
                     col_body.push(ch.body.as_slice());
                     rejected.push(None);
+                    messages.push(None);
                     if let Some((key, first)) = ch.series {
                         indexed.push((key, first, *seq, ch.body.len()));
                     }
                     month_rows.extend(ch.months.iter().map(|m| (m.as_slice(), seq.0 as i64)));
                 }
-                (BatchEntry::Reject(r), _) => rejected.push(Some(r.code.as_str())),
+                (BatchEntry::Reject(r), _) => {
+                    rejected.push(Some(r.code.as_str()));
+                    messages.push(r.message.as_deref());
+                }
                 (BatchEntry::Accept(_), None) => {
                     return Err(StoreError::backend(ErrorKind::Internal, "unplanned entry"));
                 }
@@ -5406,12 +5412,14 @@ impl PgWrite {
             let e_dseq: Vec<i64> = batch.entries.iter().map(|e| e.device_seq().0 as i64).collect();
             let stmt = c
                 .prepare_cached(
-                    "INSERT INTO dedupe (tenant_id, space_id, change_id, device_id, device_seq, seq, rejected)
-                     SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bytea[], $5::bigint[], $6::bigint[], $7::text[])",
+                    "INSERT INTO dedupe (tenant_id, space_id, change_id, device_id, device_seq, seq, rejected,
+                                         message)
+                     SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bytea[], $5::bigint[], $6::bigint[], $7::text[],
+                                                  $8::text[])",
                 )
                 .await
                 .pg()?;
-            c.execute(&stmt, &[&tb, &sb, &ids, &e_dev, &e_dseq, &dedupe_seq, &rejected]).await.pg()?;
+            c.execute(&stmt, &[&tb, &sb, &ids, &e_dev, &e_dseq, &dedupe_seq, &rejected, &messages]).await.pg()?;
 
             let d_id: Vec<&[u8]> = plan.device_seqs.iter().map(|(d, _)| &d.as_bytes()[..]).collect();
             let d_seq: Vec<i64> = plan.device_seqs.iter().map(|(_, n)| n.0 as i64).collect();

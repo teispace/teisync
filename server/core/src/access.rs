@@ -18,7 +18,8 @@ pub trait Access: Send + Sync {
     /// Whether this membership (or none) may read the space's log.
     fn can_read(&self, space: &SpaceInfo, member: Option<&Member>) -> bool;
     /// Whether an active member may write this change; the error is the refusal sent back. In private spaces the
-    /// change is sealed, so only its header can be checked.
+    /// change is sealed, so only its header can be checked. Its message is stored as a handler's
+    /// is ([`IntentResult`](crate::IntentResult)).
     fn can_write(
         &self,
         space: &SpaceInfo,

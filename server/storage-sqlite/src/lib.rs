@@ -85,6 +85,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0050_mls_trees.sql"),
     include_str!("0051_record_redirects.sql"),
     include_str!("0052_change_months.sql"),
+    include_str!("0053_refusal_messages.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -4703,27 +4704,23 @@ fn known_all(conn: &Connection, t: TenantId, s: SpaceId, ids: Vec<ChangeId>) -> 
 }
 
 fn known(conn: &Connection, t: TenantId, s: SpaceId, c: ChangeId) -> Result<Option<KnownChange>, StoreError> {
-    let raw: Option<(Vec<u8>, i64, i64, Option<String>)> = conn
+    let mut st = conn
         .prepare_cached(
-            "SELECT device_id, device_seq, seq, rejected FROM dedupe
+            "SELECT device_id, device_seq, seq, rejected, message FROM dedupe
              WHERE tenant_id = ?1 AND space_id = ?2 AND change_id = ?3",
         )
-        .db()?
-        .query_row(params![t.as_bytes(), s.as_bytes(), c.as_bytes()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
-        .optional()
         .db()?;
-    let Some((device, device_seq, seq, rejected)) = raw else { return Ok(None) };
-    Ok(Some(KnownChange {
-        change_id: c,
-        device_id: id(&device, DeviceId::from_slice, "device id")?,
-        device_seq: DeviceSeq(device_seq as u64),
-        outcome: match rejected {
-            Some(code) => KnownOutcome::Rejected(code),
-            None => KnownOutcome::Accepted(Seq(seq as u64)),
-        },
-    }))
+    one(&mut st, params![t.as_bytes(), s.as_bytes(), c.as_bytes()], |r| {
+        Ok(KnownChange {
+            change_id: c,
+            device_id: Columns::id(r, 0, DeviceId::from_slice, "device id")?,
+            device_seq: DeviceSeq(r.int(1)? as u64),
+            outcome: match r.opt_text(3)? {
+                Some(code) => KnownOutcome::Rejected { code, message: r.opt_text(4)? },
+                None => KnownOutcome::Accepted(r.seq(2)?),
+            },
+        })
+    })
 }
 
 /// A [`SpaceAuthor`] from its columns.
@@ -4913,7 +4910,7 @@ fn commit_batch(
     let (tb, sb) = (t.as_bytes(), s.as_bytes());
     let mut at = head;
     for (e, seq) in batch.entries.iter().zip(&plan.seqs) {
-        let rejected = match (e, seq) {
+        let (rejected, message) = match (e, seq) {
             (BatchEntry::Accept(c), Some(seq)) => {
                 at = *seq;
                 tx.prepare_cached(
@@ -4944,14 +4941,14 @@ fn commit_batch(
                     .execute(params![tb, sb, month.as_slice(), seq.0 as i64])
                     .db()?;
                 }
-                None
+                (None, None)
             }
-            (BatchEntry::Reject(r), _) => Some(r.code.as_str()),
+            (BatchEntry::Reject(r), _) => (Some(r.code.as_str()), r.message.as_deref()),
             (BatchEntry::Accept(_), None) => return Err(StoreError::backend(ErrorKind::Internal, "unplanned entry")),
         };
         tx.prepare_cached(
-            "INSERT INTO dedupe (tenant_id, space_id, change_id, device_id, device_seq, seq, rejected)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO dedupe (tenant_id, space_id, change_id, device_id, device_seq, seq, rejected, message)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .db()?
         .execute(params![
@@ -4961,7 +4958,8 @@ fn commit_batch(
             e.device_id().as_bytes(),
             e.device_seq().0 as i64,
             at.0 as i64,
-            rejected
+            rejected,
+            message
         ])
         .db()?;
     }
