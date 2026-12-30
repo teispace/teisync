@@ -233,9 +233,13 @@ it like any wrap.
 
 History: a commit may carry `prev`, a `ChainLink`: the previous epoch's key sealed under the new epoch key's `prev`
 subkey (XChaCha20-Poly1305, associated data `teisync/v1/prev ‖ space ‖ n ‖ prev`). The switch's commit links the
-first MLS epoch to the last phase-1 epoch. A commit that adds an account without history carries none, and so does
-an external commit whose author lacks the previous key (§8.8: one whose author holds it carries the link); an admin
-can still hand out old keys with wraps.
+first MLS epoch to the last phase-1 epoch. A phase-1 rotation of an MLS space carries no link, so the next commit's
+goes back to the last MLS epoch (a member's devices have the phase-1 keys between by their wraps): a device that joins
+later would otherwise find the MLS epochs before the rotation closed. Not past an invitation without history, whose
+account opens the commit's key too: there it links to the phase-1 epoch that invitation started. (An invitation with
+history whose author's own rotation is the next log entry looks the same and also ends the chain.) An external commit
+whose author lacks the key carries none (§8.8: one whose author holds it carries the link); an admin can still hand out
+old keys with wraps.
 
 ### 7.5 Policy
 
@@ -411,11 +415,13 @@ step meanwhile). Now:
   - A device commits only once it holds the previous epoch's key. A `Rotate` can arrive before its commit when a batch is split across pull pages.
   - The admin whose switch lost drops the group it made, so it takes the winner's welcome.
   - An external commit carries a chain link when its author holds the previous epoch's key.
+  - A device out of step posts no external commit while the group still has a leaf the log doesn't keep (a device revoked in a phase-1 epoch): it can't take that leaf out, so every member refused the commit, fell out of step too, and all joined again without end. Any member's device now takes such leaves out (an admin's and the group's first at once, the others in turn, seconds later, if they are still there); the device joins from the group info that comes with it.
   - The SDK tells its engine about keys gained when a fetched tree completes a join.
 - **Devices.** `check_commit` and `check_leaves` treat a device the log names revoked as no device of the group: every
   commit after the entry removes it, no add or external commit brings it back, and a welcome into a group that keeps
   it doesn't check out. Key packages of such devices are dropped. A device named there posts no key package and asks
   for no tree. The devices an account revoked that its log doesn't name yet count for what its own devices commit,
   not for checking which leaves others' commits keep, so every member checks those the same way; a commit sent by one of
-  them is still refused by the account's own devices (a revoked phone can't take the account's other devices out
-  before the entry lands).
+  them is still refused by the account's own devices when it takes another of them out (a revoked phone can't do that
+  before the entry lands). Any other commit of it they take, as every member does: refused, they fell out of step and
+  never got the key of what was written in that epoch (simulation seed 675).
