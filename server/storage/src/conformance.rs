@@ -26,9 +26,9 @@ use teisync_foundation::{
 use crate::{
     AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert,
     ChangePage, CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind,
-    KnownOutcome, KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, MonthsBehind,
-    MutationSwitch, NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPick, OutboxPos, OutboxState,
-    ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SearchTerm,
+    KnownOutcome, KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, MAX_REFUSAL_MESSAGE, Member, MemberState,
+    MonthsBehind, MutationSwitch, NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPick, OutboxPos,
+    OutboxState, ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SearchTerm,
     SearchUpsert, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite,
     SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SupportChange,
     SupportRequest, SupportState, SyncStore,
@@ -98,6 +98,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     commits_assign_gap_free_seqs(&*store).await;
     concurrent_writers_commit_in_order(store.clone()).await;
     dedupes_by_change_and_device_seq(&*store).await;
+    refusals_keep_their_message(&*store).await;
     dropped_and_failed_writes_roll_back(&*store).await;
     changes_after_pages(&*store).await;
     space_authors_bind_once(&*store).await;
@@ -448,6 +449,7 @@ pub async fn dedupes_by_change_and_device_seq<S: SyncStore>(store: &S) {
         device_id: d,
         device_seq: DeviceSeq(2),
         code: "forbidden".into(),
+        message: Some("this role can't write here".into()),
     };
     let c3 = change(d, 3, b"three".to_vec());
     let batch = CommitBatch {
@@ -461,9 +463,53 @@ pub async fn dedupes_by_change_and_device_seq<S: SyncStore>(store: &S) {
     assert_eq!(w.head(), Seq(2));
     let mut known = w.known_changes(&[rejected.change_id, c3.change_id]).await.unwrap();
     known.sort_by_key(|k| k.device_seq);
-    assert_eq!(known[0].outcome, KnownOutcome::Rejected("forbidden".into()));
+    let message = rejected.message.clone();
+    assert_eq!(known[0].outcome, KnownOutcome::Rejected { code: "forbidden".into(), message });
     assert_eq!(known[1].outcome, KnownOutcome::Accepted(Seq(2)));
     assert_eq!(w.device_seqs(&[d]).await.unwrap(), vec![(d, DeviceSeq(3))]);
+}
+
+/// A refusal keeps its message whole (up to the most a store takes, in any script), read under the space's lock and
+/// outside it; one without a message says so, and an accepted change beside it has none.
+pub async fn refusals_keep_their_message<S: SyncStore>(store: &S) {
+    let (t, s) = fresh(store).await;
+    let d = DeviceId::new_random();
+    let longest = |c: &str| c.repeat(MAX_REFUSAL_MESSAGE / c.len());
+    let messages = [
+        Some("missing_ref: rsvp.event points at nothing, no live record of `event`".to_owned()),
+        None,
+        Some(String::new()),
+        Some(longest("x")),
+        Some(longest("क")),
+        Some(longest("🙂")),
+        Some("'quoted' \\ and\nbroken\t%_".to_owned()),
+    ];
+    let mut entries = Vec::new();
+    let mut want = Vec::new();
+    for (n, message) in (1..).zip(messages) {
+        let code = "invalid".to_owned();
+        let r = Rejection {
+            change_id: ChangeId::new_random(),
+            device_id: d,
+            device_seq: DeviceSeq(n),
+            code: code.clone(),
+            message: message.clone(),
+        };
+        want.push((r.change_id, KnownOutcome::Rejected { code, message }));
+        entries.push(BatchEntry::Reject(r));
+    }
+    let taken = change(d, entries.len() as u64 + 1, b"taken".to_vec());
+    want.push((taken.change_id, KnownOutcome::Accepted(Seq(1))));
+    entries.push(BatchEntry::Accept(taken));
+    commit(store, t, s, CommitBatch { entries, ..CommitBatch::default() }).await.unwrap();
+
+    let ids: Vec<ChangeId> = want.iter().map(|w| w.0).collect();
+    let outside = store.known_changes(t, s, &ids).await.unwrap();
+    let locked = store.begin_write(t, s).await.unwrap().known_changes(&ids).await.unwrap();
+    for mut known in [outside, locked] {
+        known.sort_by_key(|k| k.device_seq);
+        assert_eq!(known.into_iter().map(|k| (k.change_id, k.outcome)).collect::<Vec<_>>(), want);
+    }
 }
 
 /// A write dropped without commit, or a failed commit, leaves nothing behind and doesn't block the next writer.
@@ -2780,6 +2826,7 @@ pub async fn outbox_events_commit_with_writes<S: SyncStore>(store: &S) {
                 device_id: d,
                 device_seq: DeviceSeq(2),
                 code: "forbidden".into(),
+                message: None,
             }),
             BatchEntry::Accept(change(d, 3, vec![])),
         ],

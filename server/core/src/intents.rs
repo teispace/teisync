@@ -39,6 +39,10 @@ pub struct IntentCtx<'a> {
 }
 
 /// What a handler returns: the ops to log, or a refusal sent back to the device.
+///
+/// The refusal's message (cut to [`MAX_REFUSAL_MESSAGE`](teisync_storage::MAX_REFUSAL_MESSAGE) bytes) is stored, so a
+/// device that asks again gets the same words. A schema with `server_encrypt` fields keeps the code alone, since the
+/// message may quote such a value.
 pub type IntentResult = Result<Vec<Op>, (ErrorKind, String)>;
 
 /// Runs mutation calls.

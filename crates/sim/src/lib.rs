@@ -1160,16 +1160,13 @@ impl Sim {
                             self.devs[i].owed.remove(change);
                             self.report.duplicates += 1;
                         }
-                        // A strict ref at a note in Trash or never created: refused, as design §4.2 says. A push
-                        // sent again after its answer was lost gets the refusal the server remembered, which keeps
-                        // the code only.
+                        // A strict ref at a note in Trash or never created: refused, as design §4.2 says, and still with that
+                        // reason when the push goes again because its answer was lost.
                         PushOutcome::Rejected {
                             retryable: false,
                             kind: teisync_foundation::ErrorKind::Invalid,
                             message,
-                        } if message.starts_with("missing_ref")
-                            || (message == "invalid" && self.history.points_strict_ref(*change)) =>
-                        {
+                        } if message.starts_with("missing_ref") => {
                             self.log(format!("dev{i}: change {change} refused: {message}"));
                             if self.devs[i].refused.insert(*change) {
                                 self.report.missing_refs += 1;
@@ -2485,9 +2482,7 @@ impl Sim {
             }
             if let Ok(cs) = d.store.couldnt_sync()
                 && let Some((cs, code, msg)) = cs.iter().find(|(cs, code, msg)| {
-                    !(d.refused.contains(&cs.change_id)
-                        && code == "invalid"
-                        && (msg.starts_with("missing_ref") || msg == "invalid"))
+                    !(d.refused.contains(&cs.change_id) && code == "invalid" && msg.starts_with("missing_ref"))
                 })
             {
                 return Err(format!("dev{i}: change {} couldn't sync: {code} {msg}", cs.change_id));
