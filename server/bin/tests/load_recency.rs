@@ -495,14 +495,7 @@ async fn after_a_restore_an_old_ride_its_writer_may_only_create_still_comes_back
 
     // The backup held everything; only the server's epoch is new.
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
-        .arg("new-epoch")
-        .arg(server.dir.join("teisync.toml"))
-        .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
-        .env("RUST_LOG", "warn")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    new_epoch(&server);
     server.restart(&options).await;
     let (ana, bo) = (
         reopen(&server, &schema, &names[0], &accounts[0]).await,
@@ -744,6 +737,20 @@ fn copy_db(server: &common::Running, from: &str, to: &str) {
     }
 }
 
+/// Gives the server's own SQLite file a new epoch, as after a restore (the server is down). Not the shared database
+/// `TEISYNC_DATABASE_URL` names in some CI jobs: these tests' servers stay off it, and would keep their old epoch.
+fn new_epoch(server: &common::Running) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
+        .arg("new-epoch")
+        .arg(server.dir.join("teisync.toml"))
+        .env_remove("TEISYNC_DATABASE_URL")
+        .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
+        .env("RUST_LOG", "warn")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// Bo opens an old ride of a readable space right after the server was restored to before Ana's last edit of it, which
 /// Bo's device had seen: it comes back without the edit. Ana's device pushes the edit again, and Bo's takes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -785,14 +792,7 @@ async fn a_ride_opened_after_a_restore_takes_the_edit_it_lost_when_it_goes_again
     // The restore, with Ana's device away.
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
     copy_db(&server, "backup.db", "data.db");
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
-        .arg("new-epoch")
-        .arg(server.dir.join("teisync.toml"))
-        .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
-        .env("RUST_LOG", "warn")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    new_epoch(&server);
     server.restart(&options).await;
     let bo = reopen(&server, SCHEMA, &names[1], &keys[1]).await;
     let row = bo.open_record(space, "ride", old).await.unwrap().unwrap();
