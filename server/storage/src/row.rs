@@ -11,14 +11,15 @@
 use std::collections::BTreeMap;
 
 use teisync_foundation::{
-    AccountId, CollectionId, DeviceId, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq, SpaceId, Stamp, TenantId,
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq, SpaceId,
+    Stamp, TenantId,
 };
 
 use crate::{
     ApiKeyRow, ContactAsk, DeviceLink, FeedId, KeyEventKind, KeyPage, KvKey, KvLatestRow, Member, MemberState,
     MonthsBehind, MutationSwitch, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow,
-    ScheduledNotify, ShareLink, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredFieldKey,
-    StoredKeyEvent, SupportRequest, SupportState,
+    ScheduledNotify, ShareLink, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredChange,
+    StoredFieldKey, StoredKeyEvent, SupportRequest, SupportState,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -197,6 +198,18 @@ pub fn outbox_event<B>(r: &impl Columns<B>) -> Result<OutboxEvent, StoreError> {
         attempts: r.int_as(7, "outbox attempts")?,
         last_error: r.opt_text(8)?,
         payload: r.bytes(9)?,
+    })
+}
+
+/// A change of the log from columns `at` (seq), change id, device id, device seq, hlc and body.
+pub fn change_at<B>(r: &impl Columns<B>, at: usize) -> Result<StoredChange, StoreError> {
+    Ok(StoredChange {
+        seq: r.seq(at)?,
+        change_id: r.id(at + 1, ChangeId::from_slice, "change id")?,
+        device_id: r.id(at + 2, DeviceId::from_slice, "device id")?,
+        device_seq: DeviceSeq(r.int(at + 3)? as u64),
+        hlc: Hlc::from_u64(r.int(at + 4)? as u64),
+        body: r.bytes(at + 5)?,
     })
 }
 
