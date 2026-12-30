@@ -858,3 +858,50 @@ fn a_held_change_that_opens_in_a_fetch_first_counts_once() {
     assert!(!s.is_evicted(space, "ride", ride_id).unwrap(), "two changes applied, two in the answer");
     assert_eq!(s.get(space, "ride", ride_id).unwrap().unwrap().get("likes"), Value::I64(1));
 }
+
+/// Which change created a record stays known while it is evicted and once it is back: only that change's `Create` is
+/// its first, whatever came over it later.
+#[test]
+fn an_evicted_record_remembers_the_change_that_created_it() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let ride_id = RecordId::new_v7(start);
+    // Created again by a device whose clock is behind: applied second, though its stamp is the lowest.
+    let made = vec![
+        server.change(space, start, vec![ride(ride_id, "ride", start)]),
+        server.change(space, start - 5_000, vec![ride(ride_id, "over it", start)]),
+    ];
+    let [first, second] = [0, 1].map(|i: usize| Stamp::new(made[i].1.hlc, made[i].1.device_id));
+    let other = Stamp::new(first.hlc, DeviceId::from_bytes([8; 16]));
+    let there = |s: &Store, stamp| s.was_there(space, RIDE, ride_id, stamp).unwrap();
+    assert!(!there(&s, first), "nothing here yet");
+    take_private(&mut s, space, &made);
+    let check = |s: &Store, when: &str| {
+        assert!(!there(s, first), "{when}: its own create found nothing");
+        assert!(there(s, second), "{when}: the second found it");
+        assert!(there(s, other), "{when}: another device's at the same clock reading isn't its create");
+    };
+    check(&s, "held");
+    for round in 1..=2 {
+        wall.0.store(start + round * 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        assert!(s.is_evicted(space, "ride", ride_id).unwrap());
+        check(&s, "evicted");
+        // A restored server's log is read again from the start.
+        s.note_backend_epoch([round as u8; 16]).unwrap();
+        take_private(&mut s, space, &made);
+        check(&s, "read again");
+        s.fetched_changes(space, Seq(server.seq), &made, &[(RIDE, ride_id)], true).unwrap();
+        assert!(!s.is_evicted(space, "ride", ride_id).unwrap());
+        check(&s, "back");
+    }
+    // In Trash and evicted: the same.
+    let gone = vec![server.change(space, start + 1, vec![Op::Delete { coll: RIDE, rec: ride_id }])];
+    take_private(&mut s, space, &gone);
+    check(&s, "deleted");
+    wall.0.store(start + 400 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", ride_id).unwrap());
+    check(&s, "deleted and evicted");
+}

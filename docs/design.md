@@ -675,25 +675,27 @@ since the server opens old values by it.
     opens and then applies it to the record back here), and merges each record's ops, its series' chunks and deletes
     from scratch; an answer without the record's create, or with fewer of its own changes (not its series' chunks,
     which a series delete drops) than this device applied naming its month (counted per record as each change
-    applies, in the same transaction, once per change), leaves it evicted and not due, to be opened again later (still due when a change heard since is
-    newer than the answer), and
-    the `snapshot_seq` rule below holds as for readable spaces. A record back keeps the count of what its answer held.
-    An evicted record counts as held when a member judges a change's write rules, except for the changes of an answer
-    this device applied before: they were judged when they came, so a `Create` passes there when its author may create
-    the record or write over it. A server restore resets the counts
-    (the restored log may hold fewer) and keeps what was kept for evicted records, as a device keeps what it applied
-    to the records it holds. The server never prunes a private space's log (§6.5), so a record's changes stay; and at
-    each start it indexes the changes a node took without indexing them (a node without this build in a rolling
-    deploy, or devices updated before the servers): a record whose answer was short comes back once opened after. A record goes only once every change this device
-    applied to it since its create named its month (`_ts_bucketed`): one written by a device whose schema didn't load
-    the collection by recency yet, or one without a UUIDv7 id, stays whole. A change without its month for a record
-    already evicted is kept on the device (`_ts_stash`) and merged in when the record is back, which then stays
-    whole. A private space's snapshot never stores a record as evicted nor drops a marker. What the server learns,
-    listed in the privacy manifest as the collection's `exposed: blinded_created_month`: within an epoch, which such
-    changes touch records made in the same month, and how many changes each such month gets; never which month, which
-    record, its collection beyond the blinded one already in the header, or any value. After a rotation the buckets
-    change, so a member removed with it can't compute later ones. A new device still reads the whole log once.
-    Upgrading servers before the apps avoids short answers until the back-fill runs.
+    applies, in the same transaction, once per change), leaves it evicted and not due, to be opened again later
+    (still due when a change heard since is newer than the answer), and the `snapshot_seq` rule below holds as for
+    readable spaces. A record back keeps the count of what its answer held. An evicted record counts as held when a
+    member judges a change's write rules, except by the change that created it: its marker keeps that change's stamp
+    (clock reading and device, which the author's signature covers), as the device applied it, and only a `Create`
+    with that stamp is judged as a create, in an answer as in a log read again or a change going again after a
+    server restore. Any other `Create` writes over the record: an update. The seq the server gives a change says
+    nothing here. A record held is judged the same way. A server restore resets the counts (the restored log may
+    hold fewer) and keeps what was kept for evicted records, as a device keeps what it applied to the records it
+    holds. The server never prunes a private space's log (§6.5), so a record's changes stay; and at each start it
+    indexes the changes a node took without indexing them (a node without this build in a rolling deploy, or devices
+    updated before the servers): a record whose answer was short comes back once opened after. A record goes only
+    once every change this device applied to it since its create named its month (`_ts_bucketed`): one written by a
+    device whose schema didn't load the collection by recency yet, or one without a UUIDv7 id, stays whole. A change
+    without its month for a record already evicted is kept on the device (`_ts_stash`) and merged in when the record
+    is back, which then stays whole. A private space's snapshot never stores a record as evicted nor drops a marker.
+    What the server learns, listed in the privacy manifest as the collection's `exposed: blinded_created_month`:
+    within an epoch, which such changes touch records made in the same month, and how many changes each such month
+    gets; never which month, which record, its collection beyond the blinded one already in the header, or any
+    value. After a rotation the buckets change, so a member removed with it can't compute later ones. A new device
+    still reads the whole log once. Upgrading servers before the apps avoids short answers until the back-fill runs.
   - **When.** A device evicts a record as soon as an arriving change shows it is past the window (so one following
     a log from its start keeps only the window), stores an old record of a bootstrap snapshot as evicted at once,
     and runs a full pass at most hourly as changes arrive (records age out without any write), when it opens, and when
@@ -713,12 +715,12 @@ since the server opens old values by it.
     window, widens it or dates by another field; a space whose fetch fails waits for the next change, the others go
     on. A whole record that arrives otherwise (a snapshot, a window, a bucket) is an ordinary record again. Only a
     series' chunks leave a fetch's changes. Search (§14.2 B6) follows by its triggers.
-  - **Storage.** What stays of an evicted record is its marker (about 60 bytes) and the ids of the changes it
-    applied (`_ts_applied`, kept for every change). A simulated five-year account (a ride a day with a 300-point
-    track, `crates/store/tests/recent.rs`) used 0.41 MB after one year and 0.63 MB after five, against 0.82 MB and
-    3.2 MB keeping everything: about 150 bytes a year-old ride instead of 1.6 KB. The same account in a private
-    space uses the same, and opening a four-year-old ride there downloads its month: about 30 rides' changes and
-    tracks.
+  - **Storage.** What stays of an evicted record is its marker (about 60 bytes, about 25 more in a private space)
+    and the ids of the changes it applied (`_ts_applied`, kept for every change). A simulated five-year account (a
+    ride a day with a 300-point track, `crates/store/tests/recent.rs`) used 0.41 MB after one year and 0.63 MB after
+    five, against 0.82 MB and 3.2 MB keeping everything: about 150 bytes a year-old ride instead of 1.6 KB. The same
+    account in a private space uses the same, and opening a four-year-old ride there downloads its month: about 30
+    rides' changes and tracks.
 - **Account feed** (G22): one cursor for all of an account's spaces, so a handshake stays the same size with hundreds
   of them, and archived spaces sleep.
   - The server keeps `changed_ms` on each space and membership, set in the same statement as every commit, status or

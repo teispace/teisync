@@ -280,17 +280,23 @@ async fn old_rides_of_a_private_space_come_back_from_their_month() {
     assert_eq!(post(common::token(&bo), records.encode_to_vec()).await.0, 409, "its records are sealed");
 }
 
-/// A private space `names[0]` made, with everyone else a writer: the clients by name order, all live and holding its key.
-async fn private_space(server: &common::Running, schema: &str, names: &[String]) -> (Vec<Client>, SpaceId) {
+/// A private space `names[0]` made, with everyone else a writer: the clients and
+/// their accounts' keys by name order, all live and holding the space's key.
+async fn private_space(
+    server: &common::Running,
+    schema: &str,
+    names: &[String],
+) -> (Vec<Client>, Vec<Arc<teisync::keys::AccountKeys>>, SpaceId) {
     use teisync::keys::{AccountKeys, ROLE_WRITER};
     let schema = Arc::new(Schema::from_toml(schema).unwrap());
-    let mut clients = Vec::new();
+    let (mut clients, mut accounts) = (Vec::new(), Vec::new());
     for name in names {
+        let keys = Arc::new(AccountKeys::generate().unwrap());
         let c = Client::open(
             Config::new(schema.clone())
                 .path(server.dir.join(format!("{name}.db")))
                 .token(common::token(name))
-                .account(Arc::new(AccountKeys::generate().unwrap()))
+                .account(keys.clone())
                 .server(format!("http://{}", server.addr)),
             WsTransport::new(format!("ws://{}/v1/sync", server.addr)),
         )
@@ -298,6 +304,7 @@ async fn private_space(server: &common::Running, schema: &str, names: &[String])
         c.start();
         live(&c).await;
         clients.push(c);
+        accounts.push(keys);
     }
     let space = clients[0].create_private_space("rides").await.unwrap();
     eventually("the space's key", || clients[0].has_key(space).unwrap()).await;
@@ -313,7 +320,7 @@ async fn private_space(server: &common::Running, schema: &str, names: &[String])
         added.unwrap();
         eventually("a member's key", || c.has_key(space).unwrap()).await;
     }
-    (clients, space)
+    (clients, accounts, space)
 }
 
 fn account(name: &str) -> teisync::AccountId {
@@ -333,18 +340,22 @@ async fn old_ride(writer: &Client, reader: &Client, space: SpaceId) -> RecordId 
     old
 }
 
+/// [`SCHEMA`] where writers may record a ride or a place, and only admins change one.
+fn create_only() -> String {
+    const ACCESS: &str = r#"access = { create = ["admin", "writer"], update = ["admin"], delete = ["admin"] }"#;
+    let schema = SCHEMA.replace("[collections.track]", &format!("{ACCESS}\n[collections.track]"));
+    let place = "[collections.place]\nid = 3\nfields = { name = { tag = 1, type = \"text\" } }";
+    format!("{schema}{place}\n{ACCESS}\n")
+}
+
 /// Writers may record a ride but only admins change one: the ride's create, checked again when its month comes back,
 /// is still a create, though the device counts the evicted ride as held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_old_ride_its_writer_may_only_create_comes_back() {
-    const ACCESS: &str = r#"access = { create = ["admin", "writer"], update = ["admin"], delete = ["admin"] }"#;
-    let schema = SCHEMA.replace("[collections.track]", &format!("{ACCESS}\n[collections.track]"));
-    let schema = format!(
-        "{schema}[collections.place]\nid = 3\n{ACCESS}\nfields = {{ name = {{ tag = 1, type = \"text\" }} }}\n"
-    );
+    let schema = create_only();
     let server = common::start(&schema).await;
     let names = ["ana", "bo"].map(common::subject);
-    let (clients, space) = private_space(&server, &schema, &names).await;
+    let (clients, _, space) = private_space(&server, &schema, &names).await;
     let (ana, bo) = (&clients[0], &clients[1]);
     // One made in the same change as a place, which Ana's device keeps.
     let with_place = bo
@@ -362,12 +373,168 @@ async fn an_old_ride_its_writer_may_only_create_comes_back() {
     }
 }
 
+/// Opens `name`'s client again on its database.
+async fn reopen(
+    server: &common::Running,
+    schema: &str,
+    name: &str,
+    account: &Arc<teisync::keys::AccountKeys>,
+) -> Client {
+    let c = Client::open(
+        Config::new(Arc::new(Schema::from_toml(schema).unwrap()))
+            .path(server.dir.join(format!("{name}.db")))
+            .token(common::token(name))
+            .account(account.clone())
+            .server(format!("http://{}", server.addr)),
+        WsTransport::new(format!("ws://{}/v1/sync", server.addr)),
+    )
+    .unwrap();
+    c.start();
+    live(&c).await;
+    c
+}
+
+/// The server is restored from a backup: devices read the log again from its start, with the ids of what they applied
+/// long ago gone. An old ride's create is still its create there and in a fetch, and so is one its own device pushes
+/// again, though the rides are held or evicted by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_restore_an_old_ride_its_writer_may_only_create_still_comes_back() {
+    let schema = create_only();
+    let options = common::Options { sqlite: true, ..common::Options::default() };
+    let mut server = common::start_with(&schema, &options).await;
+    let names = ["ana", "bo"].map(common::subject);
+    let (clients, accounts, space) = private_space(&server, &schema, &names).await;
+    let old = old_ride(&clients[1], &clients[0], space).await;
+    eventually("bo's rides are taken", || clients[1].read(teisync::Store::pending_spaces).unwrap().is_empty()).await;
+    drop(clients);
+    assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+    // An hour goes by: the next change that arrives prunes the ids of the applied ones.
+    let db = server.dir.join(format!("{}.db", names[0]));
+    let changed = rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("DELETE FROM _ts_meta WHERE k = 'applied_pruned_ms'", [])
+        .unwrap();
+    assert_eq!(changed, 1);
+    server.restart(&options).await;
+    let (ana, bo) = (
+        reopen(&server, &schema, &names[0], &accounts[0]).await,
+        reopen(&server, &schema, &names[1], &accounts[1]).await,
+    );
+    let place = bo.write(space, |w| w.create("place", [("name", "the lake".into())])).unwrap().0;
+    let holds = |c: &Client| c.read(|s| s.get(space, "place", place)).unwrap().is_some();
+    eventually("the place arrives", || holds(&ana)).await;
+    eventually("bo's place is taken", || bo.read(teisync::Store::pending_spaces).unwrap().is_empty()).await;
+    drop((ana, bo));
+    let left: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT count(*) FROM _ts_applied WHERE again = 1", [], |r| r.get(0))
+        .unwrap();
+    assert!(left <= 1, "the applied ids went: {left} left");
+
+    // The backup held everything; only the server's epoch is new.
+    assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
+        .arg("new-epoch")
+        .arg(server.dir.join("teisync.toml"))
+        .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
+        .env("RUST_LOG", "warn")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    server.restart(&options).await;
+    let (ana, bo) = (
+        reopen(&server, &schema, &names[0], &accounts[0]).await,
+        reopen(&server, &schema, &names[1], &accounts[1]).await,
+    );
+    // A new ride from Bo comes after the whole log, and after what Bo's device pushes again.
+    let last = bo.write(space, |w| w.create("ride", [("title", "last".into()), ("started", Value::I64(now_ms()))]));
+    let last = last.unwrap().0;
+    eventually("the log is read again", || field(&ana, space, last, "title").is_some()).await;
+    let held: Vec<String> = ana.read(teisync::Store::quarantined).unwrap().into_iter().map(|q| q.reason).collect();
+    assert_eq!(held, Vec::<String>::new(), "nothing is refused the second time");
+    eventually("bo's queue empties", || bo.read(teisync::Store::push_spaces).unwrap().is_empty()).await;
+    assert_eq!(bo.read(teisync::Store::couldnt_sync).unwrap(), vec![], "bo's creates went again");
+    assert!(ana.read(|s| s.is_evicted(space, "ride", old)).unwrap());
+    let row = ana.open_record(space, "ride", old).await.unwrap().unwrap();
+    assert_eq!(row.get("title"), Value::from("lakeside"));
+}
+
+/// A server that isn't honest works with a member who may only create: it answers a fetch with that member's `Create`
+/// of an admin's old ride, at a seq the device's log is past. It isn't the change that created the ride, so it is
+/// judged as an update and left out; the ride comes back as the admin wrote it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_create_of_an_old_ride_is_left_out_of_an_answer() {
+    use teisync_client::{Envelope, Keyring as _, StoreKeyring, seal};
+    use teisync_merge::{ChangeSet, Op};
+    let schema = create_only();
+    let server = common::start_with(&schema, &common::Options { sqlite: true, ..common::Options::default() }).await;
+    let names = ["ana", "bo", "cy"].map(common::subject);
+    let (mut clients, accounts, space) = private_space(&server, &schema, &names).await;
+    let cy = clients.pop().unwrap();
+    // Bo's place takes a seq before the ride; the server gives the forged change in its stead.
+    let (place, stood_in) = clients[1].write(space, |w| w.create("place", [("name", "the lake".into())])).unwrap();
+    eventually("the place arrives", || cy.read(|s| s.get(space, "place", place)).unwrap().is_some()).await;
+    let now = now_ms();
+    let fields = [("title", "lakeside".into()), ("started", Value::I64(now - 180 * DAY))];
+    let old = clients[0].write(space, |w| w.create("ride", fields)).unwrap().0;
+    eventually("cy lets go of ana's old ride", || cy.read(|s| s.is_evicted(space, "ride", old)).unwrap()).await;
+
+    // Bo's keys, outside the SDK, which would refuse the write.
+    drop(clients.pop());
+    let parsed = Arc::new(Schema::from_toml(&schema).unwrap());
+    let clock = Arc::new(teisync_foundation::SystemClock);
+    let path = server.dir.join(format!("{}.db", names[1]));
+    let mut store = teisync::Store::open(path, parsed.clone(), clock).unwrap();
+    let ring = StoreKeyring::open(&mut store, accounts[1].clone()).unwrap();
+    let forged = ChangeSet {
+        change_id: teisync_foundation::ChangeId::new_random(),
+        space_id: space,
+        device_id: store.device_id(),
+        device_seq: teisync_foundation::DeviceSeq(1_000),
+        base_seq: teisync_foundation::Seq(0),
+        hlc: teisync_foundation::Hlc::new(u64::try_from(now).unwrap() + 60_000, 0),
+        schema: 1,
+        mutation: None,
+        ops: vec![Op::Create {
+            coll: teisync_foundation::CollectionId(1),
+            rec: old,
+            fields: vec![
+                (teisync_foundation::FieldTag(1), Value::from("forged")),
+                (teisync_foundation::FieldTag(2), Value::I64(now - 180 * DAY)),
+            ],
+        }],
+    };
+    let Envelope::Sealed(sealed) = seal(forged, &ring, &parsed).unwrap() else { panic!("sealed") };
+    let bucket = ring.current(space).unwrap().blind_month(old.created_month().unwrap());
+    let db = rusqlite::Connection::open(server.dir.join("data.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let (s, stood_in) = (space.as_bytes().as_slice(), stood_in.unwrap());
+    let n = db
+        .execute(
+            "UPDATE changes SET body = ?1 WHERE space_id = ?2 AND change_id = ?3",
+            rusqlite::params![postcard::to_allocvec(&sealed).unwrap(), s, stood_in.as_bytes().as_slice()],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    let n = db
+        .execute(
+            "INSERT INTO change_months (tenant_id, space_id, month, change_seq)
+             SELECT tenant_id, space_id, ?1, seq FROM changes WHERE space_id = ?2 AND change_id = ?3",
+            rusqlite::params![bucket.as_slice(), s, stood_in.as_bytes().as_slice()],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+
+    let row = cy.open_record(space, "ride", old).await.unwrap().unwrap();
+    assert_eq!(row.get("title"), Value::from("lakeside"));
+}
+
 /// The backend removes a member while the only admin is away, so nothing may be sealed and there is no current key:
 /// the old rides, sealed under a later epoch than the first, open with the keys the device holds.
 async fn an_old_ride_opens_while_a_removal_waits(under_a_parent: bool) {
     let server = common::start(SCHEMA).await;
     let names = ["ana", "bo", "cy", "dee"].map(common::subject);
-    let (clients, space) = private_space(&server, SCHEMA, &names).await;
+    let (clients, _, space) = private_space(&server, SCHEMA, &names).await;
     let (ana, bo) = (&clients[0], &clients[1]);
     if under_a_parent {
         let family = ana.create_private_space("family").await.unwrap();

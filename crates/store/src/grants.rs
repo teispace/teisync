@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{OptionalExtension, params};
-use teisync_foundation::{AccountId, CollectionId, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
+use teisync_foundation::{AccountId, CollectionId, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus, Stamp};
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::DEFAULT_WRITE_ROLES;
 
@@ -119,9 +119,9 @@ impl Store {
     /// Why this account may not push `cs` in a private space (design §14.1 Rules): no server can read it to refuse
     /// it, and members' devices would refuse it (their check is the same), so the engine sends such a change to
     /// "Couldn't sync" (`forbidden`) instead of pushing it. `role`: this account's role by the space's membership log
-    /// (the keyring's), else the one the last handshake listed. A `Create` of a record this device holds as synced,
-    /// or one an earlier change of the push creates (`made`, which this one's creates join), writes over it: an
-    /// update. `None` when it may, and outside private spaces (the server checks those, and its refusal lands in
+    /// (the keyring's), else the one the last handshake listed. A `Create` of a record this device holds as synced
+    /// (unless this change created it, and goes again after a server restore), or of one an earlier change of the
+    /// push creates (`made`, which this one's creates join), writes over it: an update. `None` when it may, and outside private spaces (the server checks those, and its refusal lands in
     /// "Couldn't sync" the same way).
     pub fn own_write_refusal(
         &self,
@@ -141,7 +141,8 @@ impl Store {
             return Ok(None);
         }
         let role = role.unwrap_or_else(|| u16::try_from(listed).unwrap_or(u16::MAX));
-        let held = |coll, rec| made.contains(&(coll, rec)) || self.holds_synced(space, coll, rec).unwrap_or(true);
+        let stamp = Stamp::new(cs.hlc, cs.device_id);
+        let held = |coll, rec| made.contains(&(coll, rec)) || self.was_there(space, coll, rec, stamp).unwrap_or(true);
         let refused = self.schema.kind_rules(Some(&kind)).permits_all(role, &cs.ops, &held).err();
         if refused.is_none() {
             made.extend(cs.ops.iter().filter_map(|op| match op {
@@ -166,6 +167,21 @@ impl Store {
             )
             .optional()?;
         Ok(row.is_some())
+    }
+
+    /// Whether record `rec` of `coll` was in `space` before the change stamped `stamp` came, as far as this device
+    /// knows: it holds the record ([`Store::holds_synced`]) and another change created it. The change that did is
+    /// judged as a create each time it is met (design §6.3): in the log read again after a server restore, in the
+    /// answer that brings an evicted record back, pushed again. `stamp` is the change's clock reading and device,
+    /// which its author's signature covers.
+    pub fn was_there(
+        &self,
+        space: SpaceId,
+        coll: CollectionId,
+        rec: RecordId,
+        stamp: Stamp,
+    ) -> Result<bool, StoreError> {
+        crate::recent::was_there(&self.conn, space, coll, rec, stamp)
     }
 
     /// The member roles that may write `space`: its kind's `write_roles` in the schema (design §7.3), by the kind
@@ -449,5 +465,12 @@ mod tests {
         store.apply_remote(private, &[(teisync_foundation::Seq(1), synced)]).unwrap();
         assert!(store.holds_synced(private, CollectionId(1), rec).unwrap());
         assert_eq!(refusal(&store, private, &mine, Some(4)).as_deref(), Some("this role can't update in service"));
+        // The change that created it is still a create when it goes again (after a server restore).
+        let own = RecordId::from_bytes([8; 16]);
+        store.write(private, |w| w.create_with_id("service", own, [("work", "y".into())])).unwrap();
+        let cs = store.pending(private, 10).unwrap().pop().unwrap();
+        store.ack(cs.change_id, teisync_foundation::Seq(2)).unwrap();
+        assert!(store.holds_synced(private, CollectionId(1), own).unwrap());
+        assert_eq!(refusal(&store, private, &cs, Some(4)), None);
     }
 }

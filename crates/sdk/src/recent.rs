@@ -219,19 +219,15 @@ async fn fetch_sealed(
     let (schema, kind) = (s.shared_schema(), s.space_kind(space)?);
     let mut changes: Vec<(Seq, ChangeSet)> = Vec::with_capacity(sealed.len());
     {
-        let synced = |c, r| s.holds_synced(space, c, r).unwrap_or(true);
-        let rules = || schema.kind_rules(kind.as_deref());
-        // The changes this device applied were judged when they came: the create of a record evicted since is still a
-        // create, though the record counts as held. The others are judged as the log will judge them.
-        let (applied, new) = (HeldRules::replaying(rules()), HeldRules::new(rules(), &synced));
+        let there = |c, r, stamp| s.was_there(space, c, r, stamp).unwrap_or(true);
+        let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &there);
         // One that doesn't open is left out, as the log leaves it out: the log holds it in quarantine (or will, when
         // it gets there) and applies it once it opens, to the record then back here.
-        for (seq, env) in &sealed {
-            let writers = if s.heard(space, *seq, env.change_id())? { &applied } else { &new };
-            if let Ok(cs) = teisync_client::open(space, env, ring, writers) {
-                changes.push((*seq, cs));
-            }
-        }
+        changes.extend(
+            sealed
+                .iter()
+                .filter_map(|(seq, env)| teisync_client::open(space, env, ring, &writers).ok().map(|cs| (*seq, cs))),
+        );
     }
     restored_meanwhile(&s, epoch.as_deref())?;
     Ok(s.fetched_changes(space, Seq(as_of), &changes, keys, opened)?)

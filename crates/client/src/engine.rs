@@ -751,8 +751,8 @@ impl SyncEngine {
             (Vec::new(), Vec::new())
         } else {
             let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
-            let synced = |c, r| store.holds_synced(space, c, r).unwrap_or(true);
-            let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
+            let there = |c, r, stamp| store.was_there(space, c, r, stamp).unwrap_or(true);
+            let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &there);
             let (opened, held, franked) = self.open_run(space, &writers, kv.into_iter());
             store.put_franking(space, &franked)?;
             (opened, held)
@@ -1029,8 +1029,8 @@ impl SyncEngine {
     /// Opens a run of a space's changes and applies what opened; what doesn't goes to quarantine.
     fn apply_run(&self, store: &mut Store, space: SpaceId, changes: Vec<(Seq, Envelope)>) -> Result<(), StoreError> {
         let (schema, kind) = (store.shared_schema(), store.space_kind(space)?);
-        let synced = |c, r| store.holds_synced(space, c, r).unwrap_or(true);
-        let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
+        let there = |c, r, stamp| store.was_there(space, c, r, stamp).unwrap_or(true);
+        let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &there);
         // Load by recency in a private space: which records the server can hand back by month (§6.3).
         let named: BTreeMap<ChangeId, (u32, BTreeSet<[u8; 16]>)> =
             changes.iter().filter_map(|(_, e)| Some((e.change_id(), e.months_named()?))).collect();
@@ -1093,8 +1093,8 @@ impl SyncEngine {
                 std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
                 std::collections::btree_map::Entry::Vacant(v) => v.insert(store.space_kind(q.space)?),
             };
-            let synced = |c, r| store.holds_synced(q.space, c, r).unwrap_or(true);
-            let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &synced);
+            let there = |c, r, stamp| store.was_there(q.space, c, r, stamp).unwrap_or(true);
+            let writers = HeldRules::new(schema.kind_rules(kind.as_deref()), &there);
             if let Ok(env) = Envelope::from_bytes(&q.body)
                 && let Ok(cs) = open(q.space, &env, self.keyring.as_ref(), &writers)
             {
