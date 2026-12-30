@@ -300,7 +300,8 @@ package counts only for a device its own account certified in the space when it 
 key-event kind 11 for everyone, from their own account only (never relayed), and at most 4 per active device of the
 account within 30 days (every member downloads each one): a burst is refused, a device that posts again now and then
 never is. A device whose package no commit took within 16
-epochs joins by an external commit instead.
+epochs joins by an external commit instead. One that can't (the newest group info never came, or the join from it failed)
+posts a package again, also when its last one is used up or expired, and goes back to waiting for a commit to take it.
 
 ### 8.3 The ratchet tree's channel
 

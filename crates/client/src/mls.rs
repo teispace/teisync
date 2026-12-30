@@ -253,7 +253,7 @@ struct SpaceMls {
     turn: Option<(u32, u64)>,
     /// Key packages a commit couldn't add (they fail MLS's checks), to delete from the store.
     dropped: Vec<PackageKey>,
-    /// The group info (its epoch) whose tree the server didn't have, and since when (Unix ms).
+    /// The epoch whose group info isn't here, or whose tree the server didn't have, and since when (Unix ms).
     info_missing: Option<(u32, u64)>,
 }
 
@@ -314,6 +314,15 @@ impl SpaceMls {
             self.built.remove(0);
         }
         self.built.push(made);
+    }
+
+    /// Whether `epoch`'s group info, or its tree, has been missing for [`WELCOME_WAIT_MS`]: counted from the first time
+    /// this is asked for that epoch.
+    fn waited_for_info(&mut self, epoch: u32) -> bool {
+        let now = now_ms();
+        let (_, since) =
+            *self.info_missing.insert(self.info_missing.filter(|(e, _)| *e == epoch).unwrap_or((epoch, now)));
+        now.saturating_sub(since) >= WELCOME_WAIT_MS
     }
 
     /// Forgets the commits of this device whose epoch and hash `gone` picks, here and in the store.
@@ -1262,6 +1271,21 @@ impl StoreKeyring {
             && package_stuck
     }
 
+    /// Whether a device that only an external commit gets in ([`Self::mls_lost`]) can't join by one either: the newest
+    /// group info failed already (its tree never came, or the server refused the join), or never came itself. It posts a
+    /// key package again then, so that a member adds it; that one gets the time any does ([`PACKAGE_WAIT`]) before the
+    /// device looks for another way in, so it goes one way at a time.
+    fn mls_shut_out(&self, space: SpaceId, sp: &mut SpaceMls, log: &Log) -> bool {
+        if !self.mls_lost(space, sp) {
+            return false;
+        }
+        let info = sp.info.as_ref().map(|(e, _)| *e);
+        match info.filter(|_| self.mls_info_newest(space, sp, log)) {
+            Some(e) => sp.meta.tried == Some(e),
+            None => sp.waited_for_info(log.epoch()),
+        }
+    }
+
     /// Takes the ratchet tree of `space` at `epoch` the server returned (`None`: not there). With a welcome waiting,
     /// the device joins (no tree yet: it waits, until the server can't have it any more); out of step, it builds an
     /// external commit and returns the events to post (a `Rotate`, the commit and the new epoch's group info). The
@@ -1336,12 +1360,7 @@ impl StoreKeyring {
         }
         if tree.is_none() {
             // Not uploaded yet, as for a welcome: ask again later, for a while.
-            let now = now_ms();
-            let (_, since) = *sp.info_missing.insert(match sp.info_missing {
-                Some((e, since)) if e == info_epoch => (e, since),
-                _ => (info_epoch, now),
-            });
-            if now.saturating_sub(since) < WELCOME_WAIT_MS {
+            if !sp.waited_for_info(info_epoch) {
                 return Ok(None);
             }
         }
@@ -1471,7 +1490,7 @@ impl StoreKeyring {
                     && log.group_keys() == GroupKeys::Hpke);
             let sp = inner.spaces.entry(space).or_default();
             if !wanted
-                || sp.meta.posted
+                || (sp.meta.posted && !self.mls_shut_out(space, sp, &log))
                 || sp.meta.removed
                 || (sp.group.is_some() && !sp.meta.stale)
                 || sp.welcome.is_some()
@@ -1480,7 +1499,9 @@ impl StoreKeyring {
             {
                 continue;
             }
-            if sp.own.is_none() {
+            // (One posted before may have expired since.)
+            let own = own_message(sp.own.as_ref().map(|o| o.as_slice()));
+            if own.is_none_or(|m| check_key_package(&m, now_ms()).is_err()) {
                 let device = inner.device.as_ref().ok_or(KeysError::NoKey)?;
                 let kp = device.key_package()?;
                 let own = Zeroizing::new(
@@ -3096,6 +3117,61 @@ mod tests {
                 assert_eq!(b1.ring.mls_trees_wanted(), []);
                 assert_in_step(&mut w, &mut a1, &mut b1, n, &what);
             }
+        }
+    }
+
+    /// A device out of the group whose key package is used up or expired, with no group info to join from: the newest
+    /// one failed (the server refused the join, or its tree never came), or never came. It posts a key package again,
+    /// once, and a member adds it. With a group info to join from it does that instead.
+    #[test]
+    fn a_device_with_no_group_info_to_join_from_posts_a_key_package_again() {
+        for (info, expired) in [("good", false), ("refused", false), ("refused", true), ("none", false)] {
+            let [alice, bob] = [(); 2].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+            let (mut w, [mut a1, mut a2, mut b1, mut b2]) = switched(&alice, &bob);
+            let space = w.space;
+            let n = a1.ring.log(space).unwrap().epoch();
+            w.catch_up(&mut b2);
+            w.log.push(b2.ring.device_event(1).unwrap());
+            w.catch_up(&mut b2);
+            {
+                let mut inner = b2.ring.mls.lock();
+                let sp = inner.spaces.get_mut(&space).unwrap();
+                sp.meta.posted = true;
+                if expired {
+                    sp.own = Some(Zeroizing::new([&3u64.to_be_bytes()[..], b"old", b"secret"].concat()));
+                }
+                if info == "none" {
+                    sp.info = None;
+                }
+            }
+            if info == "refused" {
+                assert_eq!(b2.ring.mls_trees_wanted(), [(space, n)]);
+                b2.ring.mls_external_failed(&mut b2.store, space, n).unwrap();
+            }
+            let package = |d: &mut Dev| d.ring.mls_key_package_events(&mut d.store).unwrap().len();
+            if info == "good" {
+                assert_eq!((package(&mut b2), b2.ring.mls_trees_wanted()), (0, vec![(space, n)]));
+                continue;
+            }
+            assert_eq!(b2.ring.mls_trees_wanted(), [], "no way in ({info})");
+            if info == "none" {
+                assert_eq!(package(&mut b2), 0, "it may still come: it follows its commit");
+                let mut inner = b2.ring.mls.lock();
+                let missing = &mut inner.spaces.get_mut(&space).unwrap().info_missing;
+                assert_eq!(missing.map(|(e, _)| e), Some(n));
+                *missing = Some((n, 0));
+            }
+            post_packages(&mut w, &mut [&mut b2]);
+            for d in [&mut a1, &mut a2, &mut b1, &mut b2] {
+                w.catch_up(d);
+            }
+            assert_eq!((package(&mut b2), b2.ring.mls_trees_wanted()), (0, vec![]), "once, and no other way meanwhile");
+            let add = a1.ring.mls_commit_events(space, 0).unwrap().unwrap();
+            w.post(&mut [&mut a1, &mut a2, &mut b1, &mut b2], add);
+            assert_eq!(w.fetch(&mut [&mut b2]), Vec::<Vec<u8>>::new());
+            let k = key(&a1, space, n + 1);
+            assert!(k.is_some() && key(&b2, space, n + 1) == k && key(&b1, space, n + 1) == k, "{info}, {expired}");
+            assert_eq!((package(&mut b2), b2.ring.mls_trees_wanted()), (0, vec![]));
         }
     }
 

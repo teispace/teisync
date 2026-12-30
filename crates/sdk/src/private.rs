@@ -1155,43 +1155,7 @@ impl Keys {
         }
         keep(self.mls_upload(None).await);
         for (space, epoch) in self.ring.mls_trees_wanted() {
-            keep(
-                async {
-                    let tree = self.mls_tree(space, epoch).await?;
-                    let events = {
-                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                        self.ring.mls_tree(&mut store, space, epoch, tree.as_deref()).map_err(Error::Keys)?
-                    };
-                    // A join from a welcome brings epoch keys: changes that waited for them open now.
-                    if tree.is_some() {
-                        let _ = self.cmds.send(Cmd::KeysChanged);
-                    }
-                    if let Some(events) = events {
-                        match self.post(space, events).await {
-                            // The log moved on first (a phase-1 rotation, say, which leaves the group as it was): what
-                            // came wakes the next pass, which builds it again if the group info is still the newest.
-                            Err(Error::Server { status: 409, .. }) => {}
-                            // Refused for good: dropped here, not tried again from the same group info.
-                            r => {
-                                if !posted(r)? {
-                                    let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                                    self.ring.mls_external_failed(&mut store, space, epoch)?;
-                                }
-                            }
-                        }
-                    } else if tree.is_none() && self.ring.mls_trees_wanted().contains(&(space, epoch)) {
-                        // Its committer hasn't uploaded it yet: the task asks again soon, as after a failure.
-                        return Err(Error::Server {
-                            status: 404,
-                            message: "the MLS tree isn't on the server yet".into(),
-                            kind: None,
-                            retry_after_ms: None,
-                        });
-                    }
-                    Ok(())
-                }
-                .await,
-            );
+            keep(self.mls_join(space, epoch).await);
         }
         let now = self.clock.now_ms();
         self.mls_looked.store(now, Ordering::Relaxed);
@@ -1226,6 +1190,50 @@ impl Keys {
             );
         }
         first.map_or(Ok(()), Err)
+    }
+
+    /// Fetches the ratchet tree this device waits for in `space`: it joins by its welcome, or posts an external commit
+    /// built from the group info of `epoch`. An error while the tree isn't on the server yet.
+    #[cfg(feature = "mls")]
+    async fn mls_join(&self, space: SpaceId, epoch: u32) -> Result<(), Error> {
+        let tree = self.mls_tree(space, epoch).await?;
+        let events = {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.mls_tree(&mut store, space, epoch, tree.as_deref()).map_err(Error::Keys)?
+        };
+        // A join from a welcome brings epoch keys: changes that waited for them open now.
+        if tree.is_some() {
+            let _ = self.cmds.send(Cmd::KeysChanged);
+        }
+        if let Some(events) = events {
+            match self.post(space, events).await {
+                // The log moved on first (a phase-1 rotation, say, which leaves the group as it was): what
+                // came wakes the next pass, which builds it again if the group info is still the newest.
+                Err(Error::Server { status: 409, .. }) => {}
+                // Refused for good: dropped here, not tried again from the same group info.
+                r => {
+                    if !posted(r)? {
+                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                        self.ring.mls_external_failed(&mut store, space, epoch)?;
+                        // The next pass posts a key package if that is the way in now.
+                        self.changed.notify_one();
+                    }
+                }
+            }
+        } else if tree.is_none() {
+            if self.ring.mls_trees_wanted().contains(&(space, epoch)) {
+                // Its committer hasn't uploaded it yet: the task asks again soon, as after a failure.
+                return Err(Error::Server {
+                    status: 404,
+                    message: "the MLS tree isn't on the server yet".into(),
+                    kind: None,
+                    retry_after_ms: None,
+                });
+            }
+            // Given up: the next pass looks for another way in.
+            self.changed.notify_one();
+        }
+        Ok(())
     }
 
     /// Uploads the ratchet trees this device owes the server for the epochs it committed (of `space`, or all). A tree
