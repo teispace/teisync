@@ -178,12 +178,10 @@ async fn fetch_sealed(
 ) -> Result<ChangeTags, Error> {
     let months: BTreeSet<u32> = keys.iter().filter_map(|(_, id)| id.created_month()).collect();
     // A month is blinded anew in each epoch (design §7.2): its changes sit under one bucket per epoch they were sealed
-    // in, so ask for its bucket under every epoch this device holds a key of.
-    let last = ring.current(space).map_or(0, |k| k.epoch);
-    let buckets: Vec<[u8; 16]> = (0..=last)
-        .filter_map(|e| ring.epoch(space, e))
-        .flat_map(|k| months.iter().map(move |m| k.blind_month(*m)).collect::<Vec<_>>())
-        .collect();
+    // in, so ask for its bucket under every epoch this device holds a key of. Not up to the current one: there is
+    // none while nothing may be sealed (a removal waits for an admin, say), and reading goes on.
+    let keys_held = ring.epoch_keys(space);
+    let buckets: Vec<[u8; 16]> = keys_held.iter().flat_map(|k| months.iter().map(|m| k.blind_month(*m))).collect();
     if buckets.is_empty() {
         return Ok(ChangeTags::default());
     }

@@ -279,3 +279,97 @@ async fn old_rides_of_a_private_space_come_back_from_their_month() {
         pb::Fetch { records: vec![pb::RecordKey { coll: 1, id: old.as_bytes().to_vec() }], ..pb::Fetch::default() };
     assert_eq!(post(common::token(&bo), records.encode_to_vec()).await.0, 409, "its records are sealed");
 }
+
+/// A private space `names[0]` made, with everyone else a writer: the clients by name order, all live and holding its key.
+async fn private_space(server: &common::Running, schema: &str, names: &[String]) -> (Vec<Client>, SpaceId) {
+    use teisync::keys::{AccountKeys, ROLE_WRITER};
+    let schema = Arc::new(Schema::from_toml(schema).unwrap());
+    let mut clients = Vec::new();
+    for name in names {
+        let c = Client::open(
+            Config::new(schema.clone())
+                .path(server.dir.join(format!("{name}.db")))
+                .token(common::token(name))
+                .account(Arc::new(AccountKeys::generate().unwrap()))
+                .server(format!("http://{}", server.addr)),
+            WsTransport::new(format!("ws://{}/v1/sync", server.addr)),
+        )
+        .unwrap();
+        c.start();
+        live(&c).await;
+        clients.push(c);
+    }
+    let space = clients[0].create_private_space("rides").await.unwrap();
+    eventually("the space's key", || clients[0].has_key(space).unwrap()).await;
+    for (name, c) in names.iter().zip(&clients).skip(1) {
+        let mut added = Err(teisync::Error::NotConfigured("not yet"));
+        for _ in 0..100 {
+            added = clients[0].add_account(space, account(name), ROLE_WRITER).await;
+            if !added.as_ref().is_err_and(|e| e.kind() == teisync::ErrorKind::NotFound) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        added.unwrap();
+        eventually("a member's key", || c.has_key(space).unwrap()).await;
+    }
+    (clients, space)
+}
+
+fn account(name: &str) -> teisync::AccountId {
+    teisync_auth::account_id(common::TENANT.parse().unwrap(), "https://auth.test", name)
+}
+
+/// `writer` records a ride of half a year ago and one of today; returns the old one once `reader` let go of it.
+async fn old_ride(writer: &Client, reader: &Client, space: SpaceId) -> RecordId {
+    let now = now_ms();
+    let ride = |title: &str, started: i64| {
+        let fields = [("title", title.into()), ("started", Value::I64(started))];
+        writer.write(space, |w| w.create("ride", fields)).unwrap().0
+    };
+    let (old, new) = (ride("lakeside", now - 180 * DAY), ride("today", now));
+    eventually("today's ride arrives", || field(reader, space, new, "title").is_some()).await;
+    eventually("the old one is let go of", || reader.read(|s| s.is_evicted(space, "ride", old)).unwrap()).await;
+    old
+}
+
+/// The backend removes a member while the only admin is away, so nothing may be sealed and there is no current key:
+/// the old rides, sealed under a later epoch than the first, open with the keys the device holds.
+async fn an_old_ride_opens_while_a_removal_waits(under_a_parent: bool) {
+    let server = common::start(SCHEMA).await;
+    let names = ["ana", "bo", "cy", "dee"].map(common::subject);
+    let (clients, space) = private_space(&server, SCHEMA, &names).await;
+    let (ana, bo) = (&clients[0], &clients[1]);
+    if under_a_parent {
+        let family = ana.create_private_space("family").await.unwrap();
+        eventually("the family's key", || ana.has_key(family).unwrap()).await;
+        ana.attach_space(space, family).await.unwrap();
+    }
+    // Cy goes: a new epoch starts, and the rides are sealed under it.
+    ana.remove_account(space, account(&names[2])).await.unwrap();
+    let old = old_ride(ana, bo, space).await;
+
+    ana.stop();
+    let gone = serde_json::json!({ "tenant": common::TENANT,
+        "members": [{ "subject": names[3], "role": 2, "removed": true }] });
+    let path = format!("/v1/admin/spaces/{space}/members");
+    let (status, out) = common::http(&server.addr, "PUT", &path, common::ADMIN, &gone.to_string()).await;
+    assert_eq!(status, 204, "{out}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bo.write(space, |w| w.create("ride", [("title", "waits".into()), ("started", Value::I64(now_ms()))])).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(bo.read(|s| s.pending(space, 10)).unwrap().len(), 1, "nothing is sealed until an admin is back");
+
+    let row = bo.open_record(space, "ride", old).await.unwrap().unwrap();
+    assert_eq!(row.get("title"), Value::from("lakeside"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_ride_opens_while_a_removal_waits_for_an_admin() {
+    an_old_ride_opens_while_a_removal_waits(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_ride_of_a_space_under_a_parent_opens_while_a_removal_waits_for_an_admin() {
+    an_old_ride_opens_while_a_removal_waits(true).await;
+}

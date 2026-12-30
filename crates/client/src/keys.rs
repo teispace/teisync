@@ -2585,6 +2585,13 @@ impl StoreKeyring {
         self.read(|s| s.epochs.range((space, 0)..(space, below)).map(|(_, k)| k.clone()).collect()).unwrap_or_default()
     }
 
+    /// Every key of `space` this device holds, oldest epoch first: what it can open, also while
+    /// [`Keyring::current`] has none to seal with (a removal or a new epoch's key it waits for).
+    pub fn epoch_keys(&self, space: SpaceId) -> Vec<EpochKey> {
+        self.read(|s| s.epochs.range((space, 0)..=(space, u32::MAX)).map(|(_, k)| k.clone()).collect())
+            .unwrap_or_default()
+    }
+
     /// Whether this device holds `space`'s key of `epoch`.
     #[cfg(feature = "mls")]
     pub(crate) fn epoch_key_held(&self, space: SpaceId, epoch: u32) -> bool {
