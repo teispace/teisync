@@ -1485,8 +1485,9 @@ impl Sim {
                     self.post_keys(i, s, &events)?;
                 }
             }
+            let now = self.now();
             if self.devs[i].ring.mls_spaces().contains(&space)
-                && let Some(events) = self.devs[i].ring.mls_commit_events(space).map_err(err("commit"))?
+                && let Some(events) = self.devs[i].ring.mls_commit_events(space, now).map_err(err("commit"))?
             {
                 self.report.mls_commits += u64::from(self.post_mls(i, space, &events)?);
             }
