@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value as Json, json};
 use teisync_foundation::{CollectionId, ErrorKind, RecordId, Seq, SpaceId, TenantId};
 use teisync_schema::{Collection, Schema, search};
-use teisync_storage::{RecordKey, SearchTerm, SearchUpsert, StoreError, SyncStore};
+use teisync_storage::{PAGE_BYTES, RecordKey, RecordSlot, SearchTerm, SearchUpsert, StoreError, SyncStore};
 
 use crate::materialise::search_row;
 use crate::read::{collection, record_json, refused};
@@ -129,24 +129,36 @@ impl<S: SyncStore> Server<S> {
         // tenant's rows). So it ranks the first [`CANDIDATES`] matches by id.
         let matches = self.store.search(tenant, space, coll.id, &terms, CANDIDATES).await?;
         let keys: Vec<RecordKey> = matches.iter().map(|rec| RecordKey { coll: coll.id, rec: *rec }).collect();
-        let rows = self.store.records(tenant, space, &keys).await?;
         let mut hits = Vec::new();
-        for (key, row) in keys.into_iter().zip(rows) {
-            // Deleted since it was indexed, or gone: not a hit.
-            let Some(row) = row.filter(|r| !r.deleted) else { continue };
-            let mut record = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
-            let terms = search_row(schema, key, &record).and_then(|r| r.terms).unwrap_or_default();
-            let score = search::server_score(&terms, &words);
-            self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
-            let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) else { continue };
-            hits.push(SearchHit {
-                score,
-                record: ReadRecord { seq: row.seq, record, created_by: None, updated_by: None },
-            });
+        // A few MiB of matches at a time, keeping the best of them.
+        let mut left = keys;
+        while !left.is_empty() {
+            let asked = std::mem::take(&mut left);
+            let slots = self.store.records_within(tenant, space, &asked, PAGE_BYTES).await?;
+            for (key, slot) in asked.into_iter().zip(slots) {
+                let row = match slot {
+                    RecordSlot::Read(row) if !row.deleted => row,
+                    // Deleted since it was indexed, or gone: not a hit.
+                    RecordSlot::Read(_) | RecordSlot::Missing => continue,
+                    RecordSlot::Left => {
+                        left.push(key);
+                        continue;
+                    }
+                };
+                let mut record = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
+                let terms = search_row(schema, key, &record).and_then(|r| r.terms).unwrap_or_default();
+                let score = search::server_score(&terms, &words);
+                self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
+                let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) else { continue };
+                hits.push(SearchHit {
+                    score,
+                    record: ReadRecord { seq: row.seq, record, created_by: None, updated_by: None },
+                });
+            }
+            // Best first; the same score by record id, so the order is stable.
+            hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.record.record.id.cmp(&b.record.record.id)));
+            hits.truncate(limit as usize);
         }
-        // Best first; the same score by record id, so the order is stable.
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.record.record.id.cmp(&b.record.record.id)));
-        hits.truncate(limit as usize);
         let mut records: Vec<ReadRecord> = hits.iter().map(|h| h.record.clone()).collect();
         self.name_authors(tenant, space, &mut records).await?;
         page.hits = hits.into_iter().zip(records).map(|(h, record)| SearchHit { score: h.score, record }).collect();
@@ -183,7 +195,10 @@ impl<S: SyncStore> Server<S> {
         let mut after: Option<(TenantId, SpaceId, RecordId)> = None;
         loop {
             let page = self.store.records_scan(c.id, after, BUILD_PAGE).await?;
-            let full = page.len() == BUILD_PAGE as usize;
+            // A page of large records may be short of its rows: only an empty one is the end.
+            if page.is_empty() {
+                return Ok(());
+            }
             after = page.last().map(|r| (r.tenant, r.space, r.row.key.rec));
             let mut rows: BTreeMap<(TenantId, SpaceId), Vec<(SearchUpsert, Seq)>> = BTreeMap::new();
             for r in page {
@@ -201,9 +216,6 @@ impl<S: SyncStore> Server<S> {
                     Ok(()) | Err(StoreError::SpaceNotFound) => out.rows += rows.len() as u64,
                     Err(e) => return Err(e.into()),
                 }
-            }
-            if !full {
-                return Ok(());
             }
         }
     }

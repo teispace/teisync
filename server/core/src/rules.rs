@@ -284,7 +284,10 @@ impl<S: SyncStore> Server<S> {
             let mut after: Option<(TenantId, SpaceId, RecordId)> = None;
             loop {
                 let page = self.store.records_scan(stream.collection, after, BUILD_PAGE).await?;
-                let full = page.len() == BUILD_PAGE as usize;
+                // A page of large records may be short of its rows: only an empty one is the end.
+                if page.is_empty() {
+                    break;
+                }
                 after = page.last().map(|r| (r.tenant, r.space, r.row.key.rec));
                 let mut rows: BTreeMap<(TenantId, SpaceId), Vec<(BucketUpsert, Seq)>> = BTreeMap::new();
                 for r in page {
@@ -308,9 +311,6 @@ impl<S: SyncStore> Server<S> {
                         Ok(()) | Err(StoreError::SpaceNotFound) => out.rows += rows.len() as u64,
                         Err(e) => return Err(e.into()),
                     }
-                }
-                if !full {
-                    break;
                 }
             }
             let now = i64::try_from(self.clock.now_ms()).unwrap_or(i64::MAX);

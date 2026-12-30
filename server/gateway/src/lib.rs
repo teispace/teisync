@@ -897,7 +897,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     else {
                         continue;
                     };
-                    *have = listed.into_iter().collect();
+                    // Refused, the device keeps what it has.
+                    if matches!(reply, Incoming::Window { .. }) {
+                        *have = listed.into_iter().collect();
+                    }
                     if !conn.send(vec![reply]).await {
                         return;
                     }
@@ -934,7 +937,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                                         let Ok(Some((reply, listed))) = self.server.published_window(&session, id, stream, params, &held).await else {
                                             continue;
                                         };
-                                        *have = listed.into_iter().collect();
+                                        // Refused, the device keeps what it has.
+                                        if matches!(reply, Incoming::Window { .. }) {
+                                            *have = listed.into_iter().collect();
+                                        }
                                         ok = ok && conn.send(vec![reply]).await;
                                     }
                                 }

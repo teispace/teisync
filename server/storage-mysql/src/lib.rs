@@ -33,12 +33,13 @@ use teisync_storage::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
     KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MonthsBehind, MutationSwitch,
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos,
-    OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
-    SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation,
-    ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
-    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore,
-    expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
+    OutboxState, PAGE_BYTES, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordSlot, RecordUpsert, RecoveryPut,
+    RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow,
+    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError,
+    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
+    SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan,
+    storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -272,6 +273,11 @@ const PAGE_CHANGES: &str = "JOIN changes c ON c.tenant_id = ? AND c.space_id = ?
 /// The columns [`row::change_at`] reads, from [`PAGE_CHANGES`].
 const CHANGE_COLUMNS: &str = "c.seq, c.change_id, c.device_id, c.device_seq, c.hlc, c.body";
 
+/// The record of each `q.coll`, `q.rec`, for [`fitting`] (parameters: tenant, space).
+const PAGE_RECORDS: &str = "JOIN records r ON r.tenant_id = ? AND r.space_id = ? AND r.coll = q.coll AND r.rec = q.rec";
+/// The columns [`row::record_at`] reads, from [`PAGE_RECORDS`].
+const RECORD_COLUMNS: &str = "r.coll, r.rec, r.seq, r.deleted, r.body, r.redirect_to";
+
 /// This backend's marker for [`Columns`].
 #[derive(Debug)]
 enum MySql {}
@@ -302,7 +308,8 @@ impl Columns<MySql> for Row {
 
 /// The pending events of a feed due at a time (given twice) with no earlier pending event of their space that
 /// isn't due, at most a limit.
-const LEASE_DUE: &str = "SELECT o.id FROM outbox o WHERE o.feed = ? AND o.state = 0 AND o.next_ms <= ?
+const LEASE_DUE: &str =
+    "SELECT o.id, LENGTH(o.payload) AS len FROM outbox o WHERE o.feed = ? AND o.state = 0 AND o.next_ms <= ?
      AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.tenant_id = o.tenant_id AND p.space_id = o.space_id
        AND p.feed = o.feed AND p.state = 0 AND p.id < o.id AND p.next_ms > ?)
      ORDER BY o.id LIMIT ?";
@@ -1294,23 +1301,19 @@ impl SyncStore for MyStore {
         let info = read_space(&mut tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
         let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
         let limit = limit.max(1);
-        let rows: Vec<Row> = tx
-            .exec(
-                "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
-                 WHERE tenant_id = ? AND space_id = ? AND coll = ? AND rec > ? ORDER BY rec LIMIT ?",
-                (b(t.as_bytes()), b(s.as_bytes()), int(coll.0), b(after), int(i64::from(limit) + 1)),
-            )
-            .await
-            .my()?;
+        let sql = fitting(
+            RECORD_COLUMNS,
+            "SELECT coll, rec, LENGTH(body) AS len FROM records
+             WHERE tenant_id = ? AND space_id = ? AND coll = ? AND rec > ? ORDER BY rec LIMIT ?",
+            "rec",
+            PAGE_RECORDS,
+        );
+        let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
+        let p = (tb.clone(), sb.clone(), int(coll.0), b(after), int(i64::from(limit) + 1), tb, sb, PAGE_BYTES);
+        let rows: Vec<Row> = tx.exec(sql, p).await.my()?;
         tx.commit().await.my()?;
-        let mut records = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<Vec<_>, _>>()?;
-        let next = if records.len() > limit as usize {
-            records.truncate(limit as usize);
-            records.last().map(|r| r.key.rec)
-        } else {
-            None
-        };
-        Ok(SnapshotPage { as_of: info.seq, records, next })
+        let records = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<_, _>>()?;
+        Ok(row::snapshot(info.seq, records, limit, cut(&rows)?))
     }
 
     async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
@@ -3322,9 +3325,15 @@ impl SyncStore for MyStore {
         let head = key_head(&mut tx, t, s).await?;
         let rows: Vec<Row> = tx
             .exec(
-                "SELECT seq, kind, epoch, payload FROM key_events
-                 WHERE tenant_id = ? AND space_id = ? AND seq > ? AND seq <= ? AND (recipient IS NULL OR recipient = ?)
-                 ORDER BY seq LIMIT ?",
+                fitting(
+                    "e.seq, e.kind, e.epoch, e.payload",
+                    "SELECT seq, LENGTH(payload) AS len FROM key_events
+                     WHERE tenant_id = ? AND space_id = ? AND seq > ? AND seq <= ?
+                       AND (recipient IS NULL OR recipient = ?)
+                     ORDER BY seq LIMIT ?",
+                    "seq",
+                    "JOIN key_events e ON e.tenant_id = ? AND e.space_id = ? AND e.seq = q.seq",
+                ),
                 vec![
                     b(t.as_bytes()),
                     b(s.as_bytes()),
@@ -3332,6 +3341,9 @@ impl SyncStore for MyStore {
                     int(head),
                     b(a.as_bytes()),
                     int(i64::from(limit) + 1),
+                    b(t.as_bytes()),
+                    b(s.as_bytes()),
+                    int(PAGE_BYTES),
                 ],
             )
             .await
@@ -3341,6 +3353,7 @@ impl SyncStore for MyStore {
         Ok(row::key_page(
             rows.iter().map(row::key_event).collect::<Result<_, _>>()?,
             limit,
+            cut(&rows)?,
             Seq((head as u64).max(after.0)),
         ))
     }
@@ -4085,6 +4098,36 @@ impl SyncStore for MyStore {
         read_records(&mut self.conn().await?, t, s, keys).await
     }
 
+    async fn records_within(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        keys: &[RecordKey],
+        bytes: u32,
+    ) -> Result<Vec<RecordSlot>, StoreError> {
+        let mut sorted = keys.to_vec();
+        sorted.sort_unstable();
+        // One statement's worth; the keys past it are asked for again.
+        let now = &sorted[..sorted.len().min(CHUNK)];
+        let Some(last) = now.last() else { return Ok(Vec::new()) };
+        let page = format!(
+            "SELECT coll, rec, LENGTH(body) AS len FROM records
+             WHERE tenant_id = ? AND space_id = ? AND (coll, rec) IN ({})",
+            marks(now.len(), 2)
+        );
+        let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
+        let mut p = vec![tb.clone(), sb.clone()];
+        for k in now {
+            p.extend([int(k.coll.0), b(k.rec.as_bytes())]);
+        }
+        p.extend([tb, sb, int(bytes)]);
+        let sql = fitting(RECORD_COLUMNS, &page, "coll, rec", PAGE_RECORDS);
+        let rows: Vec<Row> = self.conn().await?.exec(sql, p).await.my()?;
+        let found = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<Vec<_>, _>>()?;
+        let upto = if cut(&rows)? { found.last().map(|r| r.key) } else { Some(*last) };
+        Ok(row::record_slots(keys, found, upto))
+    }
+
     async fn blob_spaces(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<SpaceId>, StoreError> {
         let mut c = self.conn().await?;
         let rows: Vec<Vec<u8>> = c
@@ -4476,9 +4519,15 @@ impl SyncStore for MyStore {
         limit: u32,
     ) -> Result<Vec<OutboxEvent>, StoreError> {
         let mut c = self.conn().await?;
-        let sql =
-            format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE feed = ? AND state = ? AND id > ? ORDER BY id LIMIT ?");
-        let rows: Vec<Row> = c.exec(sql, (feed.0.as_str(), int(state.code()), u(after.0), int(limit))).await.my()?;
+        let columns: Vec<String> = OUTBOX_COLUMNS.split(", ").map(|c| format!("o.{c}")).collect();
+        let sql = fitting(
+            &columns.join(", "),
+            "SELECT id, LENGTH(payload) AS len FROM outbox WHERE feed = ? AND state = ? AND id > ? ORDER BY id LIMIT ?",
+            "id",
+            "JOIN outbox o ON o.id = q.id",
+        );
+        let p = (feed.0.as_str(), int(state.code()), u(after.0), int(limit), PAGE_BYTES);
+        let rows: Vec<Row> = c.exec(sql, p).await.my()?;
         rows.iter().map(row::outbox_event).collect()
     }
 
@@ -4497,8 +4546,9 @@ impl SyncStore for MyStore {
             if known.is_none() {
                 return Ok(Vec::new());
             }
-            let ids: Vec<i64> =
-                tx.exec(LEASE_DUE, (feed.0.as_str(), int(now_ms), int(now_ms), int(limit))).await.my()?;
+            let p = (feed.0.as_str(), int(now_ms), int(now_ms), int(limit), PAGE_BYTES);
+            let due: Vec<(i64, i64)> = tx.exec(fitting("q.id", LEASE_DUE, "id", ""), p).await.my()?;
+            let ids: Vec<i64> = due.into_iter().map(|(id, _)| id).collect();
             if ids.is_empty() {
                 tx.commit().await.my()?;
                 return Ok(Vec::new());
@@ -4802,10 +4852,16 @@ impl SyncStore for MyStore {
             .map_or((&[], &[], &[]), |(t, s, r)| (&t.as_bytes()[..], &s.as_bytes()[..], &r.as_bytes()[..]));
         let rows: Vec<Row> = conn
             .exec(
-                "SELECT coll, rec, seq, deleted, body, redirect_to, tenant_id, space_id FROM records
-                 WHERE coll = ? AND (tenant_id, space_id, rec) > (?, ?, ?)
-                 ORDER BY tenant_id, space_id, rec LIMIT ?",
-                (int(coll.0), b(at), b(asp), b(ar), int(limit.max(1))),
+                fitting(
+                    &format!("{RECORD_COLUMNS}, r.tenant_id, r.space_id"),
+                    "SELECT tenant_id, space_id, coll, rec, LENGTH(body) AS len FROM records
+                     WHERE coll = ? AND (tenant_id, space_id, rec) > (?, ?, ?)
+                     ORDER BY tenant_id, space_id, rec LIMIT ?",
+                    "tenant_id, space_id, rec",
+                    "JOIN records r ON r.tenant_id = q.tenant_id AND r.space_id = q.space_id
+                       AND r.coll = q.coll AND r.rec = q.rec",
+                ),
+                (int(coll.0), b(at), b(asp), b(ar), int(limit.max(1)), PAGE_BYTES),
             )
             .await
             .my()?;
@@ -5058,14 +5114,16 @@ impl SyncStore for MyStore {
         let mut tx = self.read_tx().await?;
         read_space(&mut tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
         let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
-        let rows: Vec<Row> = tx
-            .exec(
-                "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
-                 WHERE tenant_id = ? AND space_id = ? AND coll = ? AND rec > ? AND deleted ORDER BY rec LIMIT ?",
-                (b(t.as_bytes()), b(s.as_bytes()), int(coll.0), b(after), int(limit.max(1))),
-            )
-            .await
-            .my()?;
+        let sql = fitting(
+            RECORD_COLUMNS,
+            "SELECT coll, rec, LENGTH(body) AS len FROM records
+             WHERE tenant_id = ? AND space_id = ? AND coll = ? AND rec > ? AND deleted ORDER BY rec LIMIT ?",
+            "rec",
+            PAGE_RECORDS,
+        );
+        let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
+        let p = (tb.clone(), sb.clone(), int(coll.0), b(after), int(limit.max(1)), tb, sb, PAGE_BYTES);
+        let rows: Vec<Row> = tx.exec(sql, p).await.my()?;
         tx.commit().await.my()?;
         rows.iter().map(|r| row::record_at(r, 0)).collect()
     }

@@ -16,7 +16,9 @@ use teisync_foundation::SeriesKey;
 use teisync_foundation::{AccountId, CollectionId, DeviceId, ErrorKind, RecordId, Seq, SpaceId, TenantId};
 use teisync_merge::{ChangeSet, MAX_REDIRECT_HOPS, Record};
 use teisync_schema::{Collection, Privacy, Schema};
-use teisync_storage::{Member, MemberState, MonthsBehind, SpaceAuthor, SpaceInfo, SpaceMode, SyncStore};
+use teisync_storage::{
+    Member, MemberState, MonthsBehind, PAGE_BYTES, RecordSlot, SpaceAuthor, SpaceInfo, SpaceMode, SyncStore,
+};
 
 use crate::json::value_json;
 use crate::{CoreError, Server};
@@ -32,6 +34,9 @@ const SCAN_PAGES: usize = 10;
 
 /// The most records one fetch by id names ([`Server::fetch_records`]).
 pub const MAX_FETCH: usize = 100;
+
+/// The bytes of records a read stops at, past its first record: the caller asks for the rest.
+const RECORD_PAGE_BYTES: u64 = PAGE_BYTES as u64;
 
 /// The most month buckets one fetch of a private space's changes names ([`Server::fetch_months`]).
 pub const MAX_FETCH_MONTHS: usize = 100;
@@ -225,21 +230,35 @@ impl<S: SyncStore> Server<S> {
         let mut records = Vec::new();
         let mut as_of = None;
         let mut after = query.after;
+        let mut kept = 0;
         for _ in 0..SCAN_PAGES {
             let want = limit.saturating_sub(u32::try_from(records.len()).unwrap_or(u32::MAX)).max(1);
             let page = self.store.snapshot_page(tenant, space, coll.id, after, want).await?;
             as_of.get_or_insert(page.as_of);
+            // Short of its rows with more to come: the page was full by its bytes.
+            let cut = page.next.is_some() && page.records.len() < want as usize;
             // A record redirected to another (design §4.3) is a duplicate: the one that stands for it is listed
             // instead, when there is one this reader sees.
-            let targets: Vec<teisync_storage::RecordKey> = page
+            let mut targets: Vec<teisync_storage::RecordKey> = page
                 .records
                 .iter()
                 .filter_map(|r| r.redirect_to.map(|rec| teisync_storage::RecordKey { coll: coll.id, rec }))
                 .collect();
+            targets.sort_unstable();
+            targets.dedup();
             let mut standing: BTreeSet<RecordId> = BTreeSet::new();
-            if !targets.is_empty() {
-                for (key, row) in targets.iter().zip(self.store.records(tenant, space, &targets).await?) {
-                    let Some(row) = row else { continue };
+            while !targets.is_empty() {
+                let asked = std::mem::take(&mut targets);
+                let slots = self.store.records_within(tenant, space, &asked, PAGE_BYTES).await?;
+                for (key, slot) in asked.into_iter().zip(slots) {
+                    let row = match slot {
+                        RecordSlot::Read(row) => row,
+                        RecordSlot::Missing => continue,
+                        RecordSlot::Left => {
+                            targets.push(key);
+                            continue;
+                        }
+                    };
                     let mut record =
                         postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
                     self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
@@ -255,10 +274,12 @@ impl<S: SyncStore> Server<S> {
                 let mut record = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
                 self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
                 let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) else { continue };
+                kept += row.body.len() as u64;
                 records.push(ReadRecord { seq: row.seq, record, created_by: None, updated_by: None });
             }
             after = page.next;
-            if after.is_none() || records.len() >= limit as usize {
+            let full = records.len() >= limit as usize || kept >= RECORD_PAGE_BYTES || (cut && kept > 0);
+            if after.is_none() || full {
                 break;
             }
         }

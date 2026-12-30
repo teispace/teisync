@@ -188,9 +188,6 @@ pub(crate) async fn due<S: SyncStore>(store: &S) -> Result<Option<Due>, BoxError
                 kept.insert(e.pos.0);
                 newest_ms = Some(newest_ms.map_or(e.created_ms, |n| n.max(e.created_ms)));
             }
-            if page.len() < 1000 {
-                break;
-            }
         }
     }
     Ok(Some(Due { restored_ms, from: state.restored_from.map(|e| hex(&e)), kept, newest_ms }))

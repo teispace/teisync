@@ -667,6 +667,17 @@ pub struct BucketPage {
     pub more: bool,
 }
 
+/// What [`SyncStore::records_within`](crate::SyncStore::records_within) says of one record.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RecordSlot {
+    /// There is no such record.
+    Missing,
+    /// The record.
+    Read(RecordRow),
+    /// Not read: the others fill the read. Ask for it again.
+    Left,
+}
+
 /// A materialised record found by a scan across tenants (rebuilding a new rule's buckets).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ScannedRecord {
@@ -1009,6 +1020,10 @@ impl StoredChange {
         self.body.len()
     }
 }
+
+/// The most body bytes a page holds where its read takes no byte limit (records, key events, outbox events); its first
+/// row comes back whatever its size. No smaller than any page a node may be set to send.
+pub const PAGE_BYTES: u32 = 8 << 20;
 
 /// How much one read may return. At least one row comes back whatever `bytes` says, so a large change never
 /// blocks delivery.

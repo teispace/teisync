@@ -126,8 +126,9 @@ impl<S: SyncStore> Server<S> {
                     }
                 }
                 match page.last() {
-                    Some(last) if page.len() == TRASH_PAGE as usize => after = Some(last.key.rec),
-                    _ => break,
+                    // A page of large records may be short of its rows: only an empty one is the end.
+                    Some(last) => after = Some(last.key.rec),
+                    None => break,
                 }
             }
             if !due.is_empty() {

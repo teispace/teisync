@@ -116,11 +116,12 @@ use teisync_foundation::{
     AccountId, BucketId, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SeriesKey,
     SpaceGrant, SpaceId, TenantId, Value, within_drift,
 };
-use teisync_merge::{ChangeSet, Op, SeriesIndex};
+use teisync_merge::{ChangeSet, Op, Record, SeriesIndex};
 use teisync_schema::{DEFAULT_WRITE_ROLES, Schema};
 use teisync_storage::{
     AccountHold, BatchEntry, CommitBatch, KnownOutcome, KvKey, KvLatest, Limit, Member, MemberState, NewChange,
-    NewSpace, RecordKey, Rejection, SpaceAuthor, SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite, StoreError, SyncStore,
+    NewSpace, PAGE_BYTES, RecordKey, RecordSlot, Rejection, SpaceAuthor, SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite,
+    StoreError, SyncStore,
 };
 
 /// Limits, sizes and per-account defaults.
@@ -838,7 +839,6 @@ impl<S: SyncStore> Server<S> {
         next_cursor: Vec<u8>,
         have: &Have,
     ) -> Result<(Incoming, Vec<u64>), CoreError> {
-        let rows = self.store.records(session.tenant, space, listed_ids).await?;
         // Records of restricted collections (design §6.3.2) are listed only to members who see them, cut to the
         // fields they see; the window grants nothing past that.
         let restricted =
@@ -852,42 +852,72 @@ impl<S: SyncStore> Server<S> {
         } else {
             None
         };
-        let mut records = Vec::with_capacity(rows.len());
-        let mut listed = Vec::with_capacity(rows.len());
-        let mut ids = Vec::with_capacity(rows.len());
-        for (key, row) in listed_ids.iter().zip(rows) {
-            let Some(row) = row else {
-                ids.push((key.coll, key.rec));
-                continue;
-            };
-            let cut = restricted(key);
-            let (fp, rec) = if cut.is_none() && !self.may_hold_sealed(&row.body) {
-                match crate::materialise::reread_record(&row.body).ok_or(CoreError::Corrupt(row.seq))? {
-                    // A state an earlier build stored as unknown, read again: devices hold (and fingerprint) the
-                    // record as this build reads it.
-                    (rec, true) => {
-                        let body = postcard::to_allocvec(&rec).map_err(|_| CoreError::Encode)?;
-                        (teisync_foundation::fingerprint(&body), rec)
+        // What each listed record is to the device: its fingerprint, and the record itself unless the device holds that
+        // version. Read a few MiB at a time, so only what is sent stays in memory.
+        let mut seen_as: HashMap<RecordKey, Option<(u64, Option<Record>)>> = HashMap::with_capacity(listed_ids.len());
+        let mut left: Vec<RecordKey> = listed_ids.to_vec();
+        left.sort_unstable();
+        left.dedup();
+        let mut sending = 0;
+        while !left.is_empty() {
+            let asked = std::mem::take(&mut left);
+            let slots = self.store.records_within(session.tenant, space, &asked, PAGE_BYTES).await?;
+            for (key, slot) in asked.iter().zip(slots) {
+                let row = match slot {
+                    RecordSlot::Read(row) => row,
+                    RecordSlot::Missing => {
+                        seen_as.insert(*key, None);
+                        continue;
                     }
-                    // Sent as it is stored.
-                    (rec, false) => (teisync_foundation::fingerprint(&row.body), rec),
-                }
-            } else {
-                let mut rec = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
-                self.open_records(session.tenant, space, std::slice::from_mut(&mut rec)).await?;
-                let seen = match cut {
-                    Some(c) => reader.and_then(|r| c.view(r, rec)),
-                    None => Some(rec),
+                    RecordSlot::Left => {
+                        left.push(*key);
+                        continue;
+                    }
                 };
-                let Some(seen) = seen else { continue };
-                let body = postcard::to_allocvec(&seen).map_err(|_| CoreError::Encode)?;
-                (teisync_foundation::fingerprint(&body), seen)
-            };
+                let cut = restricted(key);
+                let (fp, size, rec) = if cut.is_none() && !self.may_hold_sealed(&row.body) {
+                    match crate::materialise::reread_record(&row.body).ok_or(CoreError::Corrupt(row.seq))? {
+                        // A state an earlier build stored as unknown, read again: devices hold (and fingerprint) the
+                        // record as this build reads it.
+                        (rec, true) => {
+                            let body = postcard::to_allocvec(&rec).map_err(|_| CoreError::Encode)?;
+                            (teisync_foundation::fingerprint(&body), body.len(), rec)
+                        }
+                        // Sent as it is stored.
+                        (rec, false) => (teisync_foundation::fingerprint(&row.body), row.body.len(), rec),
+                    }
+                } else {
+                    let mut rec = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
+                    self.open_records(session.tenant, space, std::slice::from_mut(&mut rec)).await?;
+                    let seen = match cut {
+                        Some(c) => reader.and_then(|r| c.view(r, rec)),
+                        None => Some(rec),
+                    };
+                    let Some(seen) = seen else { continue };
+                    let body = postcard::to_allocvec(&seen).map_err(|_| CoreError::Encode)?;
+                    (teisync_foundation::fingerprint(&body), body.len(), seen)
+                };
+                // The device holds this exact version already: the window only names it.
+                let send = !have.holds(fp);
+                sending += if send { size } else { 0 };
+                seen_as.insert(*key, Some((fp, send.then_some(rec))));
+            }
+            // More than a frame can carry: the device could take none of it.
+            if sending > teisync_proto::MAX_FRAME_BYTES {
+                let message = "this window's records are too large to send".to_owned();
+                return Ok((Incoming::StreamError { id, kind: ErrorKind::TooLarge, message }, Vec::new()));
+            }
+        }
+        let mut records = Vec::new();
+        let mut listed = Vec::with_capacity(listed_ids.len());
+        let mut ids = Vec::with_capacity(listed_ids.len());
+        for key in listed_ids {
+            // One the reader may not see isn't named.
+            let Some(seen) = seen_as.get_mut(key) else { continue };
             ids.push((key.coll, key.rec));
-            listed.push(fp);
-            // The device holds this exact version already: the window only names it.
-            if !have.holds(fp) {
-                records.push(rec);
+            if let Some((fp, rec)) = seen {
+                listed.push(*fp);
+                records.extend(rec.take());
             }
         }
         let checksum = teisync_foundation::fingerprint_sum(listed.iter().copied());

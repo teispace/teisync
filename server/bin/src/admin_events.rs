@@ -902,7 +902,15 @@ async fn read_events<S: SyncStore, A: Authenticator, B: Bus>(
         let limit = q.limit.unwrap_or(DEFAULT_EVENTS).clamp(1, MAX_EVENTS);
         let after = OutboxPos(q.after.unwrap_or(0));
         let events = a.store.outbox_read(&id, state, after, limit).await.map_err(|e| store_fail(&e))?;
-        let next = (events.len() == limit as usize).then(|| events.last().map(|e| e.pos.0)).flatten();
+        let next = match events.last() {
+            Some(last) if events.len() == limit as usize => Some(last.pos.0),
+            // A page of large events may be short of its rows.
+            Some(last) => {
+                let more = a.store.outbox_read(&id, state, last.pos, 1).await.map_err(|e| store_fail(&e))?;
+                (!more.is_empty()).then_some(last.pos.0)
+            }
+            None => None,
+        };
         Ok(Json(json!({ "events": events.iter().map(shown).collect::<Vec<_>>(), "next": next })).into_response())
     };
     result.await.unwrap_or_else(|r| r)

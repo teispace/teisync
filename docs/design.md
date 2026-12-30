@@ -2209,7 +2209,7 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   - **Collections:** `collection` is a schema name or id. Only table and append collections can be read: key-value
     and series data live in the log (400). An unknown space or collection is 404.
   - **Pages:** pages are in record id order, 100 records by default and at most 1000. `next` is the cursor. A page
-    may come back short while `next` is set, when records were left out. Tombstones come only with `deleted=true`.
+    may come back short while `next` is set, when records were left out or are large (§8.4). Tombstones come only with `deleted=true`.
   - **Records:** each record is `{"id", "seq", "deleted", "created_ms", "updated_ms", "created_by", "updated_by",
     "fields"}`, with fields by name and values as the admin API writes them. `created_by` and `updated_by` are the
     accounts behind the create stamp and the newest stamp (below), `null` when unknown.
@@ -2498,6 +2498,8 @@ buffers.
 | A connection's bus and window forwarders | as the outbound queue (frames) | The forwarder waits, so the bus channel above lags instead | `[connection] send_queue_frames` |
 | Changes per push (server) | 1000 | The first 1000 are judged in one transaction; the rest are answered `rejected { kind: quota, retryable }` and the device sends them again after its pause | `[sync] max_push_changes` |
 | A pull page (changes, and key events) | 500 rows and 1 MiB | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
+| A page of stored rows (records, key events, feed events) | 8 MiB of bodies, and at least one row | A short page, with its cursor for the rest; the database leaves the other bodies where they are | fixed |
+| A window's records | 16 MiB (a frame) | `StreamError { kind: too_large }`; records the device already holds don't count | fixed |
 | Account-feed margin | 5 minutes | A handshake lists what moved since this long before the device's cursor (§6.3); it must outlast any write transaction | `[sync] feed_margin_ms` |
 | An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |
 | A change | 1 MiB | `rejected { kind: too_large }` for good; the device's other changes go on | `[limits] max_change_bytes` |

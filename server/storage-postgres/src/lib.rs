@@ -29,12 +29,13 @@ use teisync_storage::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
     KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MonthsBehind, MutationSwitch,
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos,
-    OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
-    SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation,
-    ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
-    SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed,
-    StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SyncStore,
-    expired_plan, feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan, storage_size,
+    OutboxState, PAGE_BYTES, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordSlot, RecordUpsert, RecoveryPut,
+    RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow,
+    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
+    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError,
+    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
+    SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan,
+    storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -254,7 +255,8 @@ impl Columns<Postgres> for Row {
 
 /// The pending events of feed `$1` due at `$2` with no earlier pending event of their space that isn't due, at most
 /// `$3`.
-const LEASE_DUE: &str = "SELECT o.id FROM outbox o WHERE o.feed = $1 AND o.state = 0 AND o.next_ms <= $2
+const LEASE_DUE: &str =
+    "SELECT o.id, o.payload AS body FROM outbox o WHERE o.feed = $1 AND o.state = 0 AND o.next_ms <= $2
      AND NOT EXISTS (SELECT 1 FROM outbox p WHERE p.tenant_id = o.tenant_id AND p.space_id = o.space_id
        AND p.feed = o.feed AND p.state = 0 AND p.id < o.id AND p.next_ms > $2)
      ORDER BY o.id LIMIT $3";
@@ -1247,28 +1249,26 @@ impl SyncStore for PgStore {
         let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
         let limit = limit.max(1);
         let stmt = tx
-            .prepare_cached(
+            .prepare_cached(&fitting(
                 "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
                  WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND rec > $4 ORDER BY rec LIMIT $5",
-            )
+                "rec",
+                6,
+            ))
             .await
             .pg()?;
-        let rows = tx
-            .query(
-                &stmt,
-                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &i64::from(coll.0), &after, &(i64::from(limit) + 1)],
-            )
-            .await
-            .pg()?;
+        let args: [&(dyn ToSql + Sync); 6] = [
+            &&t.as_bytes()[..],
+            &&s.as_bytes()[..],
+            &i64::from(coll.0),
+            &after,
+            &(i64::from(limit) + 1),
+            &i64::from(PAGE_BYTES),
+        ];
+        let rows = tx.query(&stmt, &args).await.pg()?;
         tx.commit().await.pg()?;
-        let mut records = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<Vec<_>, _>>()?;
-        let next = if records.len() > limit as usize {
-            records.truncate(limit as usize);
-            records.last().map(|r| r.key.rec)
-        } else {
-            None
-        };
-        Ok(SnapshotPage { as_of: info.seq, records, next })
+        let records = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<_, _>>()?;
+        Ok(row::snapshot(info.seq, records, limit, cut(&rows)?))
     }
 
     async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
@@ -3307,11 +3307,23 @@ impl SyncStore for PgStore {
         )?;
         let rows = tx
             .query(
-                "SELECT seq, kind, epoch, payload FROM key_events
+                &fitting(
+                    "SELECT seq, kind, epoch, payload AS body FROM key_events
                  WHERE tenant_id = $1 AND space_id = $2 AND seq > $3 AND seq <= $4
                    AND (recipient IS NULL OR recipient = $5)
                  ORDER BY seq LIMIT $6",
-                &[&tb, &sb, &(after.0 as i64), &head, &&a.as_bytes()[..], &(i64::from(limit) + 1)],
+                    "seq",
+                    7,
+                ),
+                &[
+                    &tb,
+                    &sb,
+                    &(after.0 as i64),
+                    &head,
+                    &&a.as_bytes()[..],
+                    &(i64::from(limit) + 1),
+                    &i64::from(PAGE_BYTES),
+                ],
             )
             .await
             .pg()?;
@@ -3319,6 +3331,7 @@ impl SyncStore for PgStore {
         Ok(row::key_page(
             rows.iter().map(row::key_event).collect::<Result<_, _>>()?,
             limit,
+            cut(&rows)?,
             Seq((head as u64).max(after.0)),
         ))
     }
@@ -4049,6 +4062,33 @@ impl SyncStore for PgStore {
         Ok(keys.iter().map(|k| found.get(k).cloned()).collect())
     }
 
+    async fn records_within(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        keys: &[RecordKey],
+        bytes: u32,
+    ) -> Result<Vec<RecordSlot>, StoreError> {
+        let client = self.client().await?;
+        let colls: Vec<i64> = keys.iter().map(|k| i64::from(k.coll.0)).collect();
+        let ids: Vec<&[u8]> = keys.iter().map(|k| &k.rec.as_bytes()[..]).collect();
+        let stmt = client
+            .prepare_cached(&fitting(
+                "SELECT r.coll, r.rec, r.seq, r.deleted, r.body, r.redirect_to
+                 FROM UNNEST($3::bigint[], $4::bytea[]) AS k(coll, rec)
+                 JOIN records r ON r.tenant_id = $1 AND r.space_id = $2 AND r.coll = k.coll AND r.rec = k.rec",
+                "coll, rec",
+                5,
+            ))
+            .await
+            .pg()?;
+        let (tb, sb) = (&t.as_bytes()[..], &s.as_bytes()[..]);
+        let rows = client.query(&stmt, &[&tb, &sb, &colls, &ids, &i64::from(bytes)]).await.pg()?;
+        let found = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<Vec<_>, _>>()?;
+        let upto = if cut(&rows)? { found.last().map(|r| r.key) } else { None };
+        Ok(row::record_slots(keys, found, upto))
+    }
+
     async fn blob_spaces(&self, t: TenantId, blob: [u8; 16]) -> Result<Vec<SpaceId>, StoreError> {
         let client = self.client().await?;
         let stmt = client
@@ -4445,11 +4485,14 @@ impl SyncStore for PgStore {
         limit: u32,
     ) -> Result<Vec<OutboxEvent>, StoreError> {
         let client = self.client().await?;
-        let sql = format!(
-            "SELECT {OUTBOX_COLUMNS} FROM outbox WHERE feed = $1 AND state = $2 AND id > $3 ORDER BY id LIMIT $4"
+        // The payload is the last of the columns.
+        let page = format!(
+            "SELECT {OUTBOX_COLUMNS} AS body FROM outbox
+             WHERE feed = $1 AND state = $2 AND id > $3 ORDER BY id LIMIT $4"
         );
-        let stmt = client.prepare_cached(&sql).await.pg()?;
-        let rows = client.query(&stmt, &[&feed.0, &state.code(), &(after.0 as i64), &i64::from(limit)]).await.pg()?;
+        let stmt = client.prepare_cached(&fitting(&page, "id", 5)).await.pg()?;
+        let (limit, bytes) = (i64::from(limit), i64::from(PAGE_BYTES));
+        let rows = client.query(&stmt, &[&feed.0, &state.code(), &(after.0 as i64), &limit, &bytes]).await.pg()?;
         rows.iter().map(row::outbox_event).collect()
     }
 
@@ -4468,11 +4511,14 @@ impl SyncStore for PgStore {
                 return Ok(Vec::new());
             }
             let sql = format!(
-                "UPDATE outbox SET next_ms = $4, attempts = attempts + 1 WHERE id IN ({LEASE_DUE}) RETURNING {OUTBOX_COLUMNS}"
+                "UPDATE outbox SET next_ms = $4, attempts = attempts + 1
+                 WHERE id IN (SELECT due.id FROM ({}) due) RETURNING {OUTBOX_COLUMNS}",
+                fitting(LEASE_DUE, "id", 5)
             );
             let stmt = tx.prepare_cached(&sql).await.pg()?;
             let until = now_ms.saturating_add(lease_ms);
-            let rows = tx.query(&stmt, &[&feed.0, &now_ms, &i64::from(limit), &until]).await.pg()?;
+            let (limit, bytes) = (i64::from(limit), i64::from(PAGE_BYTES));
+            let rows = tx.query(&stmt, &[&feed.0, &now_ms, &limit, &until, &bytes]).await.pg()?;
             tx.commit().await.pg()?;
             let mut out = rows.iter().map(row::outbox_event).collect::<Result<Vec<_>, _>>()?;
             out.sort_unstable_by_key(|e| e.pos);
@@ -4738,14 +4784,17 @@ impl SyncStore for PgStore {
             .as_ref()
             .map_or((&[], &[], &[]), |(t, s, r)| (&t.as_bytes()[..], &s.as_bytes()[..], &r.as_bytes()[..]));
         let stmt = client
-            .prepare_cached(
+            .prepare_cached(&fitting(
                 "SELECT coll, rec, seq, deleted, body, redirect_to, tenant_id, space_id FROM records
                  WHERE coll = $1 AND (tenant_id, space_id, rec) > ($2, $3, $4)
                  ORDER BY tenant_id, space_id, rec LIMIT $5",
-            )
+                "tenant_id, space_id, rec",
+                6,
+            ))
             .await
             .pg()?;
-        let rows = client.query(&stmt, &[&i64::from(coll.0), &at, &asp, &ar, &i64::from(limit.max(1))]).await.pg()?;
+        let (coll, limit, bytes) = (i64::from(coll.0), i64::from(limit.max(1)), i64::from(PAGE_BYTES));
+        let rows = client.query(&stmt, &[&coll, &at, &asp, &ar, &limit, &bytes]).await.pg()?;
         rows.iter()
             .map(|r| {
                 Ok(ScannedRecord {
@@ -5007,19 +5056,23 @@ impl SyncStore for PgStore {
         read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
         let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
         let stmt = tx
-            .prepare_cached(
+            .prepare_cached(&fitting(
                 "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
                  WHERE tenant_id = $1 AND space_id = $2 AND coll = $3 AND rec > $4 AND deleted ORDER BY rec LIMIT $5",
-            )
+                "rec",
+                6,
+            ))
             .await
             .pg()?;
-        let rows = tx
-            .query(
-                &stmt,
-                &[&&t.as_bytes()[..], &&s.as_bytes()[..], &i64::from(coll.0), &after, &i64::from(limit.max(1))],
-            )
-            .await
-            .pg()?;
+        let args: [&(dyn ToSql + Sync); 6] = [
+            &&t.as_bytes()[..],
+            &&s.as_bytes()[..],
+            &i64::from(coll.0),
+            &after,
+            &i64::from(limit.max(1)),
+            &i64::from(PAGE_BYTES),
+        ];
+        let rows = tx.query(&stmt, &args).await.pg()?;
         tx.commit().await.pg()?;
         rows.iter().map(|r| row::record_at(r, 0)).collect()
     }
