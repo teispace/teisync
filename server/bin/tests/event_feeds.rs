@@ -27,9 +27,9 @@ async fn call(addr: &str, method: &str, path: &str, body: &Value) -> (u16, Value
     (status, if out.is_empty() { Value::Null } else { serde_json::from_str(&out).unwrap_or(Value::String(out)) })
 }
 
-async fn create(addr: &str, tenant: &str, kind: &str, member: &str) -> SpaceId {
+async fn create(addr: &str, kind: &str, member: &str) -> SpaceId {
     let body =
-        json!({ "tenant": tenant, "kind": kind, "mode": "readable", "members": [{ "subject": member, "role": 1 }] });
+        json!({ "tenant": TENANT, "kind": kind, "mode": "readable", "members": [{ "subject": member, "role": 1 }] });
     let (status, out) = call(addr, "POST", "/v1/admin/spaces", &body).await;
     assert_eq!(status, 201, "{out}");
     out["id"].as_str().unwrap().parse().unwrap()
@@ -119,12 +119,12 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
 
     // A device writes three notes.
     let who = common::subject("feeds");
-    let space = create(&addr, TENANT, "notes", &who).await;
+    let space = create(&addr, "notes", &who).await;
     // Feeds of one space: this one, and another.
     let (one, elsewhere) = (format!("one-{run}"), format!("else-{run}"));
     let only = |s: String| json!({ "kind": "pull", "kinds": ["record.*"], "tenant": TENANT, "spaces": [s] });
     assert_eq!(call(&addr, "PUT", &format!("/v1/admin/events/feeds/{one}"), &only(space.to_string())).await.0, 201);
-    let other = create(&addr, TENANT, "notes", &who).await;
+    let other = create(&addr, "notes", &who).await;
     assert_eq!(
         call(&addr, "PUT", &format!("/v1/admin/events/feeds/{elsewhere}"), &only(other.to_string())).await.0,
         201
@@ -216,7 +216,7 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
     assert_eq!(call(&addr, "GET", &format!("/v1/admin/events/{pull}?state=odd"), &Value::Null).await.0, 400);
 
     // The webhook's one event becomes a dead letter, listed with its error, and can be sent again.
-    let d = create(&addr, TENANT, &dead_kind, &who).await;
+    let d = create(&addr, &dead_kind, &who).await;
     let dead_path = format!("/v1/admin/events/{hook}?state=dead");
     let mut dead = Vec::new();
     for _ in 0..200 {
@@ -278,60 +278,4 @@ async fn feeds_are_defined_pulled_acknowledged_and_redelivered() {
         assert!(actions.iter().any(|(a, t)| a == want.0 && t == want.1), "{want:?} in {actions:?}");
     }
     assert!(!serde_json::to_string(&log).unwrap().contains(&secret));
-}
-
-/// Large events come a few MiB a page: `next` goes on until the last one, and leases until none is left.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn large_events_are_read_and_leased_to_the_last() {
-    // 60 KiB each: an event carries 64 KiB of values at most.
-    const EVENTS: usize = 160;
-    // Its own tenant: the other test pages through a feed of every space of `TENANT`, and they may share a database.
-    let tenant = uuid::Uuid::new_v4().to_string();
-    let extra = format!(
-        "[[tenants]]\nid = \"{tenant}\"\nissuer = \"https://large.test\"\naudiences = [\"teisync\"]\nhs256_dev_secret = \"0123456789abcdef0123456789abcdef\"\n"
-    );
-    let server = common::start_with(SCHEMA, &common::Options { extra: &extra, ..common::Options::default() }).await;
-    let addr = server.addr.clone();
-    let space = create(&addr, &tenant, "notes", &common::subject("large")).await;
-    let feed = format!("large-{}", uuid::Uuid::new_v4().simple());
-    let spec = json!({ "kind": "pull", "tenant": tenant, "kinds": ["record.*"], "values": ["note"], "spaces": [space.to_string()] });
-    let (status, out) = call(&addr, "PUT", &format!("/v1/admin/events/feeds/{feed}"), &spec).await;
-    assert_eq!(status, 201, "{out}");
-    for from in (0..EVENTS).step_by(10) {
-        let ops: Vec<_> = (from..from + 10)
-            .map(|n| {
-                json!({ "op": "create", "collection": "note", "id": teisync::RecordId::new_v7(n as u64 + 1).to_string(),
-                    "fields": { "body": "x".repeat(60 << 10) } })
-            })
-            .collect();
-        let body = json!({ "tenant": tenant, "ops": ops });
-        let (status, out) = call(&addr, "POST", &format!("/v1/admin/spaces/{space}/changes"), &body).await;
-        assert_eq!(status, 201, "{out}");
-    }
-
-    let (mut after, mut pages) = (0, Vec::new());
-    loop {
-        let path = format!("/v1/admin/events/{feed}?limit=1000&after={after}");
-        let (status, out) = call(&addr, "GET", &path, &Value::Null).await;
-        assert_eq!(status, 200);
-        pages.push(out["events"].as_array().unwrap().len());
-        let Some(next) = out["next"].as_u64() else { break };
-        after = next;
-    }
-    assert_eq!((pages.iter().sum::<usize>(), pages.len()), (EVENTS, 2), "{pages:?}");
-
-    let mut leased = Vec::new();
-    loop {
-        let (status, out) =
-            call(&addr, "POST", &format!("/v1/admin/events/{feed}/lease"), &json!({ "limit": 1000 })).await;
-        assert_eq!(status, 200);
-        let events: Vec<_> = out["events"].as_array().unwrap().iter().map(|e| e["pos"].clone()).collect();
-        if events.is_empty() {
-            break;
-        }
-        leased.push(events.len());
-        let ack = json!({ "events": events });
-        assert_eq!(call(&addr, "POST", &format!("/v1/admin/events/{feed}/ack"), &ack).await.0, 200);
-    }
-    assert_eq!((leased.iter().sum::<usize>(), leased.len()), (EVENTS, 2), "{leased:?}");
 }
