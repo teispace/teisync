@@ -625,6 +625,79 @@ async fn a_device_gets_past_the_limits_of_a_push() {
     assert_eq!(pushes, 1 + 3, "the creates, then the edits a few at a time");
 }
 
+/// Records that point strict refs at each other (design §4.2) and take more than one change to move: the server
+/// takes every change, so all of them live in the target with their refs, and none is lost to both spaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_of_several_changes_keeps_strict_refs() {
+    const N: usize = teisync_merge::MAX_CHANGE_OPS + 50;
+    let schema = "version = 1\n[collections.note]\nid = 1\n\
+                  fields = { next = { tag = 1, type = \"ref<note>\", strict = true } }\n";
+    // The first points at the last; each points at the next; and those with the last pointing back at the first,
+    // which no order of whole records satisfies.
+    for (name, refs) in [
+        ("one", vec![(0, N - 1)]),
+        ("chain", (1..N).map(|i| (i - 1, i)).collect()),
+        ("ring", (0..N).map(|i| (i, (i + 1) % N)).collect()),
+    ] {
+        let account = AccountId::new_random();
+        let mut w = World::with_schema(&[account], schema).await;
+        let admin = || vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }];
+        let (from, to) = (w.space(SpaceMode::Readable, admin()).await, w.space(SpaceMode::Readable, admin()).await);
+        w.act(0, Event::Start).await;
+        let ids: Vec<_> = (0..N as u64).map(teisync_foundation::RecordId::new_v7).collect();
+        let s = &mut w.devs[0].store;
+        for ids in ids.chunks(5_000) {
+            s.write(from, |x| ids.iter().try_for_each(|id| x.create_with_id("note", *id, []))).unwrap();
+        }
+        for refs in refs.chunks(5_000) {
+            let point = |x: &mut teisync_store::Writer<'_>, at: usize, to: usize| {
+                x.set("note", ids[at], "next", Value::Uuid(*ids[to].as_bytes()))
+            };
+            s.write(from, |x| refs.iter().try_for_each(|(at, to)| point(x, *at, *to))).unwrap();
+        }
+        w.act(0, Event::LocalWrite(from)).await;
+
+        let records: Vec<_> =
+            ids.iter().map(|id| teisync_store::RecordRef { collection: "note".into(), id: *id }).collect();
+        assert_eq!(w.devs[0].store.move_records(from, to, &records).unwrap(), N);
+        w.act(0, Event::LocalWrite(to)).await;
+        w.act(0, Event::LocalWrite(from)).await;
+        let s = &w.devs[0].store;
+        let refused: Vec<_> = s.couldnt_sync().unwrap().into_iter().map(|(_, code, why)| (code, why)).collect();
+        assert_eq!(refused, [], "{name}");
+        assert_eq!((s.pending(from, 10).unwrap(), s.pending(to, 10).unwrap()), (vec![], vec![]), "{name}");
+        let live = |space| s.list(space, "note", false).unwrap();
+        assert_eq!((live(from).len(), live(to).len()), (0, N), "{name}");
+        let next: HashMap<_, _> = live(to).iter().map(|r| (r.id, r.get("next"))).collect();
+        for (at, to) in refs {
+            assert_eq!(next[&ids[at]], Value::Uuid(*ids[to].as_bytes()), "{name}: note {at}");
+        }
+    }
+}
+
+/// An import of more records than one of its changes holds, whose strict refs point at a record of a later one: the
+/// server takes them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_of_several_changes_keeps_strict_refs() {
+    let schema = "version = 1\n[collections.note]\nid = 1\n\
+                  fields = { next = { tag = 1, type = \"ref<note>\", strict = true } }\n";
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account], schema).await;
+    let admin = vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }];
+    let into = w.space(SpaceMode::Readable, admin).await;
+    w.act(0, Event::Start).await;
+    let s = &mut w.devs[0].store;
+    let guest = s.create_local_space("guest").unwrap();
+    let ids: Vec<_> = (1..=150).map(teisync_foundation::RecordId::new_v7).collect();
+    let last = || [("next", Value::Uuid(*ids[149].as_bytes()))];
+    s.write(guest, |x| ids.iter().try_for_each(|id| x.create_with_id("note", *id, last()))).unwrap();
+    assert_eq!(s.import_local(guest, into).unwrap().records, 150);
+    w.act(0, Event::LocalWrite(into)).await;
+    let s = &w.devs[0].store;
+    assert_eq!((s.couldnt_sync().unwrap(), s.pending(into, 10).unwrap()), (vec![], vec![]));
+    assert_eq!(s.list(into, "note", false).unwrap().len(), 150);
+}
+
 /// A 1 Hz GPS track from second `t0`: time (ms), latitude and longitude (degrees × 10⁷), altitude (cm) and speed
 /// (cm/s), with a little noise, as a phone records a ride.
 fn track(t0: i64, n: i64) -> teisync_foundation::Points {

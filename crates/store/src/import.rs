@@ -2,8 +2,9 @@
 //!
 //! Each record merges by id and stamp: a record the target lacks is created; one it has takes only the fields this
 //! device wrote later than the target's (registers and map keys by stamp; set elements and counters it lacks). The
-//! writes go up as ordinary changes named `space.import@1`, at most [`IMPORT_BATCH`] records each, and series
-//! chunks one per change (they go alone). Importing again writes nothing new: the target already has every value,
+//! writes go up as ordinary changes named `space.import@1`, at most [`IMPORT_BATCH`] records each (more only when
+//! that many point strict refs at each other), and series chunks one per change (they go alone). A record goes after
+//! those its strict refs point at. Importing again writes nothing new: the target already has every value,
 //! with a newer stamp. Records the target holds under another id with the same values come back as likely
 //! duplicates, for the app to merge or keep.
 
@@ -100,10 +101,8 @@ impl Store {
             }
         }
         out.records = writes.len();
-        for batch in writes.chunks(IMPORT_BATCH) {
-            let ops: Vec<Op> = batch.iter().flat_map(|r| r.ops.iter().cloned()).collect();
-            self.write_ops(into, IMPORT_MUTATION, &Value::Null, &ops)?;
-        }
+        let ops = writes.into_iter().flat_map(|r| r.ops).collect();
+        self.write_ops(into, IMPORT_MUTATION, &Value::Null, ops, IMPORT_BATCH)?;
         Ok(out)
     }
 
@@ -162,7 +161,7 @@ impl Store {
         // A collection that keeps only its latest entries takes one key per write.
         let per_write = if c.latest() { 1 } else { IMPORT_BATCH };
         for batch in ops.chunks(per_write) {
-            self.write_ops(into, IMPORT_MUTATION, &Value::Null, batch)?;
+            self.write_ops(into, IMPORT_MUTATION, &Value::Null, batch.to_vec(), IMPORT_BATCH)?;
         }
         Ok(())
     }

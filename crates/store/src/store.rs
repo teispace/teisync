@@ -398,18 +398,22 @@ impl Store {
         Ok((out, Some(change)))
     }
 
-    /// Writes `ops` into `space` in the name of `mutation`, as many as one change takes ([`MAX_CHANGE_OPS`]) at a time.
+    /// Writes `ops` into `space` in the name of `mutation`, in as many changes as it takes ([`crate::split`]) with at
+    /// most `records` records each. Writes nothing when they can't be cut into changes a server takes.
     pub(crate) fn write_ops(
         &mut self,
         space: SpaceId,
         mutation: &str,
         args: &teisync_foundation::Value,
-        ops: &[Op],
+        ops: Vec<Op>,
+        records: usize,
     ) -> Result<(), StoreError> {
-        for ops in ops.chunks(MAX_CHANGE_OPS) {
+        // The server can't read a private space, so it checks no refs there.
+        let strict = grant_mode(&self.conn, space)? != Some(SpaceMode::Private);
+        for ops in crate::split::split(&self.schema, ops, records, strict)? {
             self.write(space, |w| {
                 w.mutation(mutation, 1, args.clone());
-                ops.iter().try_for_each(|op| w.push_op(op.clone()))
+                ops.into_iter().try_for_each(|op| w.push_op(op))
             })?;
         }
         Ok(())

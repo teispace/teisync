@@ -21,10 +21,11 @@ use std::collections::BTreeSet;
 
 use teisync_foundation::{CollectionId, FieldTag, RecordId, SpaceId, Value};
 use teisync_merge::{FieldState, Op, Record};
-use teisync_schema::{Collection, CollectionKind, FieldType, sqlite};
+use teisync_schema::{Collection, CollectionKind, sqlite};
 
 use crate::authors::{Author, Authors};
 use crate::import::merge_ops;
+use crate::split::strict_target;
 use crate::store::load_visible;
 use crate::{Store, StoreError};
 
@@ -76,16 +77,20 @@ impl Store {
     }
 
     /// Moves `records` from `from` to `to` (see the module docs): [`Store::copy_records`], then
-    /// [`Store::mark_moved`]. Returns how many moved.
+    /// [`Store::mark_moved`]. Returns how many moved. It doesn't wait for a server: should one refuse the copies
+    /// ([`Store::couldnt_sync`]), the records are live in neither space. Where that can happen, copy them, mark them
+    /// once [`Store::pending`] of `to` is empty and nothing was refused, as the SDK's `leave_with` does.
     pub fn move_records(&mut self, from: SpaceId, to: SpaceId, records: &[RecordRef]) -> Result<usize, StoreError> {
         self.copy_records(from, to, records)?;
         self.mark_moved(from, to, records)
     }
 
-    /// The first half of a move: one change in `to` (more past [`teisync_merge::MAX_CHANGE_OPS`] ops) that creates `records` there with their values in `from` (or
+    /// The first half of a move: one change in `to` that creates `records` there with their values in `from` (or
     /// brings `to`'s copy up to them). Records no longer live in `from` are skipped. Returns how many it wrote.
-    /// Fails with [`StoreError::Invalid`] when the two spaces are the same, and [`StoreError::Unknown`] for a
-    /// collection the schema lacks.
+    /// Past [`teisync_merge::MAX_CHANGE_OPS`] ops it writes several changes, each record after those its strict refs
+    /// point at. Fails with [`StoreError::Invalid`] when the two spaces are the same, [`StoreError::Unknown`] for a
+    /// collection the schema lacks, and [`StoreError::TooLarge`], with nothing written, when more records than one
+    /// change holds point strict refs at each other in a circle that can't be written in steps.
     pub fn copy_records(&mut self, from: SpaceId, to: SpaceId, records: &[RecordRef]) -> Result<usize, StoreError> {
         let mut ops = Vec::new();
         let mut n = 0;
@@ -98,9 +103,7 @@ impl Store {
             ops.extend(more);
         }
         self.unhook_strict_refs(to, &mut ops, &moving)?;
-        // Should they take several changes, every record is there before a ref to it is written.
-        ops.sort_by_key(|op| !matches!(op, Op::Create { .. } | Op::Append { .. } | Op::Restore { .. }));
-        self.write_ops(to, LEAVE_MUTATION, &Value::from(to.to_string()), &ops)?;
+        self.write_ops(to, LEAVE_MUTATION, &Value::from(to.to_string()), ops, usize::MAX)?;
         Ok(n)
     }
 
@@ -113,8 +116,9 @@ impl Store {
                 ops.push(Op::Move { coll: c.id, rec: mine.id, to_space: to });
             }
         }
-        self.write_ops(from, LEAVE_MUTATION, &Value::from(to.to_string()), &ops)?;
-        Ok(ops.len())
+        let n = ops.len();
+        self.write_ops(from, LEAVE_MUTATION, &Value::from(to.to_string()), ops, usize::MAX)?;
+        Ok(n)
     }
 
     /// Leaves out of the copies strict refs (design §4.2) to records that neither come along nor live in `to`: null
@@ -127,14 +131,9 @@ impl Store {
         moving: &BTreeSet<(CollectionId, RecordId)>,
     ) -> Result<(), StoreError> {
         let dangles = |coll: CollectionId, tag: FieldTag, value: &Value| -> Result<bool, StoreError> {
-            let Some(f) = self.schema.by_id(coll).and_then(|c| c.field_by_tag(tag)).filter(|f| f.strict) else {
-                return Ok(false);
-            };
-            let (FieldType::Ref(target), Value::Uuid(id)) = (&f.ty, value) else { return Ok(false) };
-            let Some(t) = self.schema.collection(target) else { return Ok(false) };
-            let rec = RecordId::from_bytes(*id);
-            Ok(!moving.contains(&(t.id, rec))
-                && load_visible(&self.conn, &self.schema, to, t.id, rec)?.is_none_or(|r| r.is_deleted()))
+            let Some(target) = strict_target(&self.schema, coll, tag, value) else { return Ok(false) };
+            Ok(!moving.contains(&target)
+                && load_visible(&self.conn, &self.schema, to, target.0, target.1)?.is_none_or(|r| r.is_deleted()))
         };
         let mut keep = Vec::with_capacity(ops.len());
         for mut op in ops.drain(..) {
