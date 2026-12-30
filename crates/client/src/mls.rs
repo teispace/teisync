@@ -148,6 +148,9 @@ struct SpaceMls {
     /// A commit this device built and posts (its epoch and bytes): when the key log brings it back, the tree of the
     /// epoch it starts goes to the server.
     pending: Option<(u32, Vec<u8>)>,
+    /// The group info (its epoch) an external join waits on, and the log's length then: by that log the group has a leaf
+    /// that must go first. Tried again once either changes.
+    blocked: Option<(u32, usize)>,
     /// Key packages a commit couldn't add (they fail MLS's checks), to delete from the store.
     dropped: Vec<PackageKey>,
 }
@@ -550,11 +553,12 @@ impl StoreKeyring {
     /// The key a commit that starts space epoch `epoch` links back to ([`ChainLink`]), of those this device holds: the
     /// previous epoch's, or, when phase-1 rotations came since the last MLS epoch, that epoch's. A rotation wraps its own
     /// key to every member but carries no link, so a member's device that joins later would find the MLS epochs before it
-    /// closed. Not past an invitation without history: its account opens the commit's key too.
+    /// closed. Not past an invitation without history: its account opens the commit's key too. (Nor past one with
+    /// history whose author's own rotation is the next entry: the log doesn't tell the two apart.)
     fn mls_link(&self, space: SpaceId, epoch: u32, log: &Log, committed: &[u32]) -> Option<EpochKey> {
         let held = self.held_keys(space, epoch);
         let last = committed.iter().copied().filter(|c| *c < epoch).max();
-        last.filter(|c| c + 1 < epoch && !invited_without_history(log, *c))
+        last.filter(|c| c + 1 < epoch && !invited_without_history(log, *c, epoch, committed))
             .and_then(|c| held.iter().find(|k| k.epoch == c).cloned())
             .or_else(|| held.into_iter().next_back().filter(|k| k.epoch + 1 == epoch))
     }
@@ -721,6 +725,7 @@ impl StoreKeyring {
             if let Some((e, _)) = sp.info
                 && sp.meta.committed.iter().all(|c| *c <= e)
                 && sp.meta.tried != Some(e)
+                && sp.blocked.is_none_or(|b| self.log(*space).is_none_or(|l| b != (e, l.len())))
             {
                 out.push((*space, e));
             }
@@ -819,6 +824,7 @@ impl StoreKeyring {
             return Ok(None);
         };
         let mut log = log;
+        let entries = log.len();
         let next = log.epoch() + 1;
         let rotate = log.sign(self.account(), Action::Rotate { epoch: next })?;
         log.apply(rotate.clone())?;
@@ -826,8 +832,7 @@ impl StoreKeyring {
         // (a device revoked in a phase-1 epoch), every member refuses it and falls out of step with it: wait for the
         // commit of a member that takes the leaf out ([`Self::mls_commit_events`]) and its group info.
         if mls::check_leaves(&log, &group.leaves(), &certified).is_err() {
-            sp.meta.tried = Some(info_epoch);
-            Self::save_meta(store, space, &sp.meta)?;
+            sp.blocked = Some((info_epoch, entries));
             return Ok(None);
         }
         // History for whoever joins later: an earlier epoch's key under the new one, when this device holds it (a
@@ -1677,7 +1682,9 @@ mod tests {
     /// an invitation without history the chain ends instead, as the account invited opens the newest key too.
     #[test]
     fn history_goes_past_a_phase1_rotation_but_not_past_an_invitation_without_history() {
-        for invite in [false, true] {
+        // An invitation: none, one with history that isn't accepted yet, or one without.
+        for invited in [None, Some(true), Some(false)] {
+            let invite = invited == Some(false);
             let [alice, bob, carol] = [(); 3].map(|()| Arc::new(AccountKeys::generate().unwrap()));
             let (mut w, [mut a1, _, mut b1, mut b2]) = switched(&alice, &bob);
             let mut c1 = dev(&carol);
@@ -1693,6 +1700,10 @@ mod tests {
                     let events = rotate(&a1, space, true);
                     w.post(&mut [&mut a1, &mut b1], events);
                 }
+            }
+            if invited == Some(true) {
+                let events = a1.ring.invite_events(space, &c1.ring.card().unwrap(), 2, true).unwrap();
+                w.post(&mut [&mut a1, &mut b1], events);
             }
             let phase1 = a1.ring.log(space).unwrap().epoch();
             w.catch_up(&mut b2);
@@ -1741,7 +1752,12 @@ mod tests {
         let n = a1.ring.log(space).unwrap().epoch();
         assert!(key(&a1, space, n).is_some());
         assert!(w.fetch(&mut [&mut a1]).is_empty(), "the revoked device is still in the group");
-        assert!(a1.ring.mls_trees_wanted().is_empty(), "it waits for a newer group info");
+        assert!(a1.ring.mls_trees_wanted().is_empty(), "it waits for the group or the log to change");
+        let carol = dev(&Arc::new(AccountKeys::generate().unwrap()));
+        let add = a1.ring.add_events(space, &carol.ring.card().unwrap(), 2).unwrap();
+        w.post(&mut [&mut a1], add);
+        assert_eq!(a1.ring.mls_trees_wanted().len(), 1, "the log changed: it looks again");
+        assert_eq!(w.fetch(&mut [&mut a1]), Vec::<Vec<u8>>::new());
 
         w.catch_up(&mut b1);
         let out = b1.ring.mls_commit_events(space).unwrap().unwrap();
