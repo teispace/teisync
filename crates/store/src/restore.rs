@@ -244,6 +244,7 @@ pub(crate) fn repush_taken(
     let (stamp, mut counted, mut tags) = (Stamp::new(cs.hlc, cs.device_id), CountedIn::new(), ChangeTags::default());
     let mut before = (!applied).then(|| crate::history::Before::confirmed(true));
     let claims = crate::claims::Watch::before(conn, schema, space, &apply)?;
+    let cut = crate::rules::Cut::before(conn, schema, space, seq, &apply)?;
     let all: Vec<&Op> = apply.iter().collect();
     for (idx, op) in apply.iter().enumerate() {
         // A record this device let go of for its age (load by recency): a fetch brings it back with the change.
@@ -271,6 +272,7 @@ pub(crate) fn repush_taken(
     let again = crate::applied::again(schema, touched.iter().chain(&apply));
     mark_applied(conn, space, change, seq, false, again)?;
     touched.extend(apply);
+    tags.merge(cut.after(conn, schema, space)?);
     tags.merge(rebuild(conn, schema, space, &touched)?);
     Ok(tags)
 }

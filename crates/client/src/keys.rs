@@ -2314,9 +2314,11 @@ impl StoreKeyring {
     /// The events that start the epoch [`Self::pending_rotations`] waits for: the entry and its key wrapped to every
     /// member and open invitation (and, under a parent, sealed for the parent's members), so an account that left gets
     /// nothing new. `None` when none is due. Two members may post it at once: the server takes the first, and the
-    /// other gets a conflict and drops it.
+    /// other gets a conflict and drops it. `None` too while events this device posted are on their way back
+    /// ([`Self::holding`]): a rekey comes back entry by entry, and the ones before its `Rotate` leave an epoch due that
+    /// the rest of it starts.
     pub fn rotate_events(&self, space: SpaceId) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
-        if !self.rotation_due(space) {
+        if self.holding(space) || !self.rotation_due(space) {
             return Ok(None);
         }
         let Some(mut log) = self.log(space) else { return Ok(None) };

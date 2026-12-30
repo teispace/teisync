@@ -9,13 +9,13 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use teisync_foundation::{BucketId, BucketPos, CollectionId, FieldTag, RecordId, SpaceId, SpaceMode, Value};
-use teisync_merge::Record;
+use teisync_foundation::{BucketId, BucketPos, CollectionId, FieldTag, RecordId, Seq, SpaceId, SpaceMode, Value};
+use teisync_merge::{Op, Record};
 use teisync_schema::{CollectionKind, Schema, SyncMode, sqlite};
 
 use crate::codec::dec;
 use crate::sql::Cached;
-use crate::store::{pending_of, rebuild_records, save_base};
+use crate::store::{load_base, pending_of, rebuild_records, save_base};
 use crate::{ChangeTags, Store, StoreError};
 
 pub(crate) type Key = (SpaceId, CollectionId, RecordId);
@@ -213,6 +213,79 @@ impl Store {
         self.notify(&tags);
         Ok(tags)
     }
+}
+
+/// The fields a change of this device writes that its reader doesn't see (design §6.3.2), when a subscription already
+/// read past the change: the answer to its push was lost, so the server's row came first, cut to what the reader
+/// sees, and the change is confirmed only now (`duplicate`, or the log bringing it back). Confirming it would put
+/// those fields back, with no later row to cut them again. A change confirmed before its row is cut by that row.
+pub(crate) struct Cut(BTreeSet<(CollectionId, RecordId, FieldTag)>);
+
+impl Cut {
+    /// Before change ops `ops`, which the server took at `seq`, go into the confirmed state.
+    pub(crate) fn before<'a>(
+        conn: &Connection,
+        schema: &Schema,
+        space: SpaceId,
+        seq: Seq,
+        ops: impl IntoIterator<Item = &'a Op>,
+    ) -> Result<Self, StoreError> {
+        let mut out = BTreeSet::new();
+        for op in ops {
+            let (Some(c), Some(id)) = (schema.by_id(op.collection()), op.record()) else { continue };
+            let written: Vec<FieldTag> = match op {
+                Op::Create { fields, .. } => fields.iter().map(|(t, _)| *t).collect(),
+                _ => op.tag().into_iter().collect(),
+            };
+            for tag in written {
+                if c.fields.values().any(|f| f.tag == tag && f.visibility.is_restricted())
+                    && read_past(conn, space, (c.id, id), seq)?
+                    && load_base(conn, space, c.id, id)?.is_some_and(|r| !r.fields.contains_key(&tag))
+                {
+                    out.insert((c.id, id, tag));
+                }
+            }
+        }
+        Ok(Self(out))
+    }
+
+    /// After they went in: takes those fields out again, and out of what the device shows.
+    pub(crate) fn after(self, conn: &Connection, schema: &Schema, space: SpaceId) -> Result<ChangeTags, StoreError> {
+        if self.0.is_empty() {
+            return Ok(ChangeTags::default());
+        }
+        for (coll, id, tag) in &self.0 {
+            if let Some(mut rec) = load_base(conn, space, *coll, *id)?
+                && rec.fields.remove(tag).is_some()
+            {
+                save_base(conn, space, &rec)?;
+            }
+        }
+        let records: BTreeSet<(CollectionId, RecordId)> = self.0.iter().map(|(c, i, _)| (*c, *i)).collect();
+        rebuild_records(conn, schema, space, &pending_of(conn, space)?, records)
+    }
+}
+
+/// Whether a subscription that holds the record has read its bucket past commit `seq`. A position from before a
+/// server restore (its bucket zeroed until the bucket is read again) says nothing of the new log.
+fn read_past(
+    conn: &Connection,
+    space: SpaceId,
+    (coll, id): (CollectionId, RecordId),
+    seq: Seq,
+) -> Result<bool, StoreError> {
+    let mut st = conn.prepare_cached(
+        "SELECT p.pos FROM _ts_held h JOIN _ts_rule_pos p ON p.sub = h.sub AND p.space = h.space \
+         WHERE h.space = ?1 AND h.coll = ?2 AND h.id = ?3 AND p.bucket <> zeroblob(16)",
+    )?;
+    let rows = st.query_map(params![space.as_bytes(), coll.0, id.as_bytes()], |r| r.get::<_, Vec<u8>>(0))?;
+    for pos in rows {
+        let pos = BucketPos::decode(&pos?).ok_or_else(|| StoreError::Corrupt("bucket position".into()))?;
+        if pos >= BucketPos::inside(seq, coll, id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Own writes due to go: acknowledged at or before the cutoff, and not pinned.

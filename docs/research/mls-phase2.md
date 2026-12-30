@@ -380,6 +380,9 @@ the roughly 4x of a mid-range phone.
 - The committer's own pending commit lives in memory: a restart between posting and the key log's echo leaves the
   device to join again by an external commit. The epoch's tree then never reaches the server, so when that device
   was the group's only member device, nobody can join or commit again (the simulation skips such restarts for now).
+- The same happens when the server took the post but its answer was lost: the device doesn't know its events are on
+  their way, so the next try builds another commit, which replaces the pending one. Keeping the pending commit in the
+  key store until the log brings it back (or another at its epoch) would close both.
 - Tree uploads are whole trees; incremental uploads, and serving commits from a cache or CDN (spike §3.2), remain.
 - iOS builds need `bindgen-cli` (aws-lc-sys has no pre-generated bindings there with `all-bindings`); CI installs it.
 
@@ -404,6 +407,7 @@ step meanwhile). Now:
   revocation is refused until the server has it again.
 - **Found by the simulation, fixed with it.**
   - A device builds no switch, commit or rekey while its last post to the space is on its way. Built then, it replaced the pending commit that the log kept.
+  - Nor does it start an epoch that is due then (#443). A rekey comes back entry by entry, and its `RevokeDevices` alone leaves an epoch due; the commit built for it replaced the rekey's own.
   - A device commits only once it holds the previous epoch's key. A `Rotate` can arrive before its commit when a batch is split across pull pages.
   - The admin whose switch lost drops the group it made, so it takes the winner's welcome.
   - An external commit carries a chain link when its author holds the previous epoch's key.

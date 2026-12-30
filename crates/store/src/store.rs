@@ -605,6 +605,7 @@ impl Store {
         // Its history entry is redone from what the server made of it.
         let mut before = crate::history::Before::confirmed(true);
         let claims = crate::claims::Watch::before(&tx, &self.schema, space, &cs.ops)?;
+        let cut = crate::rules::Cut::before(&tx, &self.schema, space, seq, &cs.ops)?;
         let all: Vec<&Op> = cs.ops.iter().collect();
         for (idx, op) in cs.ops.iter().enumerate() {
             if recent::skip(&tx, &self.schema, space, op, (seq, stamp), &mut tags)? {
@@ -618,6 +619,7 @@ impl Store {
         let again = crate::applied::again(&self.schema, cs.ops.iter().chain(&touched));
         mark_applied(&tx, space, change, seq, false, again)?;
         touched.extend(cs.ops);
+        tags.merge(cut.after(&tx, &self.schema, space)?);
         tags.merge(rebuild(&tx, &self.schema, space, &touched)?);
         tags.outbox = true;
         tx.commit()?;
@@ -936,6 +938,7 @@ pub(crate) fn apply_one(
     // The `first_wins` fields it claims (design §4.2), as the server's order decided them so far.
     let claims = crate::claims::Watch::before(conn, schema, space, cs.ops.iter().chain(&hidden))?;
     let all: Vec<&Op> = cs.ops.iter().chain(&hidden).collect();
+    let cut = if ours { Some(crate::rules::Cut::before(conn, schema, space, seq, all.iter().copied())?) } else { None };
     for (idx, op) in all.iter().copied().enumerate() {
         // A record this device let go of for its age: the server holds the change, and a fetch brings it back.
         if recent::skip(conn, schema, space, op, (seq, stamp), &mut tags)? {
@@ -954,6 +957,9 @@ pub(crate) fn apply_one(
     claims.after(conn, space, cs, (ours, false), now_ms, &mut tags)?;
     if own && !recs.is_empty() {
         tags.merge(rebuild_records(conn, schema, space, &pending_of(conn, space)?, recs)?);
+    }
+    if let Some(cut) = cut {
+        tags.merge(cut.after(conn, schema, space)?);
     }
     let again = crate::applied::again(schema, cs.ops.iter().chain(&hidden));
     mark_applied(conn, space, cs.change_id, seq, advance, again)?;
