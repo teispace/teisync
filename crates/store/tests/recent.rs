@@ -872,15 +872,16 @@ fn an_evicted_record_remembers_the_change_that_created_it() {
         server.change(space, start, vec![ride(ride_id, "ride", start)]),
         server.change(space, start - 5_000, vec![ride(ride_id, "over it", start)]),
     ];
-    let [first, second] = [0, 1].map(|i: usize| Stamp::new(made[i].1.hlc, made[i].1.device_id));
-    let other = Stamp::new(first.hlc, DeviceId::from_bytes([8; 16]));
-    let there = |s: &Store, stamp| s.was_there(space, RIDE, ride_id, stamp).unwrap();
-    assert!(!there(&s, first), "nothing here yet");
+    let [first, second] = [0, 1].map(|i: usize| made[i].1.clone());
+    // Its author signs another change with the same clock reading.
+    let same_stamp = ChangeSet { change_id: ChangeId::new_random(), ..first.clone() };
+    let there = |s: &Store, cs: &ChangeSet| s.was_there(space, RIDE, ride_id, cs).unwrap();
+    assert!(!there(&s, &first), "nothing here yet");
     take_private(&mut s, space, &made);
     let check = |s: &Store, when: &str| {
-        assert!(!there(s, first), "{when}: its own create found nothing");
-        assert!(there(s, second), "{when}: the second found it");
-        assert!(there(s, other), "{when}: another device's at the same clock reading isn't its create");
+        assert!(!there(s, &first), "{when}: its own create found nothing");
+        assert!(there(s, &second), "{when}: the second found it");
+        assert!(there(s, &same_stamp), "{when}: another change with its stamp isn't its create");
     };
     check(&s, "held");
     for round in 1..=2 {
@@ -904,4 +905,30 @@ fn an_evicted_record_remembers_the_change_that_created_it() {
     s.evict_old().unwrap();
     assert!(s.is_evicted(space, "ride", ride_id).unwrap());
     check(&s, "deleted and evicted");
+}
+
+/// A note keeps no creating change (its collection doesn't load by recency): only its stamp, which its author can sign
+/// again. The change that made it is known by its id through the ride it made too; one of a note alone isn't.
+#[test]
+fn a_record_of_another_collection_is_created_only_by_a_change_known_by_its_id() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let note = CollectionId(3);
+    let (ride_id, with_ride, alone) = (RecordId::new_v7(start), RecordId::new_v7(start), RecordId::new_v7(start));
+    let create = |rec| Op::Create { coll: note, rec, fields: vec![(FieldTag(1), Value::I64(1))] };
+    let both = server.change(space, start, vec![ride(ride_id, "ride", start), create(with_ride)]);
+    let single = server.change(space, start + 1, vec![create(alone)]);
+    take_private(&mut s, space, &[both.clone(), single.clone()]);
+    let again = |cs: &ChangeSet| ChangeSet { change_id: ChangeId::new_random(), ..cs.clone() };
+    for evicted in [false, true] {
+        assert_eq!(s.is_evicted(space, "ride", ride_id).unwrap(), evicted);
+        assert!(!s.was_there(space, note, with_ride, &both.1).unwrap());
+        assert!(s.was_there(space, note, with_ride, &again(&both.1)).unwrap(), "signed with its stamp");
+        assert!(s.was_there(space, note, alone, &single.1).unwrap(), "can't be told from one signed with its stamp");
+        assert!(s.was_there(space, note, alone, &again(&single.1)).unwrap());
+        assert!(s.was_there(space, note, alone, &both.1).unwrap(), "a known change that didn't create it");
+        wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+    }
 }

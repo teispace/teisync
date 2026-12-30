@@ -13,9 +13,7 @@ use teisync_crypto::CryptoError;
 use teisync_crypto::franking::Franking;
 use teisync_crypto::keys::{DeviceKeys, EpochKey, SignPublic};
 use teisync_crypto::sealed::{SealInput, SealedChange};
-use teisync_foundation::{
-    ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceGrant, SpaceId, Stamp, Value,
-};
+use teisync_foundation::{ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, Seq, SpaceGrant, SpaceId, Value};
 use teisync_merge::{ChangeSet, Op, SeriesIndex};
 use teisync_proto::ProtoError;
 use teisync_proto::pb::{self, change_envelope::Body};
@@ -461,11 +459,11 @@ impl Writers for KindRules<'_> {
     }
 }
 
-/// What says whether a record was there before a change with that stamp came ([`Store::was_there`]).
-type WasThere<'a> = &'a dyn Fn(CollectionId, RecordId, Stamp) -> bool;
+/// What says whether a record was there before that change came ([`Store::was_there`]).
+type WasThere<'a> = &'a dyn Fn(CollectionId, RecordId, &ChangeSet) -> bool;
 
-/// A space kind's rules over the records that were there before each change (`there`, by the change's stamp: those the
-/// device has applied, unless this change created them), and those the changes opened so far in a run create: a
+/// A space kind's rules over the records that were there before each change (`there`: those the device has applied,
+/// unless this change created them), and those the changes opened so far in a run create: a
 /// `Create` of one writes over it, an update (design §14.1 Rules).
 pub struct HeldRules<'a> {
     rules: KindRules<'a>,
@@ -496,8 +494,7 @@ impl Writers for HeldRules<'_> {
     }
     fn permits_all(&self, role: u16, cs: &ChangeSet) -> bool {
         let made = self.made();
-        let stamp = Stamp::new(cs.hlc, cs.device_id);
-        let there = |c, r| made.contains(&(c, r)) || (self.there)(c, r, stamp);
+        let there = |c, r| made.contains(&(c, r)) || (self.there)(c, r, cs);
         self.rules.permits_all(role, &cs.ops, &there).is_ok()
     }
     fn per_op(&self) -> bool {

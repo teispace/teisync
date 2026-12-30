@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use rusqlite::{OptionalExtension, params};
-use teisync_foundation::{AccountId, CollectionId, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus, Stamp};
+use teisync_foundation::{AccountId, CollectionId, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::DEFAULT_WRITE_ROLES;
 
@@ -121,8 +121,8 @@ impl Store {
     /// "Couldn't sync" (`forbidden`) instead of pushing it. `role`: this account's role by the space's membership log
     /// (the keyring's), else the one the last handshake listed. A `Create` of a record this device holds as synced
     /// (unless this change created it, and goes again after a server restore), or of one an earlier change of the
-    /// push creates (`made`, which this one's creates join), writes over it: an update. `None` when it may, and outside private spaces (the server checks those, and its refusal lands in
-    /// "Couldn't sync" the same way).
+    /// push creates (`made`, which this one's creates join), writes over it: an update. `None` when it may, and
+    /// outside private spaces (the server checks those, and its refusal lands in "Couldn't sync" the same way).
     pub fn own_write_refusal(
         &self,
         space: SpaceId,
@@ -141,8 +141,10 @@ impl Store {
             return Ok(None);
         }
         let role = role.unwrap_or_else(|| u16::try_from(listed).unwrap_or(u16::MAX));
-        let stamp = Stamp::new(cs.hlc, cs.device_id);
-        let held = |coll, rec| made.contains(&(coll, rec)) || self.was_there(space, coll, rec, stamp).unwrap_or(true);
+        let held = |coll, rec| {
+            made.contains(&(coll, rec))
+                || crate::recent::own_was_there(&self.conn, space, coll, rec, cs).unwrap_or(true)
+        };
         let refused = self.schema.kind_rules(Some(&kind)).permits_all(role, &cs.ops, &held).err();
         if refused.is_none() {
             made.extend(cs.ops.iter().filter_map(|op| match op {
@@ -169,19 +171,19 @@ impl Store {
         Ok(row.is_some())
     }
 
-    /// Whether record `rec` of `coll` was in `space` before the change stamped `stamp` came, as far as this device
-    /// knows: it holds the record ([`Store::holds_synced`]) and another change created it. The change that did is
-    /// judged as a create each time it is met (design §6.3): in the log read again after a server restore, in the
-    /// answer that brings an evicted record back, pushed again. `stamp` is the change's clock reading and device,
-    /// which its author's signature covers.
+    /// Whether record `rec` of `coll` was in `space` before `cs` came, as far as this device knows: it holds the
+    /// record ([`Store::holds_synced`]) and can't tell that `cs` created it. The change that did is judged as a create
+    /// each time it is met (design §6.3): in the log read again after a server restore, in the answer that brings an
+    /// evicted record back. It is known by its id, which its author's signature covers; its stamp alone won't do, as
+    /// an author can sign many changes with one clock reading.
     pub fn was_there(
         &self,
         space: SpaceId,
         coll: CollectionId,
         rec: RecordId,
-        stamp: Stamp,
+        cs: &ChangeSet,
     ) -> Result<bool, StoreError> {
-        crate::recent::was_there(&self.conn, space, coll, rec, stamp)
+        crate::recent::was_there(&self.conn, space, coll, rec, cs)
     }
 
     /// The member roles that may write `space`: its kind's `write_roles` in the schema (design §7.3), by the kind

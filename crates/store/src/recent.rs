@@ -224,7 +224,7 @@ impl Store {
             // record stays evicted rather than come back short. One older than a change heard since is asked for
             // again; otherwise a server node didn't index them, and it waits until a change says it is due.
             let (applied, created): (Option<i64>, Option<Vec<u8>>) = tx.row(
-                "SELECT n, created_stamp FROM _ts_evicted WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                "SELECT n, created_by FROM _ts_evicted WHERE space = ?1 AND coll = ?2 AND id = ?3",
                 params![space.as_bytes(), coll.0, id.as_bytes()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
@@ -245,9 +245,9 @@ impl Store {
             // Back with what the answer held of it: a later answer must hold as much.
             let (n, stashed, created) = counts.remove(&(coll, id)).unwrap_or((0, true, None));
             tx.exec(
-                "INSERT INTO _ts_bucketed (space, coll, id, ok, n, created_stamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                "INSERT INTO _ts_bucketed (space, coll, id, ok, n, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
                  ON CONFLICT (space, coll, id) DO UPDATE SET ok = excluded.ok, n = excluded.n, \
-                 created_stamp = excluded.created_stamp",
+                 created_by = excluded.created_by",
                 params![space.as_bytes(), coll.0, id.as_bytes(), !stashed, n, created],
             )?;
         }
@@ -482,29 +482,70 @@ fn has_base(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId)
         .is_some())
 }
 
-/// Whether record `id` was there before the change stamped `stamp` (see [`Store::was_there`]).
+/// The change that created record `id` as this device applied it, when it keeps that; `None` outside a record's
+/// eviction marker and bucketing. The first says whether the record is evicted.
+fn created_by(
+    conn: &Connection,
+    space: SpaceId,
+    coll: CollectionId,
+    id: RecordId,
+) -> Result<(bool, Option<Vec<u8>>), StoreError> {
+    let kept = |table: &str| -> Result<Option<Option<Vec<u8>>>, StoreError> {
+        let sql = format!("SELECT created_by FROM {table} WHERE space = ?1 AND coll = ?2 AND id = ?3");
+        Ok(conn.row(&sql, params![space.as_bytes(), coll.0, id.as_bytes()], |r| r.get(0)).optional()?)
+    };
+    Ok(match kept("_ts_evicted")? {
+        Some(by) => (true, by),
+        None => (false, kept("_ts_bucketed")?.flatten()),
+    })
+}
+
+/// Whether record `id` was there before `cs` (see [`Store::was_there`]).
 pub(crate) fn was_there(
     conn: &Connection,
     space: SpaceId,
     coll: CollectionId,
     id: RecordId,
-    stamp: Stamp,
+    cs: &ChangeSet,
 ) -> Result<bool, StoreError> {
-    let p = params![space.as_bytes(), coll.0, id.as_bytes()];
-    let kept = |table: &str| -> Result<Option<Option<Vec<u8>>>, StoreError> {
-        let sql = format!("SELECT created_stamp FROM {table} WHERE space = ?1 AND coll = ?2 AND id = ?3");
-        Ok(conn.row(&sql, p, |r| r.get(0)).optional()?)
-    };
-    let created = if let Some(evicted) = kept("_ts_evicted")? {
-        evicted.as_deref().map(dec::<Stamp>).transpose()?
-    } else {
-        let Some(base) = load_base(conn, space, coll, id)? else { return Ok(false) };
-        match kept("_ts_bucketed")?.flatten() {
-            Some(first) => Some(dec::<Stamp>(&first)?),
-            None => base.created,
+    let this = cs.change_id.as_bytes().as_slice();
+    let (evicted, by) = created_by(conn, space, coll, id)?;
+    if let Some(by) = by {
+        return Ok(by != this);
+    }
+    if evicted {
+        return Ok(true);
+    }
+    let Some(base) = load_base(conn, space, coll, id)? else { return Ok(false) };
+    // A record whose creating change isn't kept (its collection doesn't load by recency) has only its stamp, which an
+    // author can sign twice. It counts when the change is known by its id as the one that created another record.
+    if base.created != Some(Stamp::new(cs.hlc, cs.device_id)) {
+        return Ok(true);
+    }
+    for op in &cs.ops {
+        if let Op::Create { coll, rec, .. } = op
+            && created_by(conn, space, *coll, *rec)?.1.as_deref() == Some(this)
+        {
+            return Ok(false);
         }
-    };
-    Ok(created != Some(stamp))
+    }
+    Ok(true)
+}
+
+/// Whether record `id` was there before `cs`, a change of this device's own: as [`was_there`], but its stamp is
+/// enough, since a device gives each of its changes another.
+pub(crate) fn own_was_there(
+    conn: &Connection,
+    space: SpaceId,
+    coll: CollectionId,
+    id: RecordId,
+    cs: &ChangeSet,
+) -> Result<bool, StoreError> {
+    if !was_there(conn, space, coll, id, cs)? {
+        return Ok(false);
+    }
+    let created = load_base(conn, space, coll, id)?.and_then(|r| r.created);
+    Ok(created != Some(Stamp::new(cs.hlc, cs.device_id)))
 }
 
 /// Whether this device applied `change` of `space`'s log at `seq` already: by its id (its own is applied when the
@@ -548,7 +589,7 @@ pub(crate) fn note(
     }
     for ((coll, id), (creates, writes)) in touched {
         let counts = i64::from(writes);
-        let created = creates.then(|| enc(&Stamp::new(cs.hlc, cs.device_id))).transpose()?;
+        let created = creates.then(|| cs.change_id.as_bytes().as_slice());
         let i = id.as_bytes().as_slice();
         // The server hands this change back with the record only when its index names the record's month.
         let indexed = id.created_month().is_some_and(|m| months.is_some_and(|ms| ms.contains(&m)));
@@ -563,13 +604,13 @@ pub(crate) fn note(
                 params![s, coll.0, i, cs.change_id.as_bytes(), seq.0 as i64, enc(cs)?],
             )?,
             (false, false) => conn.exec(
-                "INSERT INTO _ts_bucketed (space, coll, id, ok, created_stamp) VALUES (?1, ?2, ?3, 0, ?4) \
+                "INSERT INTO _ts_bucketed (space, coll, id, ok, created_by) VALUES (?1, ?2, ?3, 0, ?4) \
                  ON CONFLICT (space, coll, id) DO UPDATE SET ok = 0",
                 params![s, coll.0, i, created],
             )?,
             // A record held from before (no row) never was: only its create starts it.
             (false, true) => conn.exec(
-                "INSERT INTO _ts_bucketed (space, coll, id, ok, n, created_stamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                "INSERT INTO _ts_bucketed (space, coll, id, ok, n, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
                  ON CONFLICT (space, coll, id) DO UPDATE SET n = n + excluded.n",
                 params![s, coll.0, i, creates, counts, created],
             )?,
@@ -842,8 +883,7 @@ fn evict_old(
             if waits.contains(&id) {
                 continue;
             }
-            let base = load_base(conn, space, c.id, id)?;
-            let stamps = base.as_ref().map_or((None, None), |r| stamps_of(r, f.tag));
+            let stamps = load_base(conn, space, c.id, id)?.map_or((None, None), |r| stamps_of(&r, f.tag));
             conn.exec(&format!("DELETE FROM {table} WHERE _space = ?1 AND id = ?2"), params![s, i])?;
             conn.exec("DELETE FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3", params![s, c.id.0, i])?;
             for child in &children {
@@ -853,7 +893,7 @@ fn evict_old(
                 )?;
             }
             mark(conn, space, c.id, id, (f.tag.0, by), deleted, stamps)?;
-            carry_bucketing(conn, space, c.id, id, base.and_then(|r| r.created))?;
+            carry_bucketing(conn, space, c.id, id)?;
             tags.record(space, c.id, id);
         }
     }
@@ -862,26 +902,19 @@ fn evict_old(
 
 /// Moves a record's bucketing to its eviction marker: evicted says what `_ts_bucketed` said (a change without its
 /// month is kept for it from now on), and the marker keeps how many changes naming its month it applied and which
-/// change created it (`created`, its state's oldest create, when the bucketing doesn't say).
-fn carry_bucketing(
-    conn: &Connection,
-    space: SpaceId,
-    coll: CollectionId,
-    id: RecordId,
-    created: Option<Stamp>,
-) -> Result<(), StoreError> {
+/// change created it.
+fn carry_bucketing(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId) -> Result<(), StoreError> {
     let p = params![space.as_bytes(), coll.0, id.as_bytes()];
     let row: Option<(i64, Option<Vec<u8>>)> = conn
-        .row("SELECT n, created_stamp FROM _ts_bucketed WHERE space = ?1 AND coll = ?2 AND id = ?3", p, |r| {
+        .row("SELECT n, created_by FROM _ts_bucketed WHERE space = ?1 AND coll = ?2 AND id = ?3", p, |r| {
             Ok((r.get(0)?, r.get(1)?))
         })
         .optional()?;
     // Readable spaces keep no bucketing: their server judges writes.
     let Some((n, first)) = row else { return Ok(()) };
-    let first = first.map_or_else(|| created.map(|c| enc(&c)).transpose(), |f| Ok(Some(f)))?;
     conn.exec("DELETE FROM _ts_bucketed WHERE space = ?1 AND coll = ?2 AND id = ?3", p)?;
     conn.exec(
-        "UPDATE _ts_evicted SET n = ?4, created_stamp = ?5 WHERE space = ?1 AND coll = ?2 AND id = ?3",
+        "UPDATE _ts_evicted SET n = ?4, created_by = ?5 WHERE space = ?1 AND coll = ?2 AND id = ?3",
         params![space.as_bytes(), coll.0, id.as_bytes(), n, first],
     )?;
     Ok(())
@@ -905,7 +938,7 @@ pub(crate) fn waiting(conn: &Connection, space: SpaceId) -> Result<BTreeSet<Reco
 mod tests {
     use std::sync::Arc;
 
-    use teisync_foundation::{DeviceId, Hlc, SystemClock};
+    use teisync_foundation::{DeviceId, DeviceSeq, Hlc, SystemClock};
 
     use super::*;
 
@@ -915,11 +948,21 @@ mod tests {
         let schema = Schema::from_toml("version = 1\n[collections.ride]\nid = 1\nfields = {}\n").unwrap();
         let s = Store::open_in_memory(Arc::new(schema), Arc::new(SystemClock)).unwrap();
         let (space, coll, id) = (SpaceId::new_v7(1), CollectionId(1), RecordId::new_v7(1));
-        let stamp = Stamp::new(Hlc::new(1, 0), DeviceId::from_bytes([1; 16]));
-        assert!(!s.was_there(space, coll, id, stamp).unwrap());
+        let cs = ChangeSet {
+            change_id: ChangeId::new_random(),
+            space_id: space,
+            device_id: DeviceId::from_bytes([1; 16]),
+            device_seq: DeviceSeq(1),
+            base_seq: Seq(0),
+            hlc: Hlc::new(1, 0),
+            schema: 1,
+            mutation: None,
+            ops: vec![Op::Create { coll, rec: id, fields: vec![] }],
+        };
+        assert!(!s.was_there(space, coll, id, &cs).unwrap());
         mark(&s.conn, space, coll, id, (1, 1), false, (None, None)).unwrap();
-        assert!(s.was_there(space, coll, id, stamp).unwrap());
-        s.conn.exec("UPDATE _ts_evicted SET created_stamp = ?1", [enc(&stamp).unwrap()]).unwrap();
-        assert!(!s.was_there(space, coll, id, stamp).unwrap());
+        assert!(s.was_there(space, coll, id, &cs).unwrap());
+        s.conn.exec("UPDATE _ts_evicted SET created_by = ?1", [cs.change_id.as_bytes()]).unwrap();
+        assert!(!s.was_there(space, coll, id, &cs).unwrap());
     }
 }
