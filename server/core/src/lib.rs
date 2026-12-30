@@ -1261,8 +1261,8 @@ impl<S: SyncStore> Server<S> {
         let authors: HashMap<DeviceId, AccountId> =
             w.authors(&devices).await?.into_iter().map(|a| (a.device, a.account)).collect();
 
-        let mut held = Stored::new(self.store.caps());
-        let mut existing = self.existing_created(&mut w, &mut held, &info, &changes).await?;
+        let mut sizes = Stored::new(self.store.caps());
+        let mut existing = self.existing_created(&mut w, &mut sizes, &info, &changes).await?;
         let mut verdicts = Vec::with_capacity(changes.len());
         // After a restore a device's sequence may go on past a gap, once (design §6.5).
         let since = i64::try_from(self.clock.now_ms().saturating_sub(RESTORE_GRACE_MS)).unwrap_or(i64::MAX);
@@ -1290,7 +1290,7 @@ impl<S: SyncStore> Server<S> {
             }
             logged
         };
-        if self.hold_back(&mut w, &mut held, &info, &changes, &mut verdicts, &ranges).await? && units.len() > 1 {
+        if self.hold_back(&mut w, &mut sizes, &info, &changes, &mut verdicts, &ranges).await? && units.len() > 1 {
             return Ok(GroupPass::Apart);
         }
         // `stored` goes into the database; `changes`, in clear, is what devices are told.
@@ -1304,19 +1304,20 @@ impl<S: SyncStore> Server<S> {
         // Holds the account's lock to the commit when it has limits: its other spaces' pushes judge after this one.
         let account = w.account_limits().await?;
         let schema = self.schema.as_deref().filter(|_| info.mode != SpaceMode::Private);
-        let (sealed, mut batch, limited) = loop {
+        let (mut batch, limited) = loop {
             // A change waiting for a key holds back the rest of its own push only.
-            let sealed =
-                match self.seal_changes(&mut w, &mut held, t, &info, &changes, &mut verdicts, &fetched, &starts).await?
-                {
-                    fields::Sealed::Needs(scopes) => return Ok(GroupPass::Needs(scopes)),
-                    fields::Sealed::Changes(sealed) => Some(sealed),
-                    fields::Sealed::AsTheyAre => None,
-                };
+            let sealed = match self
+                .seal_changes(&mut w, &mut sizes, t, &info, &changes, &mut verdicts, &fetched, &starts)
+                .await?
+            {
+                fields::Sealed::Needs(scopes) => return Ok(GroupPass::Needs(scopes)),
+                fields::Sealed::Changes(sealed) => Some(sealed),
+                fields::Sealed::AsTheyAre => None,
+            };
             let stored: &[Envelope] = sealed.as_deref().unwrap_or(&changes);
             let series = series_indexes(stored, &mut verdicts);
             let deleted = deleted_series(&mut w, &series, &verdicts).await?;
-            let mut gates = self.gates(&mut w, &mut held, &info, &limits, account.as_ref(), stored, &verdicts).await?;
+            let mut gates = self.gates(&mut w, &mut sizes, &info, &limits, account.as_ref(), stored, &verdicts).await?;
             gates.taken_before.clone_from(&taken_before);
             let accepted: Vec<bool> = verdicts.iter().map(|v| matches!(v, Verdict::Accept(_))).collect();
             let room = Room::new(&info, &limits, account.as_ref(), self.config.limits.max_private_space_bytes);
@@ -1345,7 +1346,7 @@ impl<S: SyncStore> Server<S> {
                     .collect();
                 let streams = self.streams_for(&info);
                 let room = (self.store.caps(), batch.body_bytes());
-                match materialise::fold(&mut w, &mut held, schema, &accepted, &streams, room).await {
+                match materialise::fold(&mut w, &mut sizes, schema, &accepted, &streams, room).await {
                     Ok(f) => (batch.records, batch.buckets, batch.search) = (f.records, f.buckets, f.search),
                     Err(CoreError::Store(StoreError::TooLarge(_))) if units.len() > 1 => return Ok(GroupPass::Apart),
                     // The store wouldn't take this commit: a smaller part of the push goes, and a change that is too
@@ -1367,9 +1368,8 @@ impl<S: SyncStore> Server<S> {
                 Err(CoreError::Store(StoreError::TooLarge(why))) if take_less(&mut verdicts, &why) => continue,
                 Err(e) => return Err(e),
             }
-            break (sealed, batch, limited);
+            break (batch, limited);
         };
-        let stored: &[Envelope] = sealed.as_deref().unwrap_or(&changes);
         batch.restored = restored;
         // Any change it logs binds it, a refused one too: then a device the space has a device seq for and no
         // binding wrote there before the server kept authors.

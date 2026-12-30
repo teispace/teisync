@@ -580,6 +580,51 @@ async fn a_push_past_the_limit_takes_what_fits_and_the_rest_comes_again() {
     assert_eq!(w.server.store().space_head(w.tenant, space).await.unwrap().seq, Seq(5));
 }
 
+/// What a push may read cuts a device's batch, and its engine sends the rest at once. A change of too many ops goes to
+/// the changes that couldn't sync, with the reason: it isn't sent again, and the ones around it are accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_gets_past_the_limits_of_a_push() {
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account]).await;
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let mut config = teisync_server_core::Config { max_push_stored_bytes: 5_000, ..Default::default() };
+    config.limits.max_change_ops = 10;
+    w.server = Server::new(w.server.store().clone(), Some(schema), Arc::new(Wall(w.clock.clone()))).with_config(config);
+    let space =
+        w.space(SpaceMode::Readable, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    let notes: Vec<_> = (0..12)
+        .map(|_| w.devs[0].store.write(space, |x| x.create("note", [("body", "x".repeat(1_000).into())])).unwrap().0)
+        .collect();
+    w.act(0, Event::LocalWrite(space)).await;
+    assert_eq!(w.server.store().space_head(w.tenant, space).await.unwrap().seq, Seq(12));
+
+    // Each edit touches a note of 1,000 bytes: four fit a push. The sixth has too many ops.
+    for (i, &note) in notes.iter().enumerate() {
+        let edited = if i == 5 { &notes[..11] } else { &[note] };
+        let write = |x: &mut teisync_store::Writer<'_>| {
+            edited.iter().try_for_each(|n| x.set("note", *n, "body", format!("edit {i}")))
+        };
+        w.devs[0].store.write(space, write).unwrap();
+    }
+    w.act(0, Event::LocalWrite(space)).await;
+    let d = &w.devs[0];
+    assert_eq!(d.store.pending(space, 100).unwrap(), vec![]);
+    let refused = d.store.couldnt_sync().unwrap();
+    let why = "a change of 11 ops; the limit is 10 (write fewer records at a time)";
+    assert_eq!((refused.len(), refused[0].1.as_str(), refused[0].2.as_str()), (1, "too_large", why));
+    // What it wrote is gone from the device, and every other edit is in.
+    for (i, &note) in notes.iter().enumerate() {
+        let body = d.store.get(space, "note", note).unwrap().unwrap().get("body");
+        let want = if i == 5 { "x".repeat(1_000) } else { format!("edit {i}") };
+        assert_eq!(body, want.into(), "note {i}");
+    }
+    // One entry in the log for each, the refused one too: nothing was sent twice.
+    assert_eq!(w.server.store().space_head(w.tenant, space).await.unwrap().seq, Seq(12 + 11));
+    let pushes = d.received.iter().filter(|m| matches!(m, Incoming::PushResult { .. })).count();
+    assert_eq!(pushes, 1 + 3, "the creates, then the edits a few at a time");
+}
+
 /// A 1 Hz GPS track from second `t0`: time (ms), latitude and longitude (degrees × 10⁷), altitude (cm) and speed
 /// (cm/s), with a little noise, as a phone records a ride.
 fn track(t0: i64, n: i64) -> teisync_foundation::Points {
