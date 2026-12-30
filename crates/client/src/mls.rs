@@ -1173,8 +1173,9 @@ impl StoreKeyring {
             // and the group's first do at once, the others in turn while the leaves are still there. The account that
             // started the epoch doesn't count as the first: its device is the one that couldn't commit.
             let kept = |l: &Leaf| log.member(&l.account).is_some() && certified(l);
-            let removes = !leaves.iter().all(kept) && {
-                let own = group.own_leaf()?;
+            let own = group.own_leaf()?;
+            // (A device that is to go itself can't commit that.)
+            let removes = kept(&own) && !leaves.iter().all(kept) && {
                 let stuck = log.rotator(log.epoch());
                 let before =
                     leaves.iter().take_while(|l| **l != own).filter(|l| kept(l) && Some(l.account) != stuck).count();
@@ -1197,8 +1198,9 @@ impl StoreKeyring {
         Ok(Some(out))
     }
 
-    /// How long from `now_ms` until this device's turn to take leaves the log doesn't keep out of a space's group
-    /// ([`Self::mls_commit_events`]), in milliseconds; `None` when it waits for none.
+    /// How long from `now_ms` until this device's turn to take leaves the log doesn't keep out of a space's group, in
+    /// milliseconds; `None` when it waits for none. `now_ms`: what [`Self::mls_commit_events`] was last called with, so
+    /// a turn that came since counts.
     pub fn mls_turn_in(&self, now_ms: u64) -> Option<u64> {
         let inner = self.mls.lock();
         let turns = inner.spaces.iter().filter_map(|(space, sp)| {
@@ -1836,6 +1838,8 @@ mod tests {
         assert_eq!(w.fetch(&mut [&mut a1]), Vec::<Vec<u8>>::new());
 
         // Bob is no admin, and Alice's leaf comes first; but she started the epoch without a commit, so it's his turn.
+        w.catch_up(&mut a2);
+        assert!(a2.ring.mls_commit_events(space, 0).unwrap().is_none(), "the revoked device can't take itself out");
         w.catch_up(&mut b1);
         let out = b1.ring.mls_commit_events(space, 0).unwrap().unwrap();
         w.post(&mut [&mut a1, &mut b1], out);
