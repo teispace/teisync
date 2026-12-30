@@ -14,7 +14,9 @@ use teisync_schema::{Schema, SyncMode};
 use crate::codec::{dec, enc};
 use crate::rules::sync_of;
 use crate::sql::Cached;
-use crate::store::{CountedIn, apply_base, mark_applied, meta, rebuild, set_meta};
+use crate::store::{
+    CountedIn, apply_base, mark_applied, meta, outbox_get, pending_of, rebuild, rebuild_records, set_meta,
+};
 use crate::{ChangeTags, Store, StoreError, asof};
 
 /// How long a device keeps a change set the server accepted, to push it again after a server restore: 14 days.
@@ -142,16 +144,34 @@ impl Store {
     }
 
     /// The server answered `changes` as not taken (refused for now, or not reached in its push): the old server didn't
-    /// take them on this push, so they don't count as going again after a restore unless they went before one.
+    /// take them on this push, so they don't count as going again after a restore unless they went before one. A record
+    /// the server sent since the push doesn't hold them either: they show on top of it again.
     pub fn not_taken(&mut self, changes: &[ChangeId]) -> Result<(), StoreError> {
-        let mut st = self
-            .conn
-            .prepare_cached("UPDATE _ts_outbox SET sent = NULL, known = NULL WHERE change_id = ?1 AND sent = 1")?;
-        let mut again = self.conn.prepare_cached("UPDATE _ts_repush SET sent = NULL WHERE change_id = ?1")?;
-        for c in changes {
-            st.execute([c.as_bytes()])?;
-            again.execute([c.as_bytes()])?;
+        if changes.is_empty() {
+            return Ok(());
         }
+        let tx = self.conn.transaction()?;
+        let mut left_out: BTreeMap<SpaceId, asof::Records> = BTreeMap::new();
+        for c in changes {
+            let pushed = match outbox_get(&tx, *c)? {
+                Some(p) => Some(p),
+                None => queued(&tx, *c)?,
+            };
+            if let Some((space, cs)) = pushed {
+                left_out.entry(space).or_default().extend(asof::maybe_holding(&tx, space, *c, &cs.ops)?);
+            }
+            tx.exec(
+                "UPDATE _ts_outbox SET sent = NULL, known = NULL WHERE change_id = ?1 AND sent = 1",
+                [c.as_bytes()],
+            )?;
+            tx.exec("UPDATE _ts_repush SET sent = NULL WHERE change_id = ?1", [c.as_bytes()])?;
+        }
+        let mut tags = ChangeTags::default();
+        for (space, recs) in left_out.into_iter().filter(|(_, recs)| !recs.is_empty()) {
+            tags.merge(rebuild_records(&tx, &self.schema, space, &pending_of(&tx, space)?, recs)?);
+        }
+        tx.commit()?;
+        self.notify(&tags);
         Ok(())
     }
 

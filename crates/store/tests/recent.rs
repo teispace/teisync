@@ -3,8 +3,8 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use teisync_foundation::{
     AccountId, BucketId, BucketPos, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, Points,
@@ -1171,6 +1171,64 @@ fn an_own_change_pushed_after_a_ride_came_back_ahead_of_the_log_shows() {
         s.ack(c.change_id, Seq((log.len() + 1 + n) as u64)).unwrap();
     }
     assert_eq!(liked(&s, space, id), MANY as i64 + 20);
+}
+
+/// The server doesn't take this device's likes yet, and says so once the ride came back from further on in its log than
+/// this device knew as it pushed them: that ride lacks them, so all show at once, and still do once the server took them.
+#[test]
+fn own_changes_refused_for_now_show_on_a_ride_opened_meanwhile() {
+    let start = 1_600_000_000_000;
+    let id = RecordId::new_v7(start);
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    log.extend((0..MANY).map(|_| server.change(space, start, vec![add_like(id)])));
+    s.apply_remote(space, &log[..150]).unwrap();
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    let own = like_it(&mut s, space, id, 20);
+    s.pushed(&ids(&own)).unwrap();
+    s.fetched(space, Seq(log.len() as u64), &[state(&log, id)], &[], &[], true).unwrap();
+    assert!(liked(&s, space, id) < 220, "it may hold them");
+    let heard: Arc<Mutex<Vec<ChangeTags>>> = Arc::default();
+    let h = heard.clone();
+    s.on_change(move |t| h.lock().unwrap().push(t.clone()));
+    s.not_taken(&ids(&own)).unwrap();
+    assert_eq!(liked(&s, space, id), 220, "it lacks them");
+    assert!(heard.lock().unwrap().iter().any(|t| t.records[&(space, RIDE)].contains(&id)), "the app hears of it");
+
+    s.pushed(&ids(&own)).unwrap();
+    log.extend(own.iter().zip(202..).map(|(c, n)| (Seq(n), c.clone())));
+    for (seq, c) in &log[201..] {
+        s.ack(c.change_id, *seq).unwrap();
+        assert_eq!(liked(&s, space, id), 220, "taken at {seq:?}");
+    }
+    s.apply_remote(space, &log[150..]).unwrap();
+    assert_eq!(liked(&s, space, id), 220);
+}
+
+/// The first this device has of a space is a subscription's rows. They are as of before a like it pushes after, which
+/// shows while it is on its way, as others are answered.
+#[test]
+fn own_changes_pushed_after_a_spaces_first_rows_show() {
+    let start = 1_600_000_000_000;
+    let id = RecordId::new_v7(start);
+    let (mut s, _, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    log.extend((0..MANY).map(|_| server.change(space, start, vec![add_like(id)])));
+    let sub = s.subscribe("rides", &BTreeMap::new()).unwrap();
+    let (bucket, upto) = (BucketId([7; 16]), BucketPos::at(Seq(log.len() as u64)));
+    s.apply_rows(sub, space, bucket, BucketPos::START, upto, &[state(&log, id)], &[], true).unwrap().unwrap();
+    let own = like_it(&mut s, space, id, 20);
+    s.pushed(&ids(&own)).unwrap();
+    for (n, c) in own.iter().enumerate() {
+        assert_eq!(liked(&s, space, id), 220, "{n} answered");
+        s.ack(c.change_id, Seq((log.len() + 1 + n) as u64)).unwrap();
+    }
+    assert_eq!(liked(&s, space, id), 220);
 }
 
 /// The old server sent a ride as of further than the restored log goes. That says nothing of where the restored server

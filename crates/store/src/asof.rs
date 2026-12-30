@@ -73,8 +73,10 @@ pub(crate) fn save(conn: &Connection, space: SpaceId, rec: &Record, seq: Option<
         params![space.as_bytes(), rec.coll.0, rec.id.as_bytes(), enc(rec)?, log(conn)?, seq.map(sql)],
     )?;
     if let Some(seq) = seq {
+        // It may be the first this device has of the space: rows of a subscription.
         conn.exec(
-            "UPDATE _ts_space SET sent_seq = ?2 WHERE space = ?1 AND sent_seq < ?2",
+            "INSERT INTO _ts_space (space, sent_seq) VALUES (?1, ?2) ON CONFLICT (space) DO UPDATE \
+             SET sent_seq = excluded.sent_seq WHERE sent_seq < excluded.sent_seq",
             params![space.as_bytes(), sql(seq)],
         )?;
     }

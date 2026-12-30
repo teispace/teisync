@@ -83,9 +83,11 @@ struct Run {
     backup: Option<usize>,
     /// Changes of other devices to push again.
     lost: VecDeque<ChangeSet>,
-    /// The server's answers to this device's pushes: taken at the seq, or there already.
-    acks: VecDeque<(ChangeId, Seq, bool)>,
+    /// The server's answers to this device's pushes: taken at the seq, or there already; or not taken for now.
+    acks: VecDeque<(ChangeId, Option<(Seq, bool)>)>,
     answers: Vec<Answer>,
+    /// This device's changes the server may have taken without its answer here.
+    unsure: BTreeSet<ChangeId>,
     device_seq: u64,
     /// The space came as a snapshot once: the server's log starts above 0, after a restore too, and the device reads
     /// a snapshot first then.
@@ -138,6 +140,7 @@ impl Run {
             lost,
             acks,
             answers,
+            unsure: BTreeSet::new(),
             device_seq: 0,
             compacted: false,
             made: BTreeMap::new(),
@@ -250,22 +253,43 @@ impl Run {
         }
     }
 
-    fn push(&mut self) {
+    /// The server takes `most` of the push queue, and refuses the rest for now.
+    fn push(&mut self, most: usize) {
+        // One goes again once the answer that refused it is here.
+        if self.acks.iter().any(|(_, taken)| taken.is_none()) {
+            return;
+        }
         let batch = self.s.pending_within(self.space, 50, usize::MAX).unwrap();
         self.s.pushed(&batch.iter().map(|c| c.change_id).collect::<Vec<_>>()).unwrap();
-        for cs in batch {
+        for (n, cs) in batch.into_iter().enumerate() {
             if self.acks.iter().any(|(c, ..)| *c == cs.change_id) {
                 continue;
             }
             let id = cs.change_id;
+            self.unsure.insert(id);
+            let had = self.log.iter().any(|c| c.change_id == id);
+            if n >= most && !had {
+                self.trace.push(format!("push {id}, not taken"));
+                self.acks.push_back((id, None));
+                continue;
+            }
             let (seq, new) = self.take(cs);
             self.trace.push(format!("push {id} at {seq:?}, new: {new}"));
-            self.acks.push_back((id, seq, new));
+            self.acks.push_back((id, Some((seq, new))));
         }
     }
 
     fn answered(&mut self) {
-        if let Some((id, seq, new)) = self.acks.pop_front() {
+        if let Some((id, taken)) = self.acks.pop_front() {
+            let Some((seq, new)) = taken else {
+                self.trace.push(format!("{id} refused for now"));
+                self.s.not_taken(&[id]).unwrap();
+                // One that went before a restore may still be in the restored log.
+                if !self.s.pushed_again(id).unwrap() {
+                    self.unsure.remove(&id);
+                }
+                return;
+            };
             self.trace.push(format!("ack {id}"));
             // One going again that the server had already is in a state still to come, or in the one it is on top of.
             let taken = new || self.s.pending(self.space, 1000).unwrap().iter().any(|c| c.change_id == id);
@@ -350,6 +374,11 @@ impl Run {
         self.acks.clear();
         self.answers.clear();
         assert!(self.s.note_backend_epoch([self.epoch; 16]).unwrap());
+        for cs in self.s.pending_within(self.space, 1000, usize::MAX).unwrap() {
+            if self.s.pushed_again(cs.change_id).unwrap() {
+                self.unsure.insert(cs.change_id);
+            }
+        }
     }
 
     fn step(&mut self) {
@@ -380,15 +409,20 @@ impl Run {
             }
             40..46 => {
                 let id = Self::rides().nth(self.rng.below(RIDES) as usize).unwrap();
-                let title = format!("mine {}", self.now());
-                self.s
-                    .write(self.space, |w| {
-                        w.add("ride", id, "likes", 1)?;
-                        w.set("ride", id, "title", title)
-                    })
-                    .unwrap();
+                for _ in 0..=self.rng.below(4) {
+                    let title = format!("mine {}", self.now());
+                    self.s
+                        .write(self.space, |w| {
+                            w.add("ride", id, "likes", 1)?;
+                            w.set("ride", id, "title", title)
+                        })
+                        .unwrap();
+                }
             }
-            46..52 => self.push(),
+            46..52 => {
+                let most = if self.rng.below(2) == 0 { usize::MAX } else { self.rng.below(4) as usize };
+                self.push(most);
+            }
             52..60 => self.answered(),
             60..75 => {
                 let most = 1 + self.rng.below(12);
@@ -416,7 +450,8 @@ impl Run {
     }
 
     /// A ride the device holds shows no more likes than its confirmed state and this device's changes on their way
-    /// have, each once, and no fewer than that state has. (In a private space, no more than all there ever were.)
+    /// have, each once, and no fewer than that state and those of them it can't hold yet have. (In a private space, no
+    /// more than all there ever were.)
     fn counts_once(&mut self) {
         let gone: Vec<RecordId> = Self::rides().filter(|id| self.away(*id)).collect();
         self.held.retain(|id, _| !gone.contains(id));
@@ -435,7 +470,9 @@ impl Run {
             if self.private {
                 most.extend(self.made.keys());
             }
-            let range = sum(&confirmed)..=sum(&most);
+            let mut least = confirmed;
+            least.extend(own.iter().map(|c| c.change_id).filter(|c| !self.unsure.contains(c)));
+            let range = sum(&least)..=sum(&most);
             assert!(range.contains(&shown), "{id} shows {shown}, not {range:?}\n{}", self.trace.join("\n"));
         }
     }
@@ -445,8 +482,8 @@ impl Run {
         while let Some(cs) = self.lost.pop_front() {
             self.take(cs);
         }
-        for _ in 0..3 {
-            self.push();
+        while !self.acks.is_empty() || !self.s.pending_within(self.space, 1, usize::MAX).unwrap().is_empty() {
+            self.push(usize::MAX);
             while !self.acks.is_empty() {
                 self.answered();
             }

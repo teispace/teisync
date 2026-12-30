@@ -768,19 +768,24 @@ since the server opens old values by it.
       log has another change there: a restored server keeps the seqs of what its backup had. What a state lacks counts
       on top. While that isn't certain (the state is from further on, is a window's, or a second restore came before
       the answer), a counter that knows the change or may have forgotten it leaves it out. So of these changes a
-      counter can be short, never over, until the log or the server's answer comes; then it is exact.
+      counter can be short, never over, until the log or the server's answer comes; then it is exact. The exception is
+      a window that holds one already: it names no seq, so the change applies again when it comes, and counts twice
+      ("What stays open"). When the server answers that it doesn't take a change for now (`rejected`, retryable), no
+      state it sent so far holds the change (unless that went up before a restore too): it counts on top again at once.
     - **When it isn't known** whether the state holds a change this device met (a window names no seq; a database from
       before this was kept), the change applies again: that changes nothing the record holds, except in a counter that
       remembers 64 changes with larger ids and not this one, which leaves it out. So adds that a restore lost can stay
       missing from such a counter.
     - **What stays open.** A counter with more than 64 changes may count some twice when a state holds changes this
-      device never met and can't tell so: a window read ahead of the log (it names no seq); a snapshot whose later
-      pages are read after a change comes in (the log after the snapshot's seq brings it); a server restored to a log
-      that starts below a snapshot the device took; a fetch whose fourth read still finds a change past
-      `snapshot_seq`; and a database from before this was kept, upgraded while a fetched record was ahead of its log.
-      And an answer names no server database: one a restored server gives before the device notices the restore (its
-      next handshake) is taken as one of the old log, so a change the restore lost may not apply to that record when
-      it goes again.
+      device never met and can't tell so: a window read ahead of the log (it names no seq), also of this device's own
+      changes, pushed and not yet answered; a snapshot whose later pages are read after a change comes in (the log
+      after the snapshot's seq brings it); a server restored to a log that starts below a snapshot the device took; a
+      fetch whose fourth read still finds a change past `snapshot_seq`; and a database from before this was kept,
+      upgraded while a fetched record was ahead of its log. A record that a restored server's snapshot doesn't name
+      stays with all it held before the restore while a change of this device's own to it is queued: what only the lost
+      log had stays in it. And an answer names no server database: one a restored server gives before the device
+      notices the restore (its next handshake) is taken as one of the old log, so a change the restore lost may not
+      apply to that record when it goes again.
     - **A restore before the log caught up.** A record fetched ahead of the log holds changes this device never met,
       which the restored log may bring at any seq: it is let go of and fetched again.
     - **In a private space** the answer is changes, and the device takes only those it applied or keeps for the record
