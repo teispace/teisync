@@ -833,13 +833,17 @@ who = "members"                    # members (default) | anyone (server spaces o
   the device asks again from where it is.
 - **Pruning and reset.** "Out" rows below the space's compaction floor are deleted. A device whose position is below
   the floor is sent a `reset`: the bucket's present records from the start, and it drops every record that
-  subscription held there that the reset doesn't resend. A read that starts fresh pins its `base` (the head when it
+  subscription held there that the reset doesn't resend. A device that asks from the start for a bucket its connection
+  was already sent (it asked again before the first answer arrived) is sent a `reset` too: records deleted in between
+  are in the first answer, and a read from the start doesn't name them. A read that starts fresh pins its `base` (the head when it
   began), so later pages of the same read are never reset again while the floor moves; this avoids a reset loop on
   a busy space.
 - **Live.** After each commit the gateway pokes each bucket the commit changed (`bucket topic`), never the space, and
   never sends a sync-rule space's change log: catch-up pulls and `Changes` are refused or skipped for it. A
   connection subscribed to a poked bucket reads it again from where that connection last left it, at most 4 pages
-  at a time: with more to send, the bucket waits its turn behind the connection's others. A membership
+  at a time: with more to send, the bucket waits its turn behind the connection's others. A read that fails is tried
+  again after 1 s, then twice as long each time; the fifth failure in a row closes the connection with `Retry`. A
+  membership
   change re-resolves every sync-rule subscription of the connection, so a removed member's device drops what it held.
 - **What keeps a record on the device.** A record stays while any subscription holds it, a window lists it, a local
   change to it is pending, or its space syncs in full. A space syncs in full on a device when the last handshake
@@ -1081,7 +1085,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     (a pull feed defined like a configuration's; `on_full = block`, so a ledger a million events behind holds the
     writes that would add to it back rather than miss one) takes every `record.deleted`, `member.changed`,
     `space.deleted`, `device.revoked` and `account.erased` event in the transaction of its write. A worker on each
-    node writes them, a batch per object, to the file store under `ledger/<epoch>/` (`BlobStore::put`), without an
+    node writes them, a batch per object, to the file store under `ledger/<epoch>/` (`BlobStore::put`; an object's
+    name has a digest of its lines, so none ever replaces one that holds others, and a replay takes a line that is there
+    twice once), without an
     erased account's `subject`, then acknowledges them; the events of an object the store refuses go one to an
     object, so one that is always refused holds back only its space's later ones. A database restore doesn't roll the file store back, so the
     ledger outlives it. At start, after a restore the ledger wasn't applied for (`SyncStore::restore_state`,
