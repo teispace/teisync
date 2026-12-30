@@ -140,8 +140,9 @@ pub struct Config {
     pub max_push_changes: usize,
     /// The most stored bytes the records one push writes may take together, before the push. They are sized in the
     /// database before any is read. The changes past it are answered as refused for now (retryable), like those past
-    /// [`max_push_changes`](Self::max_push_changes); a single change that needs more goes alone. Below what a store takes in one commit (`StoreCaps::max_batch_bytes`, 16 MiB), which a push's
-    /// changes and the records they leave share.
+    /// [`max_push_changes`](Self::max_push_changes); a single change that needs more goes alone. Below what a store
+    /// takes in one commit (`StoreCaps::max_batch_bytes`, 16 MiB), which a push's changes and the records they leave
+    /// share.
     pub max_push_stored_bytes: u64,
     /// The most stored bytes the records one change writes may take together, before the change. One that writes more
     /// is refused for good (`too_large`) by their sizes, before any is read: the app writes fewer records at a time.
@@ -1179,8 +1180,8 @@ impl<S: SyncStore> Server<S> {
 
     /// Answers each push of `group`: in one pass when it holds several, and one by one when that pass can't finish
     /// (it needs keys, is too much for one commit, the space takes no writes, or storage failed), so one push never
-    /// fails the others. `lead` is
-    /// the leading push's token: its answer carries the whole commit's changes for the bus.
+    /// fails the others. `lead` is the leading push's token: its answer carries the whole commit's changes for the
+    /// bus.
     async fn run_group(&self, space: SpaceId, mut group: Vec<Waiting>, lead: u64) {
         if group.len() == 1
             && let Some(push) = group.pop()

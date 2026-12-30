@@ -297,8 +297,9 @@ lock and one commit, judging each push as if it had taken the lock after the one
 rules policy and author binding), and answers each with its own results. A group holds one push per device (the
 leader's own first), so a device's pushes keep their order and a change sent twice is judged against its first
 answer. A change that waits for a field key, or doesn't fit the space's or account's bytes, holds back the rest of
-its own push only. Pushes that touch too many stored bytes together for one pass (§8.4) run one by one. One push of the group carries the commit's changes in seq order, so the commit
-is published once and no device reads a gap another push would fill later. If the pass can't finish (a key to fetch,
+its own push only. Pushes that touch too many stored bytes together for one pass (§8.4) run one by one. One push of
+the group carries the commit's changes in seq order, so the commit is published once and no device reads a gap another
+push would fill later. If the pass can't finish (a key to fetch,
 the space stopped taking writes, a storage error), nothing was written and the pushes run one by one. Nodes still
 take turns on the space's lock, each with its own group. `[sync] group_commit = false` turns it off. Metric:
 `teisync_push_group` (pushes that shared each push's commit). Many devices liking one post no longer wait for a
