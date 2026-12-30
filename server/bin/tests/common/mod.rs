@@ -1,7 +1,7 @@
 //! Shared by the binary's tests: start `teisync-server` with a schema, sign in, talk HTTP.
 #![allow(dead_code, clippy::unwrap_used, clippy::panic)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -56,6 +56,47 @@ pub(crate) async fn http_full(
     let status = out[9..12].parse().unwrap();
     let (head, rest) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
     (status, head.to_owned(), rest.to_owned())
+}
+
+/// The database files of a server kept on SQLite ([`Options::sqlite`]), copied from `from` to `to` (the server is down).
+pub(crate) fn copy_db(from: &Path, to: &Path) {
+    // A copy of nothing would restore nothing: a server on a shared database, say.
+    assert!(from.exists(), "no database at {}", from.display());
+    for suffix in ["", "-wal", "-shm"] {
+        let (f, t) = (format!("{}{suffix}", from.display()), format!("{}{suffix}", to.display()));
+        let _ = std::fs::remove_file(&t);
+        if Path::new(&f).exists() {
+            std::fs::copy(&f, &t).unwrap();
+        }
+    }
+}
+
+/// Puts the database of the server in `dir` (kept on SQLite, and down) back as `backup` has it, and gives it a new
+/// epoch, as an operator restores one (design §6.5).
+pub(crate) fn restore_db(dir: &Path, backup: &Path) {
+    let db = dir.join("data.db");
+    copy_db(backup, &db);
+    let before = backend_epoch(&db);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
+        .arg("new-epoch")
+        .arg(dir.join("teisync.toml"))
+        // Its own file, not the shared database of some CI jobs.
+        .env_remove("TEISYNC_DATABASE_URL")
+        .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
+        .env("RUST_LOG", "warn")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let after = backend_epoch(&db);
+    assert_eq!(printed["backend_epoch"], hex(&after), "{printed}");
+    assert_ne!(before, after, "the restored database has a new epoch");
+}
+
+/// The epoch of a server's SQLite database.
+fn backend_epoch(db: &Path) -> Vec<u8> {
+    let db = rusqlite::Connection::open(db).unwrap();
+    db.query_row("SELECT value FROM meta WHERE key = 'backend_epoch'", [], |r| r.get(0)).unwrap()
 }
 
 /// A running server; killed and its directory removed on drop.
@@ -168,7 +209,7 @@ pub(crate) async fn start_with(schema: &str, opts: &Options<'_>) -> Running {
 }
 
 /// One start on fresh ports; `None` when the process exited (a port was taken) or never listened.
-async fn try_start(dir: &std::path::Path, opts: &Options<'_>) -> Option<Running> {
+async fn try_start(dir: &Path, opts: &Options<'_>) -> Option<Running> {
     let addr = free_addr();
     // Two lookups can hand back the same free port, and the server refuses one address for both.
     let metrics = std::iter::repeat_with(free_addr).find(|m| *m != addr).unwrap();
