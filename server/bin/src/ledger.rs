@@ -91,9 +91,8 @@ fn hex(b: &[u8]) -> String {
 pub(crate) fn start<S: SyncStore>(store: Arc<S>, objects: Arc<dyn Objects>, clock: Arc<dyn Clock>) {
     tokio::spawn(async move {
         loop {
-            match drain(&*store, &*objects, &*clock).await {
-                Ok(n) if n == BATCH as usize => {}
-                Ok(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+            match drain_all(&*store, &*objects, &*clock).await {
+                Ok(()) => tokio::time::sleep(Duration::from_secs(2)).await,
                 Err(e) => {
                     warn!(error = %e, "the deletion ledger couldn't be written; trying again");
                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -101,6 +100,13 @@ pub(crate) fn start<S: SyncStore>(store: Arc<S>, objects: Arc<dyn Objects>, cloc
             }
         }
     });
+}
+
+/// Writes the ledger feed's due events to the file store, a batch at a time, until none is left. (A batch of large events
+/// is short of [`BATCH`] though more wait.)
+async fn drain_all<S: SyncStore>(store: &S, objects: &dyn Objects, clock: &dyn Clock) -> Result<(), BoxError> {
+    while drain(store, objects, clock).await? > 0 {}
+    Ok(())
 }
 
 /// Writes one batch of the ledger feed's events to the file store and acknowledges them; returns how many.
@@ -462,4 +468,79 @@ pub(crate) async fn at_start<S: SyncStore, A: Authenticator, B: Bus>(
     }
     start(store.clone(), objects.clone(), clock.clone());
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    use teisync_blobstore::ObjectStream;
+    use teisync_foundation::SystemClock;
+    use teisync_storage::{NewOutboxEvent, NewSpace};
+    use teisync_storage_sqlite::SqliteStore;
+
+    use super::*;
+
+    /// The lines of each object put.
+    #[derive(Default)]
+    struct Puts(Mutex<Vec<usize>>);
+
+    type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+
+    impl Objects for Puts {
+        fn delete_prefix<'a>(&'a self, _: &'a str) -> Answer<'a, u64> {
+            Box::pin(async { Ok(0) })
+        }
+        fn put<'a>(&'a self, _: &'a str, bytes: Vec<u8>) -> Answer<'a, ()> {
+            self.0.lock().unwrap().push(bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count());
+            Box::pin(async { Ok(()) })
+        }
+        fn list<'a>(&'a self, _: &'a str) -> Answer<'a, Vec<String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn get<'a>(&'a self, _: &'a str) -> Answer<'a, Option<ObjectStream>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    /// Large events come a few MiB a read: the ledger takes every one without waiting, and a replay after a restore
+    /// counts every one the restored database has.
+    #[tokio::test]
+    async fn large_events_are_all_written_and_all_found_after_a_restore() {
+        let path = std::env::temp_dir().join(format!("teisync-ledger-{}.db", uuid::Uuid::new_v4()));
+        let store = SqliteStore::open(&path).await.unwrap();
+        store.migrate().await.unwrap();
+        let feed = FeedId(FEED.to_owned());
+        store.feed_put(&feed, "{}", 1).await.unwrap();
+        let payload = serde_json::to_vec(&serde_json::json!({ "id": "x".repeat(1 << 20) })).unwrap();
+        let event = || NewOutboxEvent { feed: feed.clone(), entry: None, at_ms: 1, payload: payload.clone() };
+        let space = NewSpace {
+            account: None,
+            capped: false,
+            id: SpaceId::new_v7(1),
+            kind: "t".into(),
+            mode: SpaceMode::Readable,
+            parent: None,
+            created_ms: 1,
+            members: vec![],
+        };
+        store.create_space_with(TenantId::new_random(), space, (0..20).map(|_| event()).collect()).await.unwrap();
+
+        store.new_epoch(2).await.unwrap();
+        assert_eq!(due(&store).await.unwrap().unwrap().kept.len(), 20);
+
+        let puts = Puts::default();
+        drain_all(&store, &puts, &SystemClock).await.unwrap();
+        let puts = puts.0.into_inner().unwrap();
+        assert_eq!((puts.iter().sum::<usize>(), puts.len()), (20, 3), "{puts:?}");
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
