@@ -799,7 +799,7 @@ pub(crate) fn set_meta(conn: &Connection, k: &str, v: &[u8]) -> Result<(), Store
     Ok(())
 }
 
-fn outbox_get(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet)>, StoreError> {
+pub(crate) fn outbox_get(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet)>, StoreError> {
     let body: Option<Vec<u8>> =
         conn.row("SELECT body FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0)).optional()?;
     body.map(|b| dec::<ChangeSet>(&b).map(|cs| (cs.space_id, cs))).transpose()
@@ -936,8 +936,9 @@ pub(crate) fn apply_one(
         Some(m) => Some(m),
         None => crate::restore::queued(conn, cs.change_id)?,
     };
-    // This device wrote it: its history entry, written with it, is redone (also for one going again).
-    let ours = mine.is_some();
+    // This device wrote it: its history entry, written with it, is redone (also for one going again). One the app
+    // discarded, or whose space was left, after it went up is only a kept turn here: it comes like another device's.
+    let ours = mine.as_ref().is_some_and(|(_, m)| !is_discarded(m));
     // Records it didn't count on top of: it counts there now, or is in their state.
     let left_out = if ours { asof::maybe_holding(conn, space, cs.change_id, &cs.ops)? } else { asof::Records::new() };
     let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
@@ -945,6 +946,9 @@ pub(crate) fn apply_one(
     if let Some((_, sent)) = &mine {
         // What was pushed, kept to push again after a server restore (the stream's copy can lack hidden ops).
         crate::restore::keep_acked(conn, space, sent, now_ms)?;
+        if is_discarded(sent) {
+            crate::left::synced_after_all(conn, cs.change_id, space)?;
+        }
     }
     let hidden: Vec<Op> = mine
         .map(|(_, m)| m.ops.into_iter().filter(|op| op.record().is_some() && schema.restricted(op.collection())))
