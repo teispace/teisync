@@ -4258,6 +4258,7 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "prost",
+ "rusqlite",
  "serde",
  "teisync-crypto",
  "teisync-foundation",

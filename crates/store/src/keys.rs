@@ -237,8 +237,32 @@ impl Store {
     /// Writes rows of `space`'s MLS group in one transaction: `(kind, id, Some(bytes))` puts one, `None` deletes it;
     /// `clear` first deletes every row of those kinds.
     pub fn mls_write(&mut self, space: SpaceId, clear: &[u8], rows: &[MlsWrite]) -> Result<(), StoreError> {
+        self.mls_write_with_keys(space, clear, rows, &[])
+    }
+
+    /// [`Store::mls_write`] with sealed epoch keys (by epoch) in the same transaction, so a crash can't keep a group
+    /// that moved on and lose the keys it gave. A key makes `space` private, as [`Store::keyring_update`] does.
+    pub fn mls_write_with_keys(
+        &mut self,
+        space: SpaceId,
+        clear: &[u8],
+        rows: &[MlsWrite],
+        epochs: &[(u32, Vec<u8>)],
+    ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let s = space.as_bytes();
+        if !epochs.is_empty() {
+            tx.exec(
+                "INSERT INTO _ts_key_space (space, private) VALUES (?1, 1) ON CONFLICT (space) DO UPDATE SET private = 1",
+                [s],
+            )?;
+        }
+        for (epoch, sealed) in epochs {
+            tx.exec(
+                "INSERT OR REPLACE INTO _ts_key_epoch (space, epoch, sealed) VALUES (?1, ?2, ?3)",
+                params![s, i64::from(*epoch), sealed],
+            )?;
+        }
         for kind in clear {
             tx.exec("DELETE FROM _ts_key_mls WHERE space = ?1 AND kind = ?2", params![s, i64::from(*kind)])?;
         }
@@ -355,5 +379,34 @@ mod tests {
         assert_eq!(store.keyring_secret("device").unwrap(), None);
         store.set_keyring_secret("device", &[9]).unwrap();
         assert_eq!(store.keyring_secret("device").unwrap(), Some(vec![9]));
+    }
+
+    #[test]
+    fn a_group_and_its_epoch_keys_are_written_together_or_not_at_all() {
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+        let s = SpaceId::new_v7(1);
+        store.mls_write(s, &[], &[(1, vec![], Some(vec![1])), (2, vec![], Some(vec![2]))]).unwrap();
+        assert_eq!(store.keyring_rows().unwrap(), KeyringRows::default(), "rows alone don't make a space private");
+        let write = |store: &mut Store| {
+            store.mls_write_with_keys(s, &[2], &[(1, vec![], Some(vec![3]))], &[(4, vec![6]), (5, vec![7])])
+        };
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER full BEFORE INSERT ON main._ts_key_epoch WHEN NEW.epoch = 5 \
+                 BEGIN SELECT RAISE(ABORT, 'full'); END",
+            )
+            .unwrap();
+        assert!(write(&mut store).is_err());
+        assert_eq!(store.keyring_rows().unwrap(), KeyringRows::default());
+        assert_eq!(store.mls_row(s, 1, &[]).unwrap(), Some(vec![1]));
+        store.conn.execute_batch("DROP TRIGGER full").unwrap();
+        write(&mut store).unwrap();
+        let rows = store.keyring_rows().unwrap();
+        assert_eq!(rows.spaces, vec![(s, true, Seq::ZERO)]);
+        assert_eq!(rows.epochs, vec![(s, 4, vec![6]), (s, 5, vec![7])]);
+        assert_eq!(store.mls_row(s, 1, &[]).unwrap(), Some(vec![3]));
+        assert_eq!(store.mls_row(s, 2, &[]).unwrap(), None);
     }
 }

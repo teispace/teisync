@@ -34,6 +34,7 @@ fn seed_list(name: &str) -> Vec<u64> {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one line per count of the summary
 fn seeds_converge_without_losing_writes() {
     let only = seed_list("TEISYNC_SIM_SEED");
     let seeds: Vec<u64> = if only.is_empty() {
@@ -87,6 +88,9 @@ fn seeds_converge_without_losing_writes() {
                             t.cuts += r.cuts;
                             t.device_restarts += r.device_restarts;
                             t.server_restarts += r.server_restarts;
+                            t.lost_key_answers += r.lost_key_answers;
+                            t.mls_restarts += r.mls_restarts;
+                            t.mls_joins += r.mls_joins;
                             t.duplicates += r.duplicates;
                             t.settle_ms = t.settle_ms.max(r.settle_ms);
                             t.revoked += r.revoked;
@@ -106,7 +110,7 @@ fn seeds_converge_without_losing_writes() {
     });
     let t = totals.into_inner().unwrap();
     eprintln!(
-        "{} seeds: {} writes ({} private, {} undos, {} to a space synced by rules; {} tasks and {} visible orders held at the end), {} changes logged, {} frames, {} cuts, {} device and {} server restarts, {} duplicate pushes, {} devices revoked, {} partitions, {} stalls, {} clock jumps, {} crashes after a commit, {} restores, {} reads checked, {} strict refs refused (missing_ref), slowest settle {} ms",
+        "{} seeds: {} writes ({} private, {} undos, {} to a space synced by rules; {} tasks and {} visible orders held at the end), {} changes logged, {} frames, {} cuts, {} device and {} server restarts ({} devices with key events of the MLS space on their way), {} external joins of it, {} lost answers to key events, {} duplicate pushes, {} devices revoked, {} partitions, {} stalls, {} clock jumps, {} crashes after a commit, {} restores, {} reads checked, {} strict refs refused (missing_ref), slowest settle {} ms",
         seeds.len(),
         t.writes,
         t.private_writes,
@@ -119,6 +123,9 @@ fn seeds_converge_without_losing_writes() {
         t.cuts,
         t.device_restarts,
         t.server_restarts,
+        t.mls_restarts,
+        t.mls_joins,
+        t.lost_key_answers,
         t.duplicates,
         t.revoked,
         t.partitions,
@@ -174,6 +181,16 @@ fn lost_commit_seeds_of_443() {
         runs.into_iter().filter_map(|r| r.join().unwrap().err()).map(|f| f.to_string()).collect()
     });
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Devices out of step with the MLS space's group join it again by external commits (#186). In each of these seeds one
+/// took an older group info for the newest epoch's before, which put the other devices out of step.
+#[test]
+fn devices_out_of_step_join_the_mls_group_again() {
+    for seed in [14, 25, 36, 54, 73, 90, 93, 126] {
+        let r = teisync_sim::run_config(teisync_sim::Config::out_of_step(seed)).unwrap_or_else(|f| panic!("{f}"));
+        assert!(r.mls_joins > 0, "seed {seed}: no device joined by an external commit");
+    }
 }
 
 /// A seed replays: the same schedule gives the same counts (writes, frames, cuts, restarts, settle time).
