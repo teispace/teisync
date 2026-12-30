@@ -205,8 +205,9 @@ fn debug_hides_the_file_key() {
     s.file_key = FileKey::from_bytes(key_bytes);
     let shown = format!("{blob:?} {:?}", SpaceChunkKey::from_bytes(key_bytes));
     assert!(shown.contains("FileKey(<redacted>)"), "{shown}");
-    // 0xAB is 171: neither the byte list nor hex of the key may appear (random ids may contain "171" alone).
-    assert!(!shown.contains("171, 171") && !shown.to_lowercase().contains("abab"), "{shown}");
+    // 0xAB is 171: no four bytes of the key may appear, as a byte list or as hex. The blob's random ids contain
+    // one or two such bytes now and then, so a shorter run fails on its own.
+    assert!(!shown.contains("171, 171, 171, 171") && !shown.to_lowercase().contains("abababab"), "{shown}");
 }
 
 #[test]
