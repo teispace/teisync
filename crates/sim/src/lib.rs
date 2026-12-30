@@ -1160,8 +1160,8 @@ impl Sim {
                             self.devs[i].owed.remove(change);
                             self.report.duplicates += 1;
                         }
-                        // A strict ref at a note in Trash or never created: refused, as design §4.2 says, and in the same
-                        // words when the push goes again because its answer was lost.
+                        // A strict ref at a note in Trash or never created: refused, as design §4.2 says, and still with that
+                        // reason when the push goes again because its answer was lost.
                         PushOutcome::Rejected {
                             retryable: false,
                             kind: teisync_foundation::ErrorKind::Invalid,
