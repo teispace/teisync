@@ -44,6 +44,11 @@ impl Stored {
         self.heads.get(key).is_some_and(Option::is_some)
     }
 
+    /// Whether it was asked about all of `keys`, and learned of them.
+    pub(crate) fn knows(&self, keys: &[RecordKey]) -> bool {
+        keys.iter().all(|k| self.heads.contains_key(k))
+    }
+
     /// Whether the records under `keys` (each once) take at most `bytes`. Asks for their sizes only when they could
     /// take more, so a write to a record or two costs no query.
     pub(crate) async fn within<W: SpaceWrite + Send>(

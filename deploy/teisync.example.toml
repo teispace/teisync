@@ -124,6 +124,8 @@ listen = "0.0.0.0:9464"
 # max_push_changes = 1000      # changes per push; the rest are answered "retry" and come again
 # max_push_stored_bytes = 8388608   # stored bytes of the records one push writes; the changes past them come
 #                              # again in the next push (1 MiB to 16 MiB)
+# max_change_stored_bytes = 67108864   # stored bytes of the records one change (or backend write) writes; a change to
+#                              # more is refused for good: the app writes fewer records at a time (16 MiB to 1 GiB)
 # feed_margin_ms = 300000      # the account feed reads from this long before a device's cursor (design §6.3)
 # group_commit = true          # pushes to one space waiting for its lock together share one commit (design §4.5)
 

@@ -44,6 +44,11 @@ A push that changes many large records takes more round trips: the server takes 
 push (`[sync] max_push_stored_bytes`), and devices send the rest at once. An app build from before this upgrade waits
 2 seconds first when the answer starts with a change refused for good.
 
+One change that writes records of more than 64 MiB stored together is refused for good with `too_large`, before the
+server reads any (`[sync] max_change_stored_bytes`); a backend write gets the same error. Most such changes failed
+before too, since the records a change leaves must fit a commit of 16 MiB. If an app edits many large records in one
+transaction, split it: a few megabytes of records at a time.
+
 ### Sign-out and local spaces on Swift and Kotlin (#213)
 
 Additive, nothing to change. Apps on the bindings can now do the whole sign-out of design §8b, not just the wipe:

@@ -141,6 +141,10 @@ pub struct Config {
     /// [`max_push_changes`](Self::max_push_changes); a single change that needs more goes alone. Below what a store takes in one commit (`StoreCaps::max_batch_bytes`, 16 MiB), which a push's
     /// changes and the records they leave share.
     pub max_push_stored_bytes: u64,
+    /// The most stored bytes the records one change writes may take together, before the change. One that writes more
+    /// is refused for good (`too_large`) by their sizes, before any is read: the app writes fewer records at a time.
+    /// Never below [`max_push_stored_bytes`](Self::max_push_stored_bytes). It holds for the backend's writes too.
+    pub max_change_stored_bytes: u64,
     /// Changes at most this size are published whole; larger ones as a poke.
     pub inline_publish_bytes: usize,
     /// How far before a device's account-feed cursor the feed reads (design §6.3, [`FEED_MARGIN_MS`]): it must
@@ -210,6 +214,7 @@ impl Default for Config {
             pull_bytes: 1 << 20,
             max_push_changes: 1000,
             max_push_stored_bytes: 8 << 20,
+            max_change_stored_bytes: 64 << 20,
             inline_publish_bytes: 4096,
             require_device_keys: true,
             personal_space: None,
@@ -1708,6 +1713,13 @@ impl<S: SyncStore> Server<S> {
         let last = w.device_seqs(&[device]).await?.into_iter().next().map_or(DeviceSeq::default(), |(_, s)| s);
         let next = last.next();
         let now = at_ms.unwrap_or_else(|| self.clock.now_ms());
+        if self.schema.is_some() {
+            let keys: HashSet<RecordKey> = ops.iter().filter_map(materialise::record_op).collect();
+            let (most, why) = self.change_room();
+            if !held.within(&mut w, &keys.into_iter().collect::<Vec<_>>(), most).await? {
+                return Err(CoreError::Refused(ErrorKind::TooLarge, why));
+            }
+        }
         // The backend can't read a resettable field's generation: the server fills it in.
         let ops = match &self.schema {
             Some(schema) => generations::fill(&mut w, &mut held, schema, ops).await?,
@@ -1965,9 +1977,18 @@ impl<S: SyncStore> Server<S> {
         Err((ErrorKind::TooLarge, why))
     }
 
+    /// The most stored bytes one change's records may take, and why a change to more is refused.
+    fn change_room(&self) -> (u64, String) {
+        let max = self.config.max_change_stored_bytes.max(self.config.max_push_stored_bytes);
+        let why = format!("a change of records that take more than {max} bytes stored (write fewer records at a time)");
+        (max, why)
+    }
+
     /// Has the changes wait whose records, with those of the changes before them, take more stored bytes than
-    /// [`Config::max_push_stored_bytes`]. The first accepted change always goes. Nothing but sizes is read, and those
-    /// not far past the limit. Whether any waits; `pushes`: each push's range of `changes`.
+    /// [`Config::max_push_stored_bytes`]. The first accepted change goes alone up to
+    /// [`Config::max_change_stored_bytes`], and is refused past it; a later one gets there first in its push. Nothing
+    /// but sizes is read, and those not far past the limit. Whether pushes that share a commit must go one by one;
+    /// `pushes`: each push's range of `changes`.
     async fn hold_back<W: SpaceWrite + Send>(
         &self,
         w: &mut W,
@@ -1981,16 +2002,29 @@ impl<S: SyncStore> Server<S> {
             return Ok(false);
         }
         let max = self.config.max_push_stored_bytes;
-        let written = written_first(changes, verdicts);
+        let mut written = written_first(changes, verdicts);
+        // The first change goes whatever it takes, unless that is too much for any.
+        let mut always = 1;
+        let (most, why) = self.change_room();
+        if let Some((i, keys)) = written.first()
+            && !stored.within(w, keys, most).await?
+        {
+            if pushes.len() > 1 {
+                return Ok(true);
+            }
+            refuse_first(&mut verdicts[*i..], why);
+            written = written_first(changes, verdicts);
+            always = 0;
+        }
         let all: Vec<RecordKey> = written.iter().flat_map(|(_, keys)| keys).copied().collect();
-        if written.len() < 2 || stored.within(w, &all, max).await? {
+        if written.len() <= always || stored.within(w, &all, max).await? {
             return Ok(false);
         }
         let mut total = 0_u64;
         let mut over = false;
         for (n, (i, keys)) in written.iter().enumerate() {
             total = keys.iter().map(|k| stored.size(k)).fold(total, u64::saturating_add);
-            if n > 0 && total > max {
+            if n >= always && total > max {
                 over = true;
                 if let Some(push) = pushes.iter().find(|r| r.contains(i)) {
                     let why = format!("one push takes changes to {max} stored bytes of records; send the rest again");
@@ -2016,25 +2050,30 @@ impl<S: SyncStore> Server<S> {
         if !schema.kind_rules(Some(&info.kind)).per_op() {
             return Ok(HashSet::new());
         }
-        let keys: Vec<RecordKey> = changes
+        let created: Vec<Vec<RecordKey>> = changes
             .iter()
             .filter_map(|e| match e {
-                Envelope::Plain(cs) if self.check_ops(&cs.ops).is_ok() => Some(cs.ops.iter()),
+                Envelope::Plain(cs) if self.check_ops(&cs.ops).is_ok() => Some(&cs.ops),
                 _ => None,
             })
-            .flatten()
-            .filter_map(|op| match op {
-                Op::Create { coll, rec, .. } => Some(RecordKey { coll: *coll, rec: *rec }),
-                _ => None,
+            .map(|ops| {
+                let made = ops.iter().filter_map(|op| match op {
+                    Op::Create { coll, rec, .. } => Some(RecordKey { coll: *coll, rec: *rec }),
+                    _ => None,
+                });
+                made.collect::<HashSet<_>>().into_iter().collect()
             })
-            .collect::<HashSet<_>>()
-            .into_iter()
             .collect();
-        if keys.is_empty() {
-            return Ok(HashSet::new());
+        let all: Vec<RecordKey> = created.iter().flatten().copied().collect::<HashSet<_>>().into_iter().collect();
+        // A change that writes more than one may isn't looked at past that: it is refused whatever it creates.
+        let (most, _) = self.change_room();
+        stored.ask(w, &all, most).await?;
+        if !stored.knows(&all) {
+            for keys in &created {
+                stored.ask(w, keys, most).await?;
+            }
         }
-        stored.ask(w, &keys, u64::MAX).await?;
-        Ok(keys.into_iter().filter(|k| stored.holds(k)).collect())
+        Ok(all.into_iter().filter(|k| stored.holds(k)).collect())
     }
 
     /// Decides each change in order; after the first change that must wait, the rest wait too. `existing`: the

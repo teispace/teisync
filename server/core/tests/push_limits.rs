@@ -33,6 +33,7 @@ kind = "kv"
 [collections.pin]
 id = 2
 fields = { note = { tag = 1, type = "ref<note>", strict = true } }
+access = { update = [] }
 "#;
 const NOTE: CollectionId = CollectionId(1);
 const PIN: CollectionId = CollectionId(2);
@@ -315,6 +316,55 @@ async fn a_change_the_store_cant_take_costs_only_itself() {
     let ops = (0..20).map(title).collect();
     let refused = w.server.write_as_server(w.tenant, w.space, ops).await;
     assert!(matches!(refused, Err(CoreError::Store(StoreError::TooLarge(_)))), "{refused:?}");
+    w.close();
+}
+
+/// A change whose records take more than 64 MiB stored is refused for good by their sizes, before one is read, and the
+/// changes around it go. So is such a write of the backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_to_too_many_stored_bytes_is_refused_unread() {
+    let w = World::new(Config::default()).await;
+    let mut d = w.device(0).await;
+    // Eighteen notes of 3.5 MiB, and one that a push can't read: 66.8 MiB.
+    for n in 1..19 {
+        for tag in 2..=5 {
+            w.fill(n, FieldTag(tag)).await;
+        }
+    }
+    w.unreadable(0, 4 << 20).await;
+    let changes = [
+        d.change(vec![title(1)]),
+        d.change((0..19).map(title).collect()),
+        d.change(vec![title(2)]),
+        d.change(vec![title(3)]),
+    ];
+    let (settled, answers) = w.sync(&d, &changes).await;
+    let why = "a change of records that take more than 67108864 bytes stored (write fewer records at a time)";
+    assert!(
+        matches!(&answers[1], PushOutcome::Rejected { kind: ErrorKind::TooLarge, message, retryable: false } if message == why),
+        "{answers:?}"
+    );
+    assert!([0, 2, 3].iter().all(|n| accepted(&answers[*n])), "{answers:?}");
+    assert_eq!((settled, w.titles(1..19).await), (vec![1, 3], 3));
+
+    // A strict ref isn't a write, and a change that writes less is judged as before.
+    let less = [d.change((0..19).map(pin).collect()), d.change((1..19).map(title).collect())];
+    let (_, answers) = w.sync(&d, &less).await;
+    assert!(accepted(&answers[0]), "{answers:?}");
+    let PushOutcome::Rejected { message, .. } = &answers[1] else { panic!("{answers:?}") };
+    assert_eq!(message, "the records written take more than 16777216 bytes in one commit");
+
+    // Creating a record that is there is an update, which nobody may make of a pin, whatever the change before it.
+    let create = |n: usize| Op::Create { coll: NOTE, rec: note(n), fields: vec![] };
+    let creates = [d.change((0..19).map(create).collect()), d.change(vec![pin(3)]), d.change(vec![pin(30)])];
+    let (_, answers) = w.sync(&d, &creates).await;
+    assert!(too_large(&answers[0]), "{answers:?}");
+    for (answer, want) in answers[1..].iter().zip([ErrorKind::Forbidden, ErrorKind::Invalid]) {
+        assert!(matches!(answer, PushOutcome::Rejected { kind, retryable: false, .. } if *kind == want), "{answers:?}");
+    }
+
+    let refused = w.server.write_as_server(w.tenant, w.space, (0..19).map(title).collect()).await;
+    assert!(matches!(&refused, Err(CoreError::Refused(ErrorKind::TooLarge, m)) if m == why), "{refused:?}");
     w.close();
 }
 
