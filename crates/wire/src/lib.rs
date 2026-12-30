@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use prost::Message;
 use teisync_client::{About, Envelope, Incoming, Outgoing, PushOutcome, SnapshotPos, WelcomeFeed};
 use teisync_foundation::{
     AccountId, BucketId, BucketPos, ChangeId, CollectionId, Cursor, DeviceId, ErrorKind, FieldTag, RecordId, Seq,
@@ -21,9 +22,40 @@ use teisync_foundation::{
 };
 use teisync_merge::{Op, Record};
 use teisync_proto::pb::{self, frame::Body};
-use teisync_proto::{PROTO_VERSION, ProtoError};
+use teisync_proto::{MAX_FRAME_BYTES, PROTO_VERSION, ProtoError};
 
 pub use teisync_proto::{decode_frame, encode_frame};
+
+/// How many of `msg`'s records or changes, in order, a device takes in one frame with the rest of `msg`; `None` when it
+/// takes the whole of it. A frame holds [`MAX_FRAME_BYTES`] at most before compression, its first byte included. It makes
+/// the frame to know, so ask only for large ones.
+pub fn fitting(msg: &Incoming) -> Result<Option<usize>, ProtoError> {
+    let frame = ServerCodec::new().encode(msg.clone(), [0; 16])?;
+    let total = frame.encoded_len();
+    if total < MAX_FRAME_BYTES {
+        return Ok(None);
+    }
+    let sizes: Vec<usize> = match &frame.body {
+        Some(Body::Changes(c)) => c.changes.iter().map(item_len).collect(),
+        Some(Body::SnapshotPage(p)) => {
+            p.records.iter().map(item_len).chain(p.kv_changes.iter().map(item_len)).collect()
+        }
+        Some(Body::Window(w)) => w.records.iter().map(item_len).collect(),
+        _ => Vec::new(),
+    };
+    let mut taken = total.saturating_sub(sizes.iter().sum());
+    let fit = |size: &&usize| {
+        taken += **size;
+        taken < MAX_FRAME_BYTES
+    };
+    Ok(Some(sizes.iter().take_while(fit).count()))
+}
+
+/// The bytes one of a repeated field's messages takes: itself, its length, and its field's number (one byte at least).
+fn item_len(item: &impl Message) -> usize {
+    let len = item.encoded_len();
+    1 + prost::length_delimiter_len(len) + len
+}
 
 fn grant_to_pb(g: SpaceGrant, (head, keys): (Seq, Seq)) -> pb::SpaceGrant {
     let mode = match g.mode {

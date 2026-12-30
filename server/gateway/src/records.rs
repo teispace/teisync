@@ -72,7 +72,8 @@ struct ReadQuery {
 struct SearchParams {
     /// What to search for: records holding every word (the last one as a prefix unless `q` ends with a space).
     q: String,
-    /// The most hits: 20 by default, at most 1000.
+    /// The most hits: 20 by default, at most 1000. The best ones that hold 8 MiB of records come, so there may be fewer
+    /// though more match.
     limit: Option<u32>,
 }
 
@@ -173,7 +174,8 @@ async fn read<S: SyncStore, A: Authenticator, B: Bus>(
 /// `POST /v1/spaces/{space}/fetch`: the records a protobuf `teisync.sync.v1.Fetch` names (at most 100), as a protobuf
 /// `SnapshotPage`: each record's whole merge state (`plain`, Trash included), `removed` for those the server doesn't
 /// have or won't show the caller, `snapshot_seq` the space's head before they were read, and in `kv_changes` the
-/// changes holding the chunks of the series they own. A device takes back with it what it let go of for its age (load
+/// changes holding the chunks of the series they own (a record comes with all of them or not at all). At 8 MiB the
+/// answer stops with `has_more`: ask again for the records in neither list. A device takes back with it what it let go of for its age (load
 /// by recency). Refused as a records read is: sync-rule spaces, private spaces. In a private space it takes
 /// `month_buckets` instead (at most 100, each 16 bytes: a month blinded with an epoch's key, as in a sealed header's
 /// months index) and answers with one page of the sealed changes whose months index names one of them, in `changes` in
@@ -240,6 +242,7 @@ async fn fetch<S: SyncStore, A: Authenticator, B: Bus>(
             .collect(),
         removed: got.removed.into_iter().map(|(c, i)| pb::RecordKey { coll: c.0, id: i.as_bytes().to_vec() }).collect(),
         kv_changes: series,
+        has_more: got.more,
         ..pb::SnapshotPage::default()
     };
     ([(axum::http::header::CONTENT_TYPE, "application/x-protobuf")], page.encode_to_vec()).into_response()
@@ -304,7 +307,7 @@ async fn fetch_months<S: SyncStore, A: Authenticator, B: Bus>(
 /// as a prefix unless `q` ends with a space; best first. The caller must be allowed to read the space, and finds
 /// only the records it may read. Never a private space: its records are sealed, and its members' devices search them
 /// on their own. 400 for a collection the server searches nothing of. Read-only credentials and support access may
-/// search.
+/// search. The list may be shorter than `limit` though more records match: it stops at 8 MiB of records, best first.
 #[utoipa::path(
     get,
     path = "/v1/spaces/{space}/search/{collection}",
@@ -356,7 +359,7 @@ struct SearchPage {
     collection: String,
     /// The space's log position it was searched at.
     as_of: u64,
-    /// The hits, best first.
+    /// The hits, best first: at most `limit`, and at most 8 MiB of records (the best always comes).
     hits: Vec<SearchHitShown>,
 }
 

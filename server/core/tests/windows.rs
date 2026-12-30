@@ -39,7 +39,7 @@ async fn refresh_with(
     let n = records.len();
     dev.apply_window(id, space, list_version, &ids, &records).unwrap();
     assert_eq!(dev.window_checksum(id).unwrap(), checksum, "the device holds what the server listed");
-    (n, listed)
+    (n, listed.listed)
 }
 
 async fn refresh(server: &Server<SqliteStore>, session: &Session, dev: &mut Store, id: u64) -> (usize, Vec<u64>) {

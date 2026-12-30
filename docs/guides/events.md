@@ -33,7 +33,7 @@ values = ["task"]
   timestamps), and de-duplicate by event `id`: delivery is at least once. A 2xx takes the whole post; anything else
   is retried with backoff, one space's events always in order. CloudEvents 1.0 is available as a `format`.
 - **Pull feeds** suit a backend that prefers to ask: lease due events (`POST /v1/admin/events/{feed}/lease`), handle
-  them, acknowledge (`…/ack`).
+  them, acknowledge (`…/ack`), and lease again until none comes (large events come fewer at a time than `limit`).
 - **Dead letters** (an event that failed `max_attempts` times) are listed, redelivered or discarded through
   `/v1/admin/events/{feed}`; a receiver that lost events asks for them again with `…/replay` while retention keeps
   them.

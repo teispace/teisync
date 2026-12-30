@@ -967,7 +967,11 @@ impl SyncEngine {
                     self.exact_windows.remove(&id);
                 }
             }
-            Incoming::StreamError { id, message, .. } => store.window_error(id, &message)?,
+            Incoming::StreamError { id, message, .. } => {
+                // An ask with exact fingerprints is answered: the next window that doesn't match is asked for again.
+                self.exact_windows.remove(&id);
+                store.window_error(id, &message)?;
+            }
             Incoming::Rows { id, space, bucket, after, upto, records, removed, reset, more } => {
                 let took = store.apply_rows(id, space, bucket, after, upto, &records, &removed, reset)?;
                 if more || took.is_none() {
