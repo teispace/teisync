@@ -17,6 +17,10 @@
 //! unless the account's own reads hold its share. At the front it gets the bytes as they come back, passed by none of
 //! its size; when too few come back in the time left, it is refused.
 //!
+//! **Slow clients.** What an account holds in answers made and not taken yet holds its next large read up from
+//! [`UNTAKEN_BYTES`] on, long before its share is full: clients that ask and don't read, or slowly, keep the others'
+//! bytes only by the dozen of accounts.
+//!
 //! **Small reads.** The pages a sync connection reads (changes, key events, a snapshot's records) have a line of their
 //! own, and an eighth of the accounts' bytes that larger reads never take: a device catches up while windows and pages of
 //! the read API fill the rest. While a large read waits, small ones keep to that part, so neither holds the other up.
@@ -43,6 +47,10 @@ pub const PAGE_ROOM: u64 = ROOM_PAGES * PAGE_BYTES as u64;
 /// What reading a window reserves: the records of the largest frame a device takes, decoded and encoded. The largest
 /// reservation there is.
 pub const WINDOW_ROOM: u64 = 2 * teisync_proto::MAX_FRAME_BYTES as u64;
+
+/// What an account's large reads hold in answers its clients haven't taken, before its next one waits for them. A read
+/// under way counts as an answer of a page; two pages fit, with what wraps their rows.
+const UNTAKEN_BYTES: u64 = 2 * PAGE_BYTES as u64 + (1 << 20);
 
 /// The node's bytes are split in this many parts; one is the app's backend's.
 const BACKEND_PART: u64 = 4;
@@ -167,6 +175,8 @@ struct Pool {
 #[derive(Default)]
 struct Reading {
     held: u64,
+    /// What of it is, or will be, answers of large reads ([`Holds`]).
+    answers: u64,
     /// In the order they came.
     waiting: VecDeque<Waiting>,
     /// The lines it is in.
@@ -174,9 +184,13 @@ struct Reading {
 }
 
 impl Reading {
-    /// Whether a read of `bytes` that waits behind the first `before` may be next of its size: it fits the reader's
-    /// `share`, together with an earlier one of the other size, so that one keeps its room.
-    fn may(&self, before: usize, bytes: u64, share: u64) -> bool {
+    /// Whether a read of `bytes` that waits behind the first `before` may be next of its `size`: it fits the reader's
+    /// `share`, together with an earlier one of the other size, so that one keeps its room, and a large one's answer goes
+    /// with those not taken yet.
+    fn may(&self, before: usize, size: Size, bytes: u64, share: u64) -> bool {
+        if size == Size::Large && !fits(self.answers, Holds::asked(size, bytes).answer, UNTAKEN_BYTES) {
+            return false;
+        }
         match self.waiting.iter().take(before).find(|w| !w.room.is_closed()) {
             Some(first) => self.held.saturating_add(first.bytes).saturating_add(bytes) <= share,
             None => fits(self.held, bytes, share),
@@ -187,7 +201,27 @@ impl Reading {
     fn next(&self, size: Size, share: u64) -> Option<(usize, u64)> {
         let at = self.waiting.iter().position(|w| w.size == size && !w.room.is_closed())?;
         let bytes = self.waiting.get(at)?.bytes;
-        self.may(at, bytes, share).then_some((at, bytes))
+        self.may(at, size, bytes, share).then_some((at, bytes))
+    }
+}
+
+/// What a read holds: bytes, and what of them is an answer to be taken. Small reads' answers aren't counted.
+#[derive(Clone, Copy, Default)]
+struct Holds {
+    bytes: u64,
+    answer: u64,
+}
+
+impl Holds {
+    /// By a read of at most `bytes` under way.
+    fn asked(size: Size, bytes: u64) -> Self {
+        let answer = (bytes / ROOM_PAGES).min(PAGE_BYTES.into());
+        Self { bytes, answer: if size == Size::Large { answer } else { 0 } }
+    }
+
+    /// By an answer of `bytes`.
+    fn made(size: Size, bytes: u64) -> Self {
+        Self { bytes, answer: if size == Size::Large { bytes } else { 0 } }
     }
 }
 
@@ -240,26 +274,29 @@ impl Pool {
         part && fits(self.held(), bytes, self.bytes)
     }
 
-    /// `by` holds `now` in place of `before` of its bytes.
-    fn change(&mut self, by: ReadBy, size: Size, before: u64, now: u64) {
+    /// `by` holds `now` in place of `before`.
+    fn change(&mut self, by: ReadBy, size: Size, before: Holds, now: Holds) {
         let held = match size {
             Size::Small => &mut self.small,
             Size::Large => &mut self.large,
         };
-        *held = held.saturating_sub(before).saturating_add(now);
+        *held = held.saturating_sub(before.bytes).saturating_add(now.bytes);
         let r = self.readers.entry(by).or_default();
-        r.held = r.held.saturating_sub(before).saturating_add(now);
+        r.held = r.held.saturating_sub(before.bytes).saturating_add(now.bytes);
+        // The backend's exports are taken as slowly as whoever asked for them likes.
+        if matches!(by, ReadBy::Account(..)) {
+            r.answers = r.answers.saturating_sub(before.answer).saturating_add(now.answer);
+        }
     }
 
     /// Takes `bytes` for `by` when nobody waits before it and they fit.
     fn take(&mut self, by: ReadBy, size: Size, bytes: u64) -> bool {
-        let next = self
-            .readers
-            .get(&by)
-            .is_none_or(|r| r.waiting.iter().all(|w| w.size != size) && r.may(r.waiting.len(), bytes, self.share));
+        let next = self.readers.get(&by).is_none_or(|r| {
+            r.waiting.iter().all(|w| w.size != size) && r.may(r.waiting.len(), size, bytes, self.share)
+        });
         let ok = next && self.turns(size).is_empty() && self.has(size, bytes);
         if ok {
-            self.change(by, size, 0, bytes);
+            self.change(by, size, Holds::default(), Holds::asked(size, bytes));
         }
         ok
     }
@@ -309,7 +346,7 @@ impl Pool {
                 out.extend(next.and_then(|(at, _)| r.waiting.remove(at)).map(|w| (by, w)));
             }
             if let Some((_, bytes)) = next {
-                self.change(by, size, 0, bytes);
+                self.change(by, size, Holds::default(), Holds::asked(size, bytes));
             }
             self.turn(by);
         }
@@ -340,7 +377,8 @@ impl Shared {
         };
         for (by, w) in granted {
             // One that gave up meanwhile drops its room here, with the pool unlocked.
-            let _ = w.room.send(ReadRoom { shared: self.clone(), by, size: w.size, bytes: w.bytes });
+            let _ =
+                w.room.send(ReadRoom { shared: self.clone(), by, size: w.size, holds: Holds::asked(w.size, w.bytes) });
         }
         out
     }
@@ -404,7 +442,7 @@ impl ReadBudget {
         if let Some(o) = self.0.observer.get() {
             o.held(pool.name, pool.held());
         }
-        Ok(ReadRoom { shared: self.0.clone(), by, size, bytes })
+        Ok(ReadRoom { shared: self.0.clone(), by, size, holds: Holds::asked(size, bytes) })
     }
 
     /// [`ReadBudget::reserve`] with a wait of its own (an export, which is under way and can't be refused).
@@ -426,10 +464,10 @@ impl ReadBudget {
         }
         let scope = {
             let pool = self.0.pool(by);
-            let own = pool.readers.get(&by).map_or(0, |r| r.held);
+            let fits = pool.readers.get(&by).is_none_or(|r| r.may(0, size, bytes, pool.share));
             match by {
                 ReadBy::Backend => "backend",
-                ReadBy::Account(..) if !fits(own, bytes, pool.share) => "account",
+                ReadBy::Account(..) if !fits => "account",
                 ReadBy::Account(..) => "node",
             }
         };
@@ -461,42 +499,45 @@ pub struct ReadRoom {
     shared: Arc<Shared>,
     by: ReadBy,
     size: Size,
-    bytes: u64,
+    holds: Holds,
 }
 
 impl fmt::Debug for ReadRoom {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReadRoom").field("by", &self.by).field("bytes", &self.bytes).finish_non_exhaustive()
+        f.debug_struct("ReadRoom").field("by", &self.by).field("bytes", &self.holds.bytes).finish_non_exhaustive()
     }
 }
 
 impl ReadRoom {
     /// The bytes it holds.
     pub const fn bytes(&self) -> u64 {
-        self.bytes
+        self.holds.bytes
     }
 
-    /// The read holds `bytes` from now on. Never waits: an answer larger than its reservation (a single record of
-    /// more than a page) counts in full, and other reads wait until it is gone.
+    /// The answer is made: the read holds its `bytes` from now on. Never waits: an answer larger than its reservation (a
+    /// single record of more than a page) counts in full, and other reads wait until it is gone.
     pub fn settle(&mut self, bytes: usize) {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        let before = std::mem::replace(&mut self.bytes, bytes);
-        self.shared.with(self.by, |p| p.change(self.by, self.size, before, bytes));
+        let now = Holds::made(self.size, bytes);
+        let before = std::mem::replace(&mut self.holds, now);
+        self.shared.with(self.by, |p| p.change(self.by, self.size, before, now));
     }
 
-    /// Takes `bytes` of it (all, when it has less) as room of its own: an answer that goes out in parts.
+    /// Takes `bytes` of an answer made ([`ReadRoom::settle`]), or all when it has less, as room of its own: it goes out in
+    /// parts.
     #[must_use]
     pub fn split(&mut self, bytes: usize) -> Self {
-        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX).min(self.bytes);
-        self.bytes -= bytes;
-        Self { shared: self.shared.clone(), by: self.by, size: self.size, bytes }
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX).min(self.holds.bytes);
+        let part = Holds { bytes, answer: bytes.min(self.holds.answer) };
+        self.holds = Holds { bytes: self.holds.bytes - bytes, answer: self.holds.answer - part.answer };
+        Self { shared: self.shared.clone(), by: self.by, size: self.size, holds: part }
     }
 }
 
 impl Drop for ReadRoom {
     fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.shared.with(self.by, |p| p.change(self.by, self.size, self.bytes, 0));
+        if self.holds.bytes > 0 {
+            self.shared.with(self.by, |p| p.change(self.by, self.size, self.holds, Holds::default()));
         }
     }
 }
@@ -762,6 +803,75 @@ mod tests {
         drop(next.await.unwrap().unwrap());
         assert_eq!(b.held(), 0);
         assert!(b.0.pool(account(1)).readers.is_empty(), "nothing is kept of an account that reads nothing");
+    }
+
+    /// Answers nobody takes hold up their account's next large read, long before they fill its share: not its small ones,
+    /// nor another account's reads. The next goes once one of them is taken.
+    #[tokio::test(start_paused = true)]
+    async fn answers_nobody_takes_hold_up_their_account() {
+        let b = budget_of(512, 64, 1000, 3);
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let mut room = b.reserve(account(1), PAGE_ROOM).await.unwrap();
+            room.settle(8 << 20);
+            answers.push(room);
+        }
+        assert!(b.reserve_now(account(1), PAGE_ROOM).is_none());
+        let full = b.reserve(account(1), PAGE_ROOM).await.unwrap_err();
+        assert_eq!(full.scope, "account");
+        let small = b.reserve(account(1), 3 * MIB).await.unwrap();
+        let other = b.reserve(account(2), WINDOW_ROOM).await.unwrap();
+        assert_eq!(b.held(), (16 + 3 + 32) * MIB);
+
+        // An answer of a few bytes counts for no more.
+        let next = tokio::spawn({
+            let b = b.clone();
+            async move { b.reserve(account(1), WINDOW_ROOM).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!next.is_finished());
+        drop(answers.pop());
+        let mut next = next.await.unwrap();
+        next.settle(1000);
+        drop(b.reserve_now(account(1), PAGE_ROOM).unwrap_or_else(|| panic!("two answers fit")));
+        // One larger than all of that goes, too.
+        drop((answers, next, small, other));
+        let mut huge = b.reserve(account(1), PAGE_ROOM).await.unwrap();
+        huge.settle(40 << 20);
+        assert_eq!(b.held(), 40 * MIB);
+        assert!(b.reserve_now(account(1), PAGE_ROOM).is_none());
+        assert!(b.reserve_now(account(1), 3 * MIB).is_some(), "a small one doesn't wait for it");
+        drop(huge);
+        assert_eq!(b.held(), 0);
+        assert!(b.0.pool(account(1)).readers.is_empty());
+    }
+
+    /// The app's backend isn't held up by its exports, however slowly they are taken.
+    #[tokio::test(start_paused = true)]
+    async fn slow_exports_do_not_hold_up_the_backend() {
+        let b = budget_of(512, 64, 10, 3);
+        let mut answers = Vec::new();
+        for _ in 0..12 {
+            let mut room = b.reserve(ReadBy::Backend, PAGE_ROOM).await.unwrap();
+            room.settle(8 << 20);
+            answers.push(room);
+        }
+        assert_eq!(b.held(), 96 * MIB);
+    }
+
+    /// Nineteen accounts that take none of their answers leave the twentieth room for any read.
+    #[tokio::test(start_paused = true)]
+    async fn a_few_accounts_cannot_fill_the_node_with_answers() {
+        let b = budget_of(512, 64, 10, 3);
+        let mut answers = Vec::new();
+        for n in 1..=19 {
+            while let Ok(mut room) = b.reserve(account(n), PAGE_ROOM).await {
+                room.settle(8 << 20);
+                answers.push(room);
+            }
+        }
+        assert_eq!(b.held(), 19 * 16 * MIB);
+        assert!(b.reserve_now(account(20), WINDOW_ROOM).is_some());
     }
 
     #[tokio::test(start_paused = true)]

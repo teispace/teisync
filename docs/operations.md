@@ -462,8 +462,9 @@ devices do on their own.
   only the node's, for accounts with very many devices starting at once. An eighth of the accounts' memory is only for
   the pages devices pull, so they catch up while the HTTP API's reads fill the rest.
 - **Slow clients.** The answer of a read over HTTP has 60 s to go out for each started 8 MiB; then its connection
-  closes. File downloads and exports have no such time. A client of your own that reads large answers over a slow link
-  should ask for smaller pages.
+  closes. File downloads and exports have no such time. An account whose clients haven't taken 17 MiB of its answers
+  waits with its next large read. A client of your own that reads large answers over a slow link should ask for smaller
+  pages, one or two at a time.
 - **Watching.** `teisync_read_reserved_bytes{pool}` is what is held now; `teisync_read_wait_seconds` counts the reads
   that had to wait. `teisync_read_refused_total{scope="account"}` rising is usually one client that asks for much and
   doesn't read it; `scope="node"` means the node needs more memory for reads, or more nodes; `scope="backend"` that

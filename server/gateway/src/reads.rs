@@ -105,9 +105,7 @@ impl<R> AsRef<[u8]> for Held<R> {
 /// ([`send_deadline`]).
 pub fn answer(content_type: &'static str, bytes: Vec<u8>, mut room: ReadRoom) -> Response {
     let (length, timed) = (bytes.len(), Timed::new(bytes.len()));
-    if bytes.len() as u64 > room.bytes() {
-        room.settle(bytes.len());
-    }
+    room.settle(bytes.len());
     let mut slice = |bytes: Vec<u8>| {
         let room = room.split(bytes.len());
         Held::frozen(bytes, (room, timed.by.clone()))
