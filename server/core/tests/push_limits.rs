@@ -335,7 +335,8 @@ async fn a_change_to_too_many_stored_bytes_is_refused_unread() {
     let changes = [
         d.change(vec![title(1)]),
         d.change((0..19).map(title).collect()),
-        d.change(vec![title(2)]),
+        // More than a push takes: it doesn't go in the one that refused the change before it.
+        d.change(vec![title(2), title(4), title(5)]),
         d.change(vec![title(3)]),
     ];
     let (settled, answers) = w.sync(&d, &changes).await;
@@ -345,7 +346,7 @@ async fn a_change_to_too_many_stored_bytes_is_refused_unread() {
         "{answers:?}"
     );
     assert!([0, 2, 3].iter().all(|n| accepted(&answers[*n])), "{answers:?}");
-    assert_eq!((settled, w.titles(1..19).await), (vec![1, 3], 3));
+    assert_eq!((settled, w.titles(1..19).await), (vec![1, 1, 1, 1], 5));
 
     // A strict ref isn't a write, and a change that writes less is judged as before.
     let less = [d.change((0..19).map(pin).collect()), d.change((1..19).map(title).collect())];
@@ -491,6 +492,16 @@ async fn a_strict_ref_leaves_its_target_unread() {
     let ok: Vec<bool> = answers.iter().map(accepted).collect();
     assert_eq!(ok, [true, true, true, false, false, false, true, false], "{answers:?}");
     assert!(answers.iter().all(|o| accepted(o) || missing(o)), "{answers:?}");
+
+    // A target the push writes too is read: a restore made before the delete doesn't bring the note back.
+    w.fill(10, FieldTag(2)).await;
+    w.server.write_as_server(w.tenant, w.space, vec![Op::Delete { coll: NOTE, rec: note(10) }]).await.unwrap();
+    let mut restore = d.change(vec![Op::Restore { coll: NOTE, rec: note(10) }]);
+    let Envelope::Plain(cs) = &mut restore else { panic!() };
+    cs.hlc = Hlc::new(1, 0);
+    let changes = [restore, d.change(vec![pin(10)])];
+    let answers = w.push(&d, &changes).await;
+    assert!(accepted(&answers[0]) && missing(&answers[1]), "{answers:?}");
     w.close();
 }
 

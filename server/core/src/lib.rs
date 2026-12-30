@@ -64,7 +64,7 @@ mod switches;
 mod trash;
 use trash::TrashGate;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use group::Waiting;
@@ -2074,10 +2074,10 @@ impl<S: SyncStore> Server<S> {
                     Op::Create { coll, rec, .. } => Some(RecordKey { coll: *coll, rec: *rec }),
                     _ => None,
                 });
-                made.collect::<HashSet<_>>().into_iter().collect()
+                made.collect::<BTreeSet<_>>().into_iter().collect()
             })
             .collect();
-        let all: Vec<RecordKey> = created.iter().flatten().copied().collect::<HashSet<_>>().into_iter().collect();
+        let all: Vec<RecordKey> = created.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
         // A change that writes more than one may isn't looked at past that: it is refused whatever it creates.
         let (most, _) = self.change_room();
         stored.ask(w, &all, most).await?;
