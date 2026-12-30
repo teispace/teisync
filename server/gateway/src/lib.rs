@@ -227,6 +227,19 @@ impl FailedReads {
     }
 }
 
+impl LiveRules {
+    /// Keeps an ask that failed, to try it again after a pause; `false` when it failed too often.
+    fn ask_again(
+        &mut self,
+        id: u64,
+        (stream, params): (String, BTreeMap<String, Value>),
+        positions: Vec<(SpaceId, BucketId, BucketPos)>,
+    ) -> bool {
+        self.0.entry(id).or_insert_with(|| LiveRule::new(stream, params)).ask = Some(positions);
+        self.2.failed((id, None), Instant::now())
+    }
+}
+
 /// One sync-rule subscription: its stream and parameters, how far the device has been sent each bucket, and the
 /// task following each bucket's topic.
 struct LiveRule {
@@ -234,6 +247,15 @@ struct LiveRule {
     params: BTreeMap<String, Value>,
     positions: Vec<(SpaceId, BucketId, BucketPos)>,
     follows: HashMap<(SpaceId, BucketId), JoinHandle<()>>,
+    /// The positions the device last asked from, while that ask failed and is to be tried again.
+    ask: Option<Vec<(SpaceId, BucketId, BucketPos)>>,
+}
+
+impl LiveRule {
+    /// One the device was sent nothing of yet.
+    fn new(stream: String, params: BTreeMap<String, Value>) -> Self {
+        Self { stream, params, positions: Vec::new(), follows: HashMap::new(), ask: None }
+    }
 }
 
 impl Drop for LiveRule {
@@ -1342,14 +1364,18 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             match ruled {
                 Ok(Some(answer)) => {
                     metrics().request(op, true, start.elapsed());
-                    let live = LiveRule { stream, params, positions: Vec::new(), follows: HashMap::new() };
-                    subs.rules.0.entry(id).or_insert(live);
+                    subs.rules.0.entry(id).or_insert_with(|| LiveRule::new(stream, params));
                     return self.took_rules(conn, session, subs.rules, subs.rule_tx, id, answer, true).await;
                 }
                 Ok(None) => {}
                 Err(e) => {
                     metrics().request(op, false, start.elapsed());
                     log_failure(op, &e);
+                    // The device asks once: what may work later is tried again here.
+                    if e.kind().is_retryable() {
+                        return subs.rules.ask_again(id, (stream, params), positions)
+                            || conn.close("error", ErrorKind::Retry, "the server is busy").await;
+                    }
                     return conn.send(vec![Incoming::StreamError { id, kind: e.kind(), message: e.to_string() }]).await;
                 }
             }
@@ -1565,7 +1591,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             rules.2.0.remove(&(id, only));
             return true;
         };
-        let (stream, params, positions) = (live.stream.clone(), live.params.clone(), live.positions.clone());
+        // All of it is read from where the device last asked, if that ask waits for its answer.
+        let from = live.ask.as_ref().filter(|_| only.is_none()).unwrap_or(&live.positions);
+        let (stream, params, positions) = (live.stream.clone(), live.params.clone(), from.clone());
         let read = self.server.subscribe_rules(session, id, &stream, &params, &positions, only).await;
         if read.is_ok() {
             rules.2.0.remove(&(id, only));
@@ -1624,6 +1652,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         let Some(live) = rules.0.get_mut(&id) else { return conn.send(answer.msgs).await };
         if whole {
+            live.ask = None;
+            rules.2.0.remove(&(id, None));
             let now: HashSet<(SpaceId, BucketId)> = answer.positions.iter().map(|(s, b, _)| (*s, *b)).collect();
             live.follows.retain(|k, h| {
                 let keep = now.contains(k);
