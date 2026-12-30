@@ -255,7 +255,7 @@ pub(crate) struct Keys {
     /// Passes the background task made (for tests: an idle client makes none).
     passes: AtomicU64,
     /// The time (Unix milliseconds) the last pass looked at the MLS groups with: a turn of this device that came while
-    /// the pass ran still counts as ahead ([`Keys::box_wait`]).
+    /// the pass ran still counts as ahead ([`Keys::turn_wait`]). The time the pass began, when it failed before that.
     #[cfg(feature = "mls")]
     mls_looked: AtomicU64,
     /// Counts key events this device received (see [`Keys::caught_up`]).
@@ -823,12 +823,15 @@ impl Keys {
                 let Some(k) = keys.upgrade() else { return };
                 if k.on.load(Ordering::Relaxed) {
                     k.passes.fetch_add(1, Ordering::Relaxed);
+                    let started = std::time::Instant::now();
+                    #[cfg(feature = "mls")]
+                    k.mls_looked.store(k.clock.now_ms(), Ordering::Relaxed);
                     if k.announce().await.is_ok() {
                         failures = 0;
                         Some(k.box_wait())
                     } else {
                         failures = failures.saturating_add(1);
-                        Some(retry_after(failures))
+                        Some(k.failed_wait(failures, started))
                     }
                 } else {
                     // Stopped: nothing to do until it starts again (which wakes the task).
@@ -863,16 +866,32 @@ impl Keys {
     /// How long to sleep after a pass that went well: until a box key this device waits for is due, or its turn to take
     /// a revoked device out of an MLS group, else [`IDLE`].
     fn box_wait(&self) -> Duration {
-        #[cfg(feature = "mls")]
-        let turn = self.ring.mls_turn_in(self.mls_looked.load(Ordering::Relaxed)).map(Duration::from_millis);
-        #[cfg(not(feature = "mls"))]
-        let turn: Option<Duration> = None;
-        let idle = turn.map_or(IDLE, |t| t.clamp(Duration::from_millis(100), IDLE));
+        let idle = self.turn_wait();
         if !self.ring.wants_box() {
             return idle;
         }
         let at = self.box_retry.lock().unwrap_or_else(PoisonError::into_inner).0;
         at.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(100), idle)
+    }
+
+    /// How long until this device's turn to take a revoked device out of an MLS group, as the last pass saw it, else
+    /// [`IDLE`].
+    fn turn_wait(&self) -> Duration {
+        #[cfg(feature = "mls")]
+        let turn = self.ring.mls_turn_in(self.mls_looked.load(Ordering::Relaxed)).map(Duration::from_millis);
+        #[cfg(not(feature = "mls"))]
+        let turn: Option<Duration> = None;
+        turn.map_or(IDLE, |t| t.clamp(Duration::from_millis(100), IDLE))
+    }
+
+    /// How long to sleep after a pass that failed, the last of `failures` in a row, begun at `started`: its back-off,
+    /// or less when a timer is due before ([`Keys::box_wait`]), so one space's trouble doesn't hold up the others. Not
+    /// for a timer this pass was to serve and failed before: it is due still, and the task would spin.
+    fn failed_wait(&self, failures: u32, started: std::time::Instant) -> Duration {
+        let unserved =
+            self.ring.wants_box() && self.box_retry.lock().unwrap_or_else(PoisonError::into_inner).0 <= started;
+        let timers = if unserved { self.turn_wait() } else { self.box_wait() };
+        retry_after(failures).min(timers)
     }
 
     async fn announce(&self) -> Result<(), Error> {
@@ -1681,9 +1700,13 @@ mod tests {
 
     /// Keys on a fresh device whose server doesn't answer, and their wake-up.
     fn offline_keys() -> (Arc<Keys>, Arc<Notify>) {
+        offline_keys_of(Arc::new(AccountKeys::generate().unwrap()))
+    }
+
+    fn offline_keys_of(account: Arc<AccountKeys>) -> (Arc<Keys>, Arc<Notify>) {
         let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
         let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
-        let ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap());
+        let ring = Arc::new(StoreKeyring::open(&mut store, account).unwrap());
         let (cmds, _rx) = mpsc::unbounded_channel();
         let changed = Arc::new(Notify::new());
         let keys = Keys::new(KeysParts {
@@ -1894,7 +1917,6 @@ mod tests {
     }
 
     /// Gives a keyring the next events of `space`'s key log.
-    #[cfg(feature = "mls")]
     fn take(ring: &StoreKeyring, store: &mut Store, space: SpaceId, events: &[Vec<u8>]) {
         let at = ring.key_cursor(space).map_or(0, |s| s.0);
         for (i, e) in events.iter().enumerate() {
@@ -2018,6 +2040,44 @@ mod tests {
         assert!(woken(changed.clone()).await);
         keys.mls().await.unwrap();
         assert!(!woken(changed).await, "once");
+    }
+
+    /// While passes fail, a box key's timer that comes before the back-off's end still wakes the task; one the pass
+    /// failed to serve doesn't make it spin.
+    #[tokio::test]
+    async fn a_failing_pass_doesnt_hold_up_the_timers() {
+        let account = Arc::new(AccountKeys::generate().unwrap());
+        let (keys, changed) = offline_keys_of(account.clone());
+        // Another device of the account moved it to a new box key.
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+        let other = StoreKeyring::open(&mut store, account).unwrap();
+        let space = SpaceId::new_v7(1);
+        let create = other.create_events(space, 1).unwrap();
+        take(&other, &mut store, space, &create);
+        other.rotate_box(&mut store, &[]).unwrap();
+        let rekey = other.rekey_events(space).unwrap().unwrap();
+        take(&keys.ring, &mut keys.store.lock().unwrap(), space, &[create, rekey].concat());
+        assert!(keys.ring.wants_box());
+
+        let due = |at| keys.box_retry.lock().unwrap().0 = at;
+        let now = std::time::Instant::now();
+        due(now + Duration::from_secs(8));
+        assert_eq!(keys.failed_wait(1, now), RETRY, "the back-off ends first");
+        let wait = keys.failed_wait(5, now);
+        assert!(wait <= Duration::from_secs(8) && wait > Duration::from_secs(4), "{wait:?}");
+        due(now);
+        assert_eq!(keys.failed_wait(5, now), retry_after(5), "due already when the pass began");
+
+        // The server doesn't answer: one pass now, one when the box key is due, then the back-off.
+        due(std::time::Instant::now() + Duration::from_millis(400));
+        keys.on.store(true, Ordering::Relaxed);
+        let (_status_tx, status) = watch::channel(SyncStatus::Live);
+        tokio::spawn(Keys::run(Arc::downgrade(&keys), changed, status));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(keys.passes.load(Ordering::Relaxed), 1);
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!(keys.passes.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test(start_paused = true)]
