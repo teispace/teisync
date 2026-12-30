@@ -4,7 +4,9 @@
 //! An event feed of the server's own, `teisync.ledger` (a pull feed defined like a configuration's), takes every
 //! `record.deleted`, `member.changed`, `space.deleted`, `device.revoked` and `account.erased` event in the transaction
 //! of the write that makes it. A worker on each node leases them and writes them, a batch per object, to the file
-//! store under `ledger/<epoch>/`, then acknowledges them. So the ledger lives in the file store (S3 or the local
+//! store under `ledger/<epoch>/`, then acknowledges them. The events of an object the store refuses go one to an object,
+//! so one event that is always refused holds back only the later ones of its own space; it is tried again until it is
+//! written. So the ledger lives in the file store (S3 or the local
 //! disk), which a database restore doesn't roll back.
 //!
 //! At start, after a restore the ledger wasn't replayed for ([`SyncStore::restore_state`]), the server reads the
@@ -52,6 +54,9 @@ const BATCH: u32 = 500;
 /// events waiting this long.
 const LEASE_MS: i64 = 15_000;
 
+/// The longest an event refused on its own waits before it is tried again.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
 /// The kinds the ledger keeps.
 const KINDS: [&str; 5] = ["record.deleted", "member.changed", "space.deleted", "device.revoked", "account.erased"];
 
@@ -90,8 +95,9 @@ fn hex(b: &[u8]) -> String {
 /// Starts the worker that writes the ledger feed's events to the file store.
 pub(crate) fn start<S: SyncStore>(store: Arc<S>, objects: Arc<dyn Objects>, clock: Arc<dyn Clock>) {
     tokio::spawn(async move {
+        let mut alone = 0;
         loop {
-            match drain_all(&*store, &*objects, &*clock).await {
+            match drain_all(&*store, &*objects, &*clock, &mut alone).await {
                 Ok(()) => tokio::time::sleep(Duration::from_secs(2)).await,
                 Err(e) => {
                     warn!(error = %e, "the deletion ledger couldn't be written; trying again");
@@ -104,21 +110,31 @@ pub(crate) fn start<S: SyncStore>(store: Arc<S>, objects: Arc<dyn Objects>, cloc
 
 /// Writes the ledger feed's due events to the file store, a batch at a time, until none is left. (A batch of large events
 /// is short of [`BATCH`] though more wait.)
-async fn drain_all<S: SyncStore>(store: &S, objects: &dyn Objects, clock: &dyn Clock) -> Result<(), BoxError> {
-    while drain(store, objects, clock).await? > 0 {}
-    Ok(())
-}
-
-/// Writes one batch of the ledger feed's events to the file store and acknowledges them; returns how many.
-pub(crate) async fn drain<S: SyncStore>(
+async fn drain_all<S: SyncStore>(
     store: &S,
     objects: &dyn Objects,
     clock: &dyn Clock,
+    alone: &mut usize,
+) -> Result<(), BoxError> {
+    while drain(store, objects, clock, alone).await? > 0 {}
+    Ok(())
+}
+
+/// Writes one batch of the ledger feed's events to the file store and acknowledges them; returns how many. `alone` is how
+/// many events go one to an object before the next batch: as many as the last refused batch held.
+async fn drain<S: SyncStore>(
+    store: &S,
+    objects: &dyn Objects,
+    clock: &dyn Clock,
+    alone: &mut usize,
 ) -> Result<usize, BoxError> {
     let feed = FeedId(FEED.to_owned());
     let now = i64::try_from(clock.now_ms()).unwrap_or(i64::MAX);
-    let leased = store.outbox_lease(&feed, now, LEASE_MS, BATCH).await?;
-    let Some(first) = leased.first() else { return Ok(0) };
+    let leased = store.outbox_lease(&feed, now, LEASE_MS, if *alone > 0 { 1 } else { BATCH }).await?;
+    let Some(first) = leased.first() else {
+        *alone = 0;
+        return Ok(0);
+    };
     let epoch = hex(&store.backend_epoch().await?.0);
     let mut body = Vec::new();
     for e in &leased {
@@ -133,8 +149,20 @@ pub(crate) async fn drain<S: SyncStore>(
     }
     // Named by when and where it starts: a batch written again after a lost acknowledgement replaces itself.
     let key = format!("{PREFIX}/{epoch}/{:013}-{:020}.jsonl", first.created_ms.max(0), first.pos.0);
-    objects.put(&key, body).await?;
     let positions: Vec<OutboxPos> = leased.iter().map(|e| e.pos).collect();
+    if let Err(e) = objects.put(&key, body).await {
+        let mut retry_ms = now;
+        if leased.len() > 1 {
+            *alone = leased.len();
+        } else {
+            *alone = alone.saturating_sub(1);
+            let wait = crate::events::backoff(first.attempts, MAX_BACKOFF);
+            retry_ms = now.saturating_add(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX));
+        }
+        store.outbox_fail(&feed, &positions, Some(retry_ms), &e, now).await?;
+        return Err(e.into());
+    }
+    *alone = alone.saturating_sub(leased.len());
     store.outbox_ack(&feed, &positions, now).await?;
     Ok(leased.len())
 }
@@ -476,6 +504,7 @@ mod tests {
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use teisync_blobstore::ObjectStream;
     use teisync_foundation::SystemClock;
@@ -484,9 +513,9 @@ mod tests {
 
     use super::*;
 
-    /// The lines of each object put.
+    /// The lines of each object put, and what an object it always refuses holds.
     #[derive(Default)]
-    struct Puts(Mutex<Vec<usize>>);
+    struct Puts(Mutex<Vec<usize>>, Option<&'static str>);
 
     type Answer<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
@@ -495,6 +524,10 @@ mod tests {
             Box::pin(async { Ok(0) })
         }
         fn put<'a>(&'a self, _: &'a str, bytes: Vec<u8>) -> Answer<'a, ()> {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if self.1.is_some_and(|bad| text.contains(bad)) {
+                return Box::pin(async { Err("refused".to_owned()) });
+            }
             self.0.lock().unwrap().push(bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count());
             Box::pin(async { Ok(()) })
         }
@@ -510,13 +543,75 @@ mod tests {
     /// counts every one the restored database has.
     #[tokio::test]
     async fn large_events_are_all_written_and_all_found_after_a_restore() {
+        let (store, path) = outbox().await;
+        space_with(&store, &vec!["x".repeat(1 << 20); 20]).await;
+
+        store.new_epoch(2).await.unwrap();
+        assert_eq!(due(&store).await.unwrap().unwrap().kept.len(), 20);
+
+        let puts = Puts::default();
+        drain_all(&store, &puts, &SystemClock, &mut 0).await.unwrap();
+        let puts = puts.0.into_inner().unwrap();
+        assert_eq!((puts.iter().sum::<usize>(), puts.len()), (20, 3), "{puts:?}");
+        close(store, &path);
+    }
+
+    /// An event the store always refuses holds back its own space's later events, and no other's; it is tried again, and
+    /// written once the store takes it.
+    #[tokio::test]
+    async fn an_event_the_store_refuses_holds_back_only_its_space() {
+        let (store, path) = outbox().await;
+        for n in 0..20 {
+            let id = if n == 7 { "bad".to_owned() } else { format!("good {n}") };
+            space_with(&store, &[id, "after".to_owned()]).await;
+        }
+        let clock = Later(AtomicU64::new(1_000));
+        let mut puts = Puts(Mutex::default(), Some("bad"));
+        let mut alone = 0;
+        let mut failed = 0;
+        // The worker's rounds, one every few seconds.
+        for _ in 0..10 {
+            failed += usize::from(drain_all(&store, &puts, &clock, &mut alone).await.is_err());
+            clock.0.fetch_add(5_000, Ordering::Relaxed);
+        }
+        assert!(failed >= 2, "the batch, then the event");
+        assert_eq!(puts.0.lock().unwrap().iter().sum::<usize>(), 38);
+        let feed = FeedId(FEED.to_owned());
+        let left = store.outbox_read(&feed, OutboxState::Pending, OutboxPos::ZERO, 100).await.unwrap();
+        assert_eq!(left.len(), 2);
+
+        puts.1 = None;
+        clock.0.fetch_add(60_000, Ordering::Relaxed);
+        drain_all(&store, &puts, &clock, &mut alone).await.unwrap();
+        assert_eq!(puts.0.lock().unwrap().iter().sum::<usize>(), 40);
+        close(store, &path);
+    }
+
+    struct Later(AtomicU64);
+
+    impl Clock for Later {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    /// A database with the ledger's feed.
+    async fn outbox() -> (SqliteStore, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!("teisync-ledger-{}.db", uuid::Uuid::new_v4()));
         let store = SqliteStore::open(&path).await.unwrap();
         store.migrate().await.unwrap();
-        let feed = FeedId(FEED.to_owned());
-        store.feed_put(&feed, "{}", 1).await.unwrap();
-        let payload = serde_json::to_vec(&serde_json::json!({ "id": "x".repeat(1 << 20) })).unwrap();
-        let event = || NewOutboxEvent { feed: feed.clone(), entry: None, at_ms: 1, payload: payload.clone() };
+        store.feed_put(&FeedId(FEED.to_owned()), "{}", 1).await.unwrap();
+        (store, path)
+    }
+
+    /// A space whose creation made events with these ids.
+    async fn space_with(store: &SqliteStore, ids: &[String]) {
+        let event = |id: &String| NewOutboxEvent {
+            feed: FeedId(FEED.to_owned()),
+            entry: None,
+            at_ms: 1,
+            payload: serde_json::to_vec(&serde_json::json!({ "id": id })).unwrap(),
+        };
         let space = NewSpace {
             account: None,
             capped: false,
@@ -527,18 +622,13 @@ mod tests {
             created_ms: 1,
             members: vec![],
         };
-        store.create_space_with(TenantId::new_random(), space, (0..20).map(|_| event()).collect()).await.unwrap();
+        store.create_space_with(TenantId::new_random(), space, ids.iter().map(event).collect()).await.unwrap();
+    }
 
-        store.new_epoch(2).await.unwrap();
-        assert_eq!(due(&store).await.unwrap().unwrap().kept.len(), 20);
-
-        let puts = Puts::default();
-        drain_all(&store, &puts, &SystemClock).await.unwrap();
-        let puts = puts.0.into_inner().unwrap();
-        assert_eq!((puts.iter().sum::<usize>(), puts.len()), (20, 3), "{puts:?}");
+    fn close(store: SqliteStore, path: &std::path::Path) {
         drop(store);
         for suffix in ["", "-wal", "-shm"] {
-            let mut p = path.clone().into_os_string();
+            let mut p = path.as_os_str().to_owned();
             p.push(suffix);
             let _ = std::fs::remove_file(p);
         }
