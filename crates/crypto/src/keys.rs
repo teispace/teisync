@@ -522,8 +522,9 @@ impl EpochKey {
 
     /// The bucket of a calendar month (months since January 1970) for a sealed header's months index (load by
     /// recency, design §6.3, §7.2): HMAC(blind subkey, "teisync/v1/month" ‖ month (4, BE)), 16 bytes. Stable within an
-    /// epoch, so the server groups a month's changes without learning which month a bucket is; a member asks for a
-    /// month's buckets under every epoch it holds.
+    /// epoch, so the server can group a month's changes. The bucket doesn't reveal the month without the key, but the
+    /// server can often infer it from the times of the changes under it (design §6.3). A member asks for a month's
+    /// buckets under every epoch it holds.
     pub fn blind_month(&self, month: u32) -> [u8; 16] {
         let mut msg = Vec::with_capacity(20);
         msg.extend_from_slice(b"teisync/v1/month");

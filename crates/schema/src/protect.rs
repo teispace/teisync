@@ -135,7 +135,8 @@ pub struct CollectionPrivacy {
     pub subject: Option<String>,
     /// What a private space shows the server of its records as a whole: `blinded_created_month` when it loads by
     /// recency (design §6.3, §7.2), a keyed hash per epoch of the month each record a sealed change touches was made
-    /// in: which changes share a month, not which month.
+    /// in. It shows which changes share a month; the hash doesn't reveal the month, but the server can often infer it
+    /// from the times of those changes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exposed: Option<&'static str>,
     /// Its fields, by tag.

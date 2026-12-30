@@ -472,7 +472,7 @@ fn sealed_changes_of_recent_records_show_their_months_and_must_not_lie() {
     cs.ops = vec![at(march), at(may), at(derived)];
     let keys = keyring(space, cs.device_id);
     let sealed = seal(cs.clone(), &keys, &schema).unwrap();
-    // The server sees the months the records were made in, blinded for the epoch: never the months themselves.
+    // The server sees the months the records were made in, blinded for the epoch: the header never holds a plain month.
     let epoch = keys.current(space).unwrap();
     let blind = |ms: &[u32]| ms.iter().map(|m| epoch.blind_month(*m)).collect::<BTreeSet<[u8; 16]>>();
     let months = blind(&[54 * 12 + 2, 54 * 12 + 4]);

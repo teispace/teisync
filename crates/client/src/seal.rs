@@ -382,7 +382,8 @@ pub fn seal(cs: ChangeSet, keys: &dyn Keyring, schema: &Schema) -> Result<Envelo
                     .map(|(coll, k)| (teisync_proto::EXT_KV, teisync_proto::kv_ext(coll, key.blind_kv(coll.0, k)))),
             )
             // The server hands an old record's changes back by the month it was made in (load by recency, §6.3),
-            // blinded for this epoch: it groups them without learning the month.
+            // blinded for this epoch. The bucket doesn't say the month, but the times beside it often let the server
+            // infer it (§6.3).
             .chain(
                 teisync_proto::months_ext(
                     &teisync_store::recent_months(schema, &cs.ops).into_iter().map(|m| key.blind_month(m)).collect(),

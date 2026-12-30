@@ -241,8 +241,8 @@ async fn old_rides_of_a_private_space_come_back_from_their_month() {
     let ask = |month_buckets: Vec<Vec<u8>>, limit: u32, page_token: Vec<u8>| {
         pb::Fetch { month_buckets, limit, page_token, ..pb::Fetch::default() }.encode_to_vec()
     };
-    // The server holds each change under opaque 16-byte buckets, never the month: here, one bucket for this month's
-    // changes (all sealed in the space's first epoch).
+    // The server holds each change under opaque 16-byte buckets, no month in the clear: here, one bucket for this
+    // month's changes (all sealed in the space's first epoch).
     let db = rusqlite::Connection::open(server.dir.join("data.db")).unwrap();
     let mut st = db.prepare("SELECT DISTINCT month, typeof(month) FROM change_months WHERE space_id = ?1").unwrap();
     let stored: Vec<(Vec<u8>, String)> = st

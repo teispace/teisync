@@ -305,7 +305,8 @@ message KvIndexMsg {
 
 // The months the records a change touches were made in, blinded (design §6.3, §7.2): a sealed change that touches a
 // record of a collection loading by recency carries it in its header's ext slot (key 4), so the server can hand back
-// the changes of an old record's month without reading them or learning the month. Members check it against the body
+// the changes of an old record's month without reading them. A bucket doesn't reveal its month without the epoch's key,
+// but the server can often infer it from the times of the changes under it. Members check the index against the body
 // when they open the change.
 message MonthsIndexMsg {
   // For each calendar month (months since January 1970, UTC) of the UUIDv7 ids of the records of collections loading

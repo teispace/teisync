@@ -133,6 +133,11 @@ The server and anyone with its database learn:
     the same collection);
   - the padded size class;
   - the series index (which parent ids have series and how many chunks, §7.2);
+  - the months index of a change that touches a collection loading by recency (§6.3): a keyed hash, per epoch, of each
+    month the records it touches were made in. It groups the changes of records made in the same month. The hash
+    doesn't reveal the month, but the server can often infer it from the changes' HLC and arrival times (a record is
+    usually created in the month its id says) or from a parent id in a series index, and so roughly which creation
+    months later changes touch;
   - a franking slot when the space kind franks;
   - any `exposed` fields the schema exposes on purpose.
 - **Files:** chunk counts and padded sizes, and when they are fetched.
@@ -150,7 +155,8 @@ The server and anyone with its database learn:
   are sealed under the link's live key, which also lives only in the fragment.
 - **Traffic:** IP addresses and timing, as any server does.
 
-It does not learn record ids, values, mutation names, file contents or names, collection names, or any key.
+It does not learn record ids (except the parents a series index names), values, mutation names, file contents or names,
+collection names, or any key.
 
 ## 6. Threats and mitigations, by area
 

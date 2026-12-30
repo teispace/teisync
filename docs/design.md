@@ -687,18 +687,25 @@ since the server opens old values by it.
     before devices kept it, or from a snapshot, every `Create` is an update. A server restore resets the counts (the
     restored log may hold fewer) and keeps what was kept for evicted records, as a device keeps what it applied to
     the records it holds. The server never prunes a private space's log (§6.5), so a record's changes stay; and at
-    each start it indexes the changes a node took without indexing them (a node without this build in a rolling
-    deploy, or devices updated before the servers): a record whose answer was short comes back once opened after. A
-    record goes only once every change this device applied to it since its create named its month (`_ts_bucketed`):
-    one written by a device whose schema didn't load the collection by recency yet, or one without a UUIDv7 id, stays
-    whole. A change without its month for a record already evicted is kept on the device (`_ts_stash`) and merged in
-    when the record is back, which then stays whole. A private space's snapshot never stores a record as evicted nor
-    drops a marker. What the server learns, listed in the privacy manifest as the collection's `exposed:
-    blinded_created_month`: within an epoch, which such changes touch records made in the same month, and how many
-    changes each such month gets; never which month, which record, its collection beyond the blinded one already in
-    the header, or any value. After a rotation the buckets change, so a member removed with it can't compute later
-    ones. A new device still reads the whole log once. Upgrading servers before the apps avoids short answers until
-    the back-fill runs.
+    start and every hour it indexes the changes a node took without indexing them (a node without this build in a
+    rolling deploy, or devices updated before the servers), reading only what each space's log gained since (§8.2): a
+    record whose answer was short comes back once opened after. A record goes only once every change this device applied
+    to it since its create named its month (`_ts_bucketed`): one written by a device whose schema didn't load the
+    collection by recency yet, or one without a UUIDv7 id, stays whole. A change without its month for a record already
+    evicted is kept on the device (`_ts_stash`) and merged in when the record is back, which then stays whole. A private
+    space's snapshot never stores a record as evicted nor drops a marker. A new device still reads the whole log once.
+    Upgrading servers before the apps avoids short answers until the back-fill runs.
+  - **What the server learns** from the months index, listed in the privacy manifest as the collection's `exposed:
+    blinded_created_month`. Within an epoch it can group the changes that touch records made in the same month, and
+    count them. A bucket doesn't say which month it is, and without the epoch's key nobody can compute it. But **the
+    server can often infer the month**: each change's `hlc` and arrival time are readable beside its buckets, and a
+    record is usually created in the month its id says; and a change that holds or deletes series chunks names their
+    parent's id in its series index (§7.2), where a UUIDv7 id carries its time. From that it can tell roughly which
+    creation months later changes touch. After a rotation the buckets change, so a member removed with it can't
+    compute later ones; a fetch, though, asks for a month's buckets of several epochs together, which can tie them to
+    each other. That a change carries the index says it touches a collection that loads by recency. The index doesn't
+    show a change's contents, which record it touches, or its collection beyond that and the blinded one in the header
+    (a series index names its parent record and collection, §7.2).
   - **When.** A device evicts a record as soon as an arriving change shows it is past the window (so one following
     a log from its start keeps only the window), stores an old record of a bootstrap snapshot as evicted at once,
     and runs a full pass at most hourly as changes arrive (records age out without any write), when it opens, and when
@@ -1335,10 +1342,11 @@ can replace a key by writing it, so this gives a writer nothing new except getti
 which in private spaces devices check. The **months index** (`MonthsIndexMsg` in `ext[4]`, only when the change
 touches a record of a collection that loads by recency, §6.3) lists, for each creation month of the UUIDv7 ids of the
 records of those collections the change touches, `HMAC(blind subkey, "teisync/v1/month" ‖ month (4, BE))[..16]`
-with the epoch's `blind` subkey (the kv index's key, no new key): the server groups a month's changes without learning
-the month; members refuse a bucket that is no month of the body's records. Buckets are per epoch, like the kv index's
-blinded keys: a rotation blinds anew, and a member asks for a month under every epoch it holds a key of. Readable
-spaces use the same envelope without encryption, still signed.
+with the epoch's `blind` subkey (the kv index's key, no new key): the server groups a month's changes. The bucket
+doesn't reveal the month, but the server can often infer it from the times of the changes under it (§6.3); members
+refuse a bucket that is no month of the body's records. Buckets are per epoch, like the kv index's blinded keys: a
+rotation blinds anew, and a member asks for a month under every epoch it holds a key of. Readable spaces use the same
+envelope without encryption, still signed.
 
 ### 7.3 Membership and rotation
 
@@ -2233,7 +2241,10 @@ pub trait SyncStore: Send + Sync + 'static {
     async fn prune(&self, t: TenantId, s: SpaceId, before: Seq) -> Result<u64, StoreError>;
     async fn series_chunks(&self, t: TenantId, s: SpaceId, series: SeriesKey, after: Option<(u64, Seq)>, limit: u32)
         -> Result<Vec<SeriesChunkRow>, StoreError>;
-    async fn index_months(&self, t: TenantId, s: SpaceId, rows: &[(Seq, [u8; 16])]) -> Result<u64, StoreError>;
+    async fn months_behind(&self, t: TenantId, after: Option<SpaceId>, limit: u32)
+        -> Result<Vec<MonthsBehind>, StoreError>;
+    async fn index_months(&self, t: TenantId, behind: &MonthsBehind, through: Seq, rows: &[(Seq, [u8; 16])])
+        -> Result<Option<u64>, StoreError>;
     async fn month_changes(&self, t: TenantId, s: SpaceId, months: &[[u8; 16]], after: Seq, limit: Limit)
         -> Result<ChangePage, StoreError>;
     async fn migrate(&self, schema: &ServerSchema) -> Result<(), StoreError>;
@@ -2287,6 +2298,22 @@ each key's kept change and its index row, below the floor too, with its bytes (a
 digest, a page at a time. `kv_reindex` indexes changes already in the log (a collection switched to `latest`):
 under the space's lock, each becomes its key's kept change when it is still there, isn't a losing head, and its
 stamp beats the indexed one (`reindex_plan`). Deleting a space empties it.
+
+Load by recency in private spaces (§6.3) adds `change_months` (tenant, space, bucket, change seq), filled by a
+commit's `NewChange.months`, and `spaces.months_seq`, the mark of its back-fill: every change up to it is indexed or
+carries no months index. A pass (each node's, at start and every hour) lists the private spaces whose head is past
+their mark (`months_behind`), reads their log from the mark, and `index_months` adds the missing rows and moves the
+mark over what was read, in one transaction. No change is missed:
+
+- Only the back-fill moves the mark, and only over changes it read. A commit leaves it alone, so what a node without
+  this build takes stays above it, for the next pass of any node with it.
+- Seqs are given and committed under the space's row lock, so once a head is read nothing is stored at or below it
+  later, and there is no gap an open transaction could still fill.
+- The mark moves only from the value the pass started at, so a crash leaves it at the last step's end, and of two nodes
+  at one mark one goes on and the other stops.
+- It is a column of the space's row: any build's delete drops it, a space made anew starts from 0 (a step also checks
+  the space's creation time and head), and a restored backup brings back the mark that goes with its log. A space's
+  mode never changes.
 
 Server-side field encryption (§7.7) adds `field_keys` (tenant, scope, generation, what the key service needs to open
 the key, when it was made, when it was destroyed). `field_key_put` adds a generation once, `field_keys` reads a
