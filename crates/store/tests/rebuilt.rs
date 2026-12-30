@@ -1,7 +1,8 @@
 //! A private space's record made again from the changes of its month (load by recency, design §6.3) equals one never
 //! let go: the same merge state byte for byte, and the same series, for every merge kind and op.
 //!
-//! Case count: `TEISYNC_PROP_CASES` (default 64; run thousands locally).
+//! Case count: `TEISYNC_PROP_CASES` (default 64; run thousands locally). The random schedules: `SEEDS` of them (default
+//! 2, from `SEED`), of `STEPS` steps each (default 40); run hundreds with `--release`.
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
 use std::collections::BTreeSet;
@@ -15,7 +16,7 @@ use teisync_foundation::{
 };
 use teisync_merge::{ChangeSet, Op, SeriesChunk};
 use teisync_schema::Schema;
-use teisync_store::{Opened, Store};
+use teisync_store::{Opened, Quarantined, Store};
 
 /// A field of every merge kind; `max` and `min` both resettable and not.
 const SCHEMA: &str = r#"
@@ -123,13 +124,15 @@ fn device(keeps: bool) -> (Store, Arc<Wall>, SpaceId) {
 /// A change of a log, and whether its index names the month of the records.
 type Entry = (ChangeSet, bool);
 
+/// The change at `seq` of a log as a device opens it.
+fn open((seq, (cs, named)): (u64, &Entry)) -> (Seq, Opened) {
+    let months = if *named { cs.created_months() } else { BTreeSet::new() };
+    (Seq(seq), Opened::new(cs.clone(), &teisync_proto::change_bytes(cs).unwrap(), months))
+}
+
 /// `log`'s changes `from..to` as a device opens them, at their seqs in it.
 fn opened(log: &[Entry], from: usize, to: usize) -> Vec<(Seq, Opened)> {
-    let open = |(cs, named): &Entry| {
-        let months = if *named { cs.created_months() } else { BTreeSet::new() };
-        Opened::new(cs.clone(), &teisync_proto::change_bytes(cs).unwrap(), months)
-    };
-    log[from..to].iter().enumerate().map(|(i, e)| (Seq((from + i) as u64 + 1), open(e))).collect()
+    log[from..to].iter().zip(from as u64 + 1..).map(|(e, seq)| open((seq, e))).collect()
 }
 
 /// What a device holds: each record's merge state and row, and the chunks of their series.
@@ -137,7 +140,12 @@ type Held = (Vec<Vec<Value>>, Vec<String>, Vec<Vec<Value>>);
 
 fn held(s: &Store, space: SpaceId, recs: &[RecordId]) -> Held {
     let state = s.query("SELECT id, state FROM _ts_base WHERE coll = 1 ORDER BY id", &[]).unwrap();
-    let rows = recs.iter().map(|r| format!("{:?}", s.get(space, "ride", *r).unwrap())).collect();
+    // Not who wrote it, which only its author's device names.
+    let shown = |r: &RecordId| {
+        let r = s.get(space, "ride", *r).unwrap().unwrap();
+        format!("deleted {} {:?} {:?} {:?}", r.deleted, r.redirect_to, r.updated, r.fields)
+    };
+    let rows = recs.iter().map(shown).collect();
     (state, rows, s.query("SELECT parent, coll, seq, id, points FROM _ts_series ORDER BY 1, 2, 3, 4", &[]).unwrap())
 }
 
@@ -202,17 +210,19 @@ fn run(recs: &[RecordId], log: &[Entry], restored_log: &[Entry], steps: Steps) -
     ([held(&a, space, recs), held(&b, space, recs)], went)
 }
 
-/// The change at `n` of a log, written `at` ms after the start.
-fn change(n: usize, at: u64, ops: Vec<Op>) -> ChangeSet {
-    let mut change_id = [0; 16];
-    change_id[..8].copy_from_slice(&(n as u64 + 1).to_be_bytes());
+/// The `n`th change made, by `device`, `at` ms after the start.
+fn change(n: u64, device: u8, at: u64, ops: Vec<Op>) -> ChangeSet {
+    // Ids in no order of the log.
+    let mut id = [0; 16];
+    id[..8].copy_from_slice(&(n + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
     ChangeSet {
-        change_id: ChangeId::from_bytes(change_id),
+        change_id: ChangeId::from_bytes(id),
         space_id: SpaceId::from_bytes([5; 16]),
-        device_id: DeviceId::from_bytes([9; 16]),
-        device_seq: DeviceSeq(n as u64 + 1),
+        device_id: DeviceId::from_bytes([device; 16]),
+        device_seq: DeviceSeq(n + 1),
         base_seq: Seq(0),
-        hlc: Hlc::new(START + at, 0),
+        // No two alike.
+        hlc: Hlc::new(START + at, n as u16),
         schema: 1,
         mutation: None,
         ops,
@@ -232,17 +242,17 @@ fn a_record_made_again_equals_one_never_let_go_for_every_op_and_field() {
             .flat_map(|tag| (0..4).map(move |v| (RecordId::new_v7(START + u64::from(tag) * 10 + u64::from(v)), tag, v)))
             .collect();
         let recs: Vec<RecordId> = cells.iter().map(|(r, ..)| *r).collect();
-        let mut log = vec![(change(0, 0, recs.iter().map(|r| created(*r)).collect()), true)];
+        let mut log = vec![(change(0, 9, 0, recs.iter().map(|r| created(*r)).collect()), true)];
         // First something for an op that removes, picks or resets.
         let mut first = Vec::new();
         for (r, tag, v) in &cells {
             first.extend([(1, 5), (5, *v), (15, *v), (9, *v)].map(|(which, v)| op(*r, which, *tag, v, &[])));
         }
-        log.push((change(1, 90, first), true));
+        log.push((change(1, 9, 90, first), true));
         for n in 2..6u8 {
             let seen = [log[1].0.change_id];
             let ops = cells.iter().map(|(r, tag, v)| op(*r, which, *tag, v + n, &seen)).collect();
-            log.push((change(usize::from(n), 90 - 10 * u64::from(n), ops), true));
+            log.push((change(u64::from(n), 9, 90 - 10 * u64::from(n), ops), true));
         }
         let ([again, kept], went) = run(&recs, &log, &[], Steps { gone: 4, back: 5, restored: None, again: 0 });
         assert!(went, "op {which}");
@@ -263,11 +273,12 @@ fn claim(rec: RecordId, name: &str) -> Op {
 fn first_claims_of_a_record_made_again_follow_a_restored_log() {
     let rec = RecordId::new_v7(START);
     for liked in [false, true] {
-        let mut log = vec![(change(0, 0, vec![created(rec)]), true)];
+        let mut log = vec![(change(0, 9, 0, vec![created(rec)]), true)];
         for (n, name) in ["won", "lost", "late", "last"].into_iter().enumerate() {
+            let n = n as u64;
             let mut ops = vec![claim(rec, name)];
             ops.extend(liked.then_some(Op::Add { coll: RIDE, rec, tag: FieldTag(7), delta: 1 }));
-            log.push((change(n + 1, 90 - 10 * n as u64, ops), true));
+            log.push((change(n + 1, 9, 90 - 10 * n, ops), true));
         }
         for (kept, gone, back, restored) in
             [(None, 3, 3, 4), (Some(3), 2, 4, 5), (Some(2), 2, 5, 5), (Some(1), 1, 3, 3)]
@@ -295,10 +306,10 @@ fn first_claims_of_a_record_made_again_follow_a_restored_log() {
 #[test]
 fn a_claim_kept_through_a_restore_waits_for_its_seq() {
     let rec = RecordId::new_v7(START);
-    let filler = |n| (change(n, n as u64, vec![created(RecordId::new_v7(START + 60 * DAY))]), true);
-    let made = (change(0, 0, vec![created(rec)]), true);
-    let kept = (change(1, 1, vec![claim(rec, "kept")]), false);
-    let other = (change(2, 2, vec![claim(rec, "other")]), true);
+    let filler = |n| (change(n, 9, n, vec![created(RecordId::new_v7(START + 60 * DAY))]), true);
+    let made = (change(0, 9, 0, vec![created(rec)]), true);
+    let kept = (change(1, 9, 1, vec![claim(rec, "kept")]), false);
+    let other = (change(2, 9, 2, vec![claim(rec, "other")]), true);
     let (log, restored_log) = ([made.clone(), kept.clone()], [made, filler(3), filler(4), other, kept]);
     let mut all = Vec::new();
     for keeps in [false, true] {
@@ -346,13 +357,13 @@ proptest! {
         order in any::<prop::sample::Index>(),
     ) {
         let rec = RecordId::new_v7(START);
-        let mut log = vec![(change(0, 0, vec![created(rec)]), true)];
+        let mut log = vec![(change(0, 9, 0, vec![created(rec)]), true)];
         for (n, (made, at, named)) in ops.iter().enumerate() {
             // It observed some of those before it.
             let seen = log.iter().map(|(c, _)| c.change_id).skip(usize::from(at % 3)).step_by(2).collect::<Vec<_>>();
             let made = made.iter().map(|(which, tag, v)| op(rec, *which, *tag, *v, &seen)).collect();
             // The record goes only while every change so far named its month.
-            log.push((change(n + 1, u64::from(*at) * 100 + n as u64 + 1, made), *named || n + 1 < gone));
+            log.push((change(n as u64 + 1, 9, u64::from(*at) * 100 + n as u64 + 1, made), *named || n + 1 < gone));
         }
         // What the backup had, then what is pushed again and the rest, turned round.
         let mut restored_log = log.clone();
@@ -362,4 +373,541 @@ proptest! {
         let ([again, kept], _) = run(&[rec], &log, &restored_log, steps);
         prop_assert_eq!(again, kept);
     }
+}
+
+/// SplitMix64.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) % n
+    }
+    fn one_in(&mut self, n: u64) -> bool {
+        self.next(n) == 0
+    }
+}
+
+/// What a random schedule may do, on a device that lets records go and one that never does: writes, reads of the log in
+/// parts, evictions, answers, and these.
+#[derive(Clone, Copy, Debug)]
+#[allow(clippy::struct_excessive_bools)]
+struct May {
+    /// The server is restored, and what it lost is pushed again in another order.
+    restores: bool,
+    /// Changes this device can't open yet.
+    quarantine: bool,
+    /// Writes of the device that lets records go.
+    own: bool,
+    /// Bursts of up to this many changes at once.
+    burst: u64,
+    /// Answers as of a head the device's log hasn't reached.
+    ahead: bool,
+    /// Bursts of likes, of which a counter keeps only the latest changes' ids.
+    likes: bool,
+    /// Answers without some of the changes (not chunks alone, which nothing counts).
+    short: bool,
+}
+
+struct World {
+    rng: Rng,
+    may: May,
+    a: Store,
+    b: Store,
+    wall: Arc<Wall>,
+    day: u64,
+    space: SpaceId,
+    recs: Vec<RecordId>,
+    log: Vec<Entry>,
+    /// Lost by a restore, to be pushed again by the others.
+    lost: Vec<Entry>,
+    /// How much of the log both devices read.
+    read: usize,
+    locked: BTreeSet<ChangeId>,
+    n: u64,
+    epoch: u8,
+    trace: Vec<String>,
+}
+
+impl World {
+    fn new(seed: u64, may: May) -> Self {
+        let (a, wall, space) = device(false);
+        let (b, bwall, _) = device(true);
+        bwall.0.store(START, Ordering::Relaxed);
+        let mut w = Self {
+            rng: Rng(seed),
+            may,
+            a,
+            b,
+            wall,
+            day: 0,
+            space,
+            recs: (0..2).map(|n| RecordId::new_v7(START + n)).collect(),
+            log: vec![],
+            lost: vec![],
+            read: 0,
+            locked: BTreeSet::new(),
+            n: 0,
+            epoch: 1,
+            trace: vec![],
+        };
+        for r in w.recs.clone() {
+            w.n += 1;
+            w.log.push((change(w.n, 9, 0, vec![created(r)]), true));
+        }
+        w
+    }
+
+    fn others_write(&mut self) {
+        let many = if self.rng.one_in(4) { 1 + self.rng.next(self.may.burst) } else { 1 };
+        let named = !self.rng.one_in(6);
+        let likes = many > 5;
+        for _ in 0..many {
+            self.n += 1;
+            let seen: Vec<_> = (0..3).map(|_| self.rng.next(self.log.len().max(1) as u64) as usize).collect();
+            let seen: Vec<_> = seen.iter().filter_map(|i| Some(self.log.get(*i)?.0.change_id)).collect();
+            let ops = (0..=self.rng.next(3))
+                .map(|_| {
+                    let rec = self.recs[usize::from(!likes && self.rng.one_in(3))];
+                    let (which, tag, v) = if likes {
+                        let first = if self.may.likes { 0 } else { 2 };
+                        let v = self.rng.next(6) as u8;
+                        [(4, 7, 4), (14, 17, 4), (2, 2, v), (5, 8, v)][(first + self.rng.next(4 - first)) as usize]
+                    } else {
+                        (self.rng.next(OPS.into()) as u8, 1 + self.rng.next(TAGS.into()) as u32, self.rng.next(6) as u8)
+                    };
+                    op(rec, which, tag, v, &seen)
+                })
+                .collect();
+            let (device, at) = (7 + self.rng.next(3) as u8, self.rng.next(5000));
+            self.log.push((change(self.n, device, at, ops), named));
+        }
+        self.trace.push(format!("others wrote {many}, named {named}: log {}", self.log.len()));
+    }
+
+    /// Both read on.
+    fn pull(&mut self, to: usize) {
+        let to = to.min(self.log.len());
+        let (mut run, mut held) = (vec![], vec![]);
+        for i in self.read..to {
+            let e = &self.log[i];
+            let own = e.0.device_id == self.a.device_id();
+            if self.may.quarantine && !own && self.rng.one_in(8) {
+                self.locked.insert(e.0.change_id);
+            }
+            if self.locked.contains(&e.0.change_id) {
+                let (space, reason) = (self.space, "key".into());
+                held.push(Quarantined {
+                    space,
+                    seq: Seq(i as u64 + 1),
+                    change_id: e.0.change_id,
+                    reason,
+                    body: vec![],
+                });
+            } else {
+                run.push(open((i as u64 + 1, e)));
+            }
+        }
+        for s in [&mut self.a, &mut self.b] {
+            s.apply_remote_months(self.space, &run, &held).unwrap();
+        }
+        self.trace.push(format!(
+            "read {}..{to}, held {:?}",
+            self.read,
+            held.iter().map(|q| q.seq.0).collect::<Vec<_>>()
+        ));
+        self.read = to.max(self.read);
+    }
+
+    fn unlock(&mut self) {
+        self.locked.clear();
+        for s in [&mut self.a, &mut self.b] {
+            let run: Vec<_> =
+                s.quarantined().unwrap().iter().map(|q| open((q.seq.0, &self.log[q.seq.0 as usize - 1]))).collect();
+            s.apply_remote_months(self.space, &run, &[]).unwrap();
+        }
+        self.trace.push("keys came".into());
+    }
+
+    fn evict(&mut self) {
+        self.day += 100;
+        self.wall.0.store(START + self.day * DAY, Ordering::Relaxed);
+        self.a.evict_old().unwrap();
+        self.trace.push(format!("evict: away {:?}", self.away()));
+    }
+
+    fn away(&self) -> Vec<bool> {
+        self.recs.iter().map(|r| self.a.is_evicted(self.space, "ride", *r).unwrap()).collect()
+    }
+
+    fn fetch(&mut self, honest: bool) {
+        let before = self.away();
+        let as_of = if self.may.ahead { self.log.len() } else { self.read };
+        let mut answer: Vec<_> = self.log[..as_of]
+            .iter()
+            .enumerate()
+            .filter(|(_, (c, named))| *named && !self.locked.contains(&c.change_id))
+            .map(|(i, e)| open((i as u64 + 1, e)))
+            .collect();
+        let mut left = vec![];
+        if !honest {
+            for _ in 0..=self.rng.next(3) {
+                if answer.is_empty() {
+                    break;
+                }
+                let i = self.rng.next(answer.len() as u64) as usize;
+                if !answer[i].1.change.ops.iter().any(|o| o.series_chunk().is_some()) {
+                    left.push(answer.remove(i).0.0);
+                }
+            }
+        }
+        let wanted: Vec<_> = self.recs.iter().map(|r| (RIDE, *r)).collect();
+        self.a.fetched_changes(self.space, Seq(as_of as u64), &answer, &wanted, false).unwrap();
+        let after = self.away();
+        self.trace.push(format!("answer as of {as_of} without {left:?}: away {before:?} then {after:?}"));
+        if self.may.ahead {
+            // Asked for at the log's head, a record comes back or waits for another change: it isn't asked for in a loop.
+            assert!(self.a.due_fetches(9).unwrap().is_empty(), "{}", self.trace.join("\n"));
+            assert!(!honest || self.may.restores || !after.contains(&true), "{}", self.trace.join("\n"));
+        }
+    }
+
+    fn own_write(&mut self) {
+        let r = self.recs[self.rng.next(2) as usize];
+        let which = self.rng.next(4);
+        self.a
+            .write(self.space, |w| match which {
+                0 => w.add("ride", r, "likes", 1),
+                1 => w.set("ride", r, "title", "mine"),
+                2 => w.set("ride", r, "handle", "mine"),
+                _ => w.set("ride", r, "high", 9),
+            })
+            .unwrap();
+        self.trace.push(format!("own write {which}"));
+    }
+
+    fn push(&mut self) {
+        let all = self.a.pending_within(self.space, 100, usize::MAX).unwrap();
+        for cs in all {
+            let id = cs.change_id;
+            if let Some(at) = self.log.iter().position(|e| e.0.change_id == id) {
+                self.a.ack_duplicate(id, Seq(at as u64 + 1)).unwrap();
+            } else {
+                self.log.push((cs, true));
+                self.a.ack(id, Seq(self.log.len() as u64)).unwrap();
+            }
+        }
+        self.trace.push(format!("pushed: log {}", self.log.len()));
+    }
+
+    fn push_again(&mut self, many: u64) {
+        for _ in 0..many {
+            if self.lost.is_empty() {
+                return;
+            }
+            let e = self.lost.swap_remove(self.rng.next(self.lost.len() as u64) as usize);
+            self.log.push(e);
+        }
+        self.trace.push(format!("others pushed again: log {}, {} still lost", self.log.len(), self.lost.len()));
+    }
+
+    fn restore(&mut self) {
+        let cut = 1 + self.rng.next(self.log.len() as u64) as usize;
+        let me = self.a.device_id();
+        let gone = self.log.split_off(cut);
+        self.epoch += 1;
+        self.locked.clear();
+        self.read = 0;
+        for s in [&mut self.a, &mut self.b] {
+            s.note_backend_epoch([self.epoch; 16]).unwrap();
+        }
+        // Its own go again from its queue, those older than it keeps from another device that holds them.
+        let queued = |c: &ChangeSet| c.device_id == me && self.a.pushed_again(c.change_id).unwrap();
+        self.lost.extend(gone.into_iter().filter(|e| !queued(&e.0)));
+        self.trace.push(format!("restored to {cut}"));
+    }
+
+    fn restore_whole(&mut self) {
+        self.epoch += 1;
+        self.read = 0;
+        for s in [&mut self.a, &mut self.b] {
+            s.note_backend_epoch([self.epoch; 16]).unwrap();
+        }
+    }
+
+    fn step(&mut self) {
+        match self.rng.next(16) {
+            0..=3 => self.others_write(),
+            4..=6 => {
+                let to = self.read + 1 + self.rng.next(self.may.burst + 3) as usize;
+                self.pull(to);
+            }
+            7 | 8 => self.evict(),
+            9 | 10 => self.fetch(true),
+            11 if self.may.short => self.fetch(false),
+            12 if self.may.own => self.own_write(),
+            13 if self.may.own => self.push(),
+            14 if self.may.quarantine => self.unlock(),
+            15 if self.may.restores && self.rng.one_in(2) => self.restore(),
+            _ => {
+                let n = 1 + self.rng.next(self.may.burst);
+                self.push_again(n);
+            }
+        }
+    }
+
+    /// Everything is pushed, read, opened and asked for: both hold the same.
+    fn settle(&mut self) -> Result<(), String> {
+        self.push_again(u64::MAX);
+        self.push();
+        self.pull(usize::MAX);
+        self.unlock();
+        self.fetch(true);
+        if self.away().contains(&true) {
+            return Err("a whole answer doesn't bring them back".into());
+        }
+        if !self.a.due_fetches(9).unwrap().is_empty() {
+            return Err("still due".into());
+        }
+        let (a, b) = (held(&self.a, self.space, &self.recs), held(&self.b, self.space, &self.recs));
+        if a != b {
+            return Err(format!("rows\n  {}\n  {}\nseries equal {}", a.1.join("\n  "), b.1.join("\n  "), a.2 == b.2));
+        }
+        Ok(())
+    }
+}
+
+fn failures(may: May, seeds: std::ops::Range<u64>, steps: u64) -> Vec<(u64, u64, String)> {
+    let mut out = vec![];
+    for seed in seeds {
+        // The shortest schedule that fails with this seed.
+        for n in [steps / 4, steps / 2, steps] {
+            let mut w = World::new(seed, may);
+            for _ in 0..n {
+                w.step();
+            }
+            if let Err(e) = w.settle() {
+                out.push((seed, n, format!("{}\n{e}", w.trace.join("\n"))));
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn check(may: May) {
+    let get = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (from, seeds, steps) = (get("SEED", 0), get("SEEDS", 2), get("STEPS", 40));
+    let mut bad = failures(may, from..from + seeds, steps);
+    bad.sort_by_key(|b| b.2.len());
+    assert!(
+        bad.is_empty(),
+        "{} of {seeds} fail with {may:?}; seed {} after {}:\n{}",
+        bad.len(),
+        bad[0].0,
+        bad[0].1,
+        bad[0].2
+    );
+}
+
+const NONE: May =
+    May { restores: false, quarantine: false, own: false, burst: 4, ahead: false, likes: true, short: false };
+
+#[test]
+fn schedules_plain() {
+    check(NONE);
+}
+
+#[test]
+fn schedules_short() {
+    check(May { short: true, ahead: true, ..NONE });
+}
+
+#[test]
+fn schedules_quarantine() {
+    check(May { quarantine: true, short: true, ahead: true, ..NONE });
+}
+
+#[test]
+fn schedules_own() {
+    check(May { own: true, short: true, ahead: true, ..NONE });
+}
+
+#[test]
+fn schedules_restores() {
+    check(May { restores: true, ..NONE });
+}
+
+#[test]
+fn schedules_restores_ahead_short() {
+    check(May { restores: true, ahead: true, short: true, ..NONE });
+}
+
+#[test]
+fn schedules_all_small() {
+    check(May { restores: true, ahead: true, short: true, own: true, quarantine: true, ..NONE });
+}
+
+#[test]
+fn schedules_many() {
+    check(May { burst: 300, short: true, ..NONE });
+}
+
+#[test]
+fn schedules_many_own_quarantine() {
+    check(May { burst: 300, short: true, own: true, quarantine: true, ..NONE });
+}
+
+#[test]
+fn schedules_many_ahead() {
+    check(May { burst: 300, ahead: true, ..NONE });
+}
+
+#[test]
+fn schedules_many_restores() {
+    check(May { burst: 300, restores: true, ..NONE });
+}
+
+#[test]
+fn schedules_many_ahead_no_likes() {
+    check(May { burst: 300, ahead: true, likes: false, own: true, quarantine: true, short: true, ..NONE });
+}
+
+#[test]
+fn schedules_many_restores_ahead_no_likes() {
+    check(May { burst: 300, restores: true, ahead: true, likes: false, ..NONE });
+}
+
+/// A device that let its ride go, and then read `n` changes of it.
+fn past(n: u64) -> World {
+    let mut w = World::new(0, NONE);
+    w.pull(9);
+    w.evict();
+    w.like(n, true);
+    w.pull(usize::MAX);
+    w
+}
+
+impl World {
+    fn like(&mut self, n: u64, named: bool) {
+        for _ in 0..n {
+            self.n += 1;
+            self.log.push((change(self.n, 9, self.n, vec![op(self.recs[0], 4, 7, 4, &[])]), named));
+        }
+    }
+
+    /// The log as an answer, as of its end.
+    fn answer(&self) -> Vec<(Seq, Opened)> {
+        opened(&self.log, 0, self.log.len())
+    }
+
+    fn likes(&self, s: &Store) -> Value {
+        s.get(self.space, "ride", self.recs[0]).unwrap().unwrap().get("likes")
+    }
+
+    /// Whether the ride comes back by `answer`.
+    fn takes(&mut self, as_of: u64, answer: &[(Seq, Opened)]) -> bool {
+        self.a.fetched_changes(self.space, Seq(as_of), answer, &[(RIDE, self.recs[0])], true).unwrap();
+        !self.away()[0]
+    }
+}
+
+/// The server leaves out a change and gives another twice, at the other's seq.
+#[test]
+fn one_change_given_twice_doesnt_make_up_for_another() {
+    let mut w = past(300);
+    let mut answer = w.answer();
+    let n = answer.len();
+    answer[n - 1].1 = answer[n - 2].1.clone();
+    assert!(!w.takes(n as u64, &answer));
+}
+
+/// The server leaves out a change and gives one its log hasn't brought yet at that one's seq.
+#[test]
+fn a_change_the_log_hasnt_brought_doesnt_make_up_for_another() {
+    let mut w = past(300);
+    w.like(1, true);
+    let mut answer = w.answer();
+    let n = answer.len();
+    answer[n - 2].1 = answer[n - 1].1.clone();
+    answer.pop();
+    assert!(!w.takes(n as u64 - 1, &answer));
+}
+
+/// A change kept here (it named no month) given back, doesn't make up for another.
+#[test]
+fn a_change_kept_here_doesnt_make_up_for_another() {
+    let mut w = past(300);
+    w.like(1, false);
+    w.pull(usize::MAX);
+    let mut answer = w.answer();
+    let n = answer.len();
+    answer.remove(n - 2);
+    assert!(!w.takes(n as u64, &answer));
+}
+
+/// After a restore the log brings a change this device can't open yet; once it opens, an answer must hold it.
+#[test]
+fn a_change_applied_before_that_waits_in_quarantine_is_owed_once_it_opens() {
+    let mut w = past(300);
+    w.restore_whole();
+    let last = w.log.len() - 1;
+    w.locked.insert(w.log[last].0.change_id);
+    w.pull(usize::MAX);
+    w.unlock();
+    let mut answer = w.answer();
+    answer.pop();
+    assert!(!w.takes(last as u64 + 1, &answer));
+}
+
+/// After a restore that lost nothing, an answer from before the log is read again leaves out a change (it doesn't
+/// open yet): the log then brings it.
+#[test]
+fn a_change_an_answer_after_a_restore_lacks_applies_as_the_log_brings_it() {
+    for at in [10, 301] {
+        let mut w = past(300);
+        w.restore_whole();
+        let mut answer = w.answer();
+        answer.remove(at);
+        assert!(w.takes(302, &answer));
+        w.pull(usize::MAX);
+        assert_eq!(w.likes(&w.a), w.likes(&w.b), "the {at}th");
+    }
+}
+
+/// An answer that is further than the log here counts each like once, however many come by both, whatever seq the server
+/// gives them.
+#[test]
+fn likes_an_answer_brought_before_the_log_count_once() {
+    for (read, more) in [(10, 30), (10, 200), (300, 30), (300, 200)] {
+        for early in [false, true] {
+            let mut w = past(read);
+            w.like(more, true);
+            let mut answer = w.answer();
+            if early {
+                answer.iter_mut().skip(read as usize + 2).for_each(|c| c.0 = Seq(1));
+            }
+            assert!(w.takes(w.log.len() as u64, &answer) && w.a.due_fetches(9).unwrap().is_empty());
+            w.pull(usize::MAX);
+            assert_eq!(w.likes(&w.a), w.likes(&w.b), "{read} read, {more} more, {early}");
+        }
+    }
+}
+
+/// Of a series, an answer that is further than the log here brings the chunks the log has brought; it brings the rest.
+#[test]
+fn a_record_made_again_ahead_of_the_log_gets_each_chunk() {
+    let mut w = past(1);
+    let points = |s: &Store| s.query("SELECT id FROM _ts_series ORDER BY id", &[]).unwrap().len();
+    for v in [1, 2] {
+        w.log.push((change(1_000 + u64::from(v), 9, 1, vec![op(w.recs[0], 9, 1, v, &[])]), true));
+    }
+    w.pull(4);
+    let answer = w.answer();
+    assert!(w.takes(5, &answer));
+    assert_eq!(points(&w.a), 1);
+    w.pull(5);
+    assert_eq!((points(&w.a), points(&w.b)), (2, 2));
 }

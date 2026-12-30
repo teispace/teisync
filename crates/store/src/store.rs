@@ -474,7 +474,7 @@ impl Store {
             let _ = self.clock.observe(cs.hlc, wall);
             let missing = match months {
                 _ if !hears => Vec::new(),
-                Some(_) => recent::note(&tx, &self.schema, space, (seq, false), &contents, months, &mut tags)?,
+                Some(_) => recent::note(&tx, &self.schema, space, seq, &contents, months, &mut tags)?,
                 None if !advance => recent::note_own(&tx, &self.schema, space, seq, &contents, &mut tags)?,
                 None => Vec::new(),
             };

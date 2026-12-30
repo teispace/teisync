@@ -216,9 +216,6 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     // is an update.
     ("_ts_base", "created_by", "BLOB"),
     ("_ts_evicted", "created_by", "BLOB"),
-    // How many changes past the most `_ts_owed` lists the log brought for the record (NULL: none came): an answer
-    // must hold as many besides.
-    ("_ts_evicted", "more", "INTEGER"),
 ];
 
 /// The columns `table` has.

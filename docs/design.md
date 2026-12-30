@@ -675,7 +675,8 @@ since the server opens old values by it.
     the changes as it opens the log's (one that doesn't open is left out, as the log holds it in quarantine until it
     opens and then applies it to the record back here), and merges each record's ops, its series' chunks and deletes
     from scratch, each at the seq the log has it at (`first_wins` fields rank by it) and skipping what every device
-    skips: the record is as one never let go of. The device keeps which changes it applied to the record that named its month (`_ts_owed`, noted as
+    skips: the record is as one never let go of. A change of an answer that the log here has yet to bring isn't merged,
+    as the log brings it to the record then back. The device keeps which changes it applied to the record that named its month (`_ts_owed`, noted as
     each applies, in the same transaction; not those that only hold its series' chunks, which a series delete drops)
     and which one created it: an answer without one of them leaves the record evicted and not due, to be opened again
     later (still due when a change heard since is newer than the answer), and the `snapshot_seq` rule below holds as
@@ -684,10 +685,10 @@ since the server opens old values by it.
     the SHA-256 of the sealed body, the bytes its device signed, as they came, so a device that learns new fields in an
     upgrade still finds the same one; for the device's own changes it is of the bytes it seals. So a change kept on
     the device replaces only itself in an answer. Of changes an answer gives under one id, a record takes those the
-    device knows it by, else the one that comes first, as the log applies it. At most 256 changes are listed as owed for
-    a record (16 KB): one that more wrote isn't let go of. For one evicted by then the rest are counted as the log
-    brings them (`_ts_evicted.more`), each making it due, and an answer must hold as many besides the listed ones, up
-    to where the log here has come; once back, it stays.
+    device knows it by, or, of those that only hold chunks of its series, the one that comes first, as the log applies
+    it. A record owed more than 256 changes (16 KB)
+    isn't let go of; one evicted by then is due with each of the rest, all of them owed too, and stays once it is
+    back.
     An evicted record counts as held when a member judges a change's write rules, except by the change that created
     it: its marker keeps that change's digest, and only a `Create` of that change is judged as a create, in an answer
     as in a log read again after a server restore. Any other `Create` writes over the record: an update. Every record
