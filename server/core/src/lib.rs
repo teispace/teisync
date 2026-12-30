@@ -45,9 +45,11 @@ mod policy;
 mod provider;
 mod read;
 mod record_limits;
+mod refusal;
 use generations::Generations;
 use policy::Policies;
 use record_limits::RecordLimits;
+use refusal::Refused;
 use stored::Stored;
 use strict_refs::StrictRefs;
 pub mod rules;
@@ -332,6 +334,8 @@ pub struct Server<S> {
     schema: Option<Arc<Schema>>,
     clock: Arc<dyn Clock>,
     access: Arc<dyn Access>,
+    /// Whether `access` is the app's own ([`Server::with_access`]): its refusals are in the app's words.
+    app_access: bool,
     intents: Arc<dyn Intents>,
     /// Mutations the operator turned off (design §6.4).
     switches: Arc<Switches>,
@@ -406,9 +410,16 @@ enum Verdict {
     /// Goes into the log; with ops when a mutation handler rewrote them.
     Accept(Option<Vec<Op>>),
     /// Refused for good; remembered.
-    Refuse(ErrorKind, String),
+    Refuse(Refused),
     /// Can't be decided now (a gap, a clock ahead): stop here, the device retries this and the rest.
     Later(ErrorKind, String),
+}
+
+impl Verdict {
+    /// Refused for good by one of the server's rules.
+    fn refuse(kind: ErrorKind, why: impl Into<String>) -> Self {
+        Self::Refuse(Refused::new(kind, why))
+    }
 }
 
 impl<S: SyncStore> Server<S> {
@@ -423,6 +434,7 @@ impl<S: SyncStore> Server<S> {
             schema,
             clock,
             access: Arc::new(MemberAccess),
+            app_access: false,
             intents: Arc::new(IntentMap::new()),
             switches: Arc::default(),
             config: Config::default(),
@@ -476,6 +488,7 @@ impl<S: SyncStore> Server<S> {
     #[must_use]
     pub fn with_access(mut self, access: Arc<dyn Access>) -> Self {
         self.access = access;
+        self.app_access = true;
         self
     }
 
@@ -1427,9 +1440,9 @@ impl<S: SyncStore> Server<S> {
                         accepted.push((seq, self.for_devices(e)));
                         continue;
                     }
-                    Verdict::Refuse(kind, why) => {
+                    Verdict::Refuse(r) => {
                         seqs.next();
-                        rejected(kind, why)
+                        rejected(r.kind, r.why)
                     }
                     Verdict::Later(kind, why) => PushOutcome::Rejected { kind, message: why, retryable: true },
                 };
@@ -1465,10 +1478,7 @@ impl<S: SyncStore> Server<S> {
         let refuse = |verdicts: &mut [Verdict]| {
             for v in verdicts.iter_mut() {
                 if matches!(v, Verdict::Accept(_)) {
-                    *v = Verdict::Refuse(
-                        ErrorKind::Forbidden,
-                        "this device writes for another account in this space".into(),
-                    );
+                    *v = Verdict::refuse(ErrorKind::Forbidden, "this device writes for another account in this space");
                 }
             }
         };
@@ -1751,8 +1761,11 @@ impl<S: SyncStore> Server<S> {
         let mut verdict = [Verdict::Accept(None)];
         let one = std::slice::from_ref(&e);
         let sealed = self.seal_changes(&mut w, &mut held, tenant, &info, one, &mut verdict, fetched, &[]).await?;
-        if let [Verdict::Refuse(kind, why) | Verdict::Later(kind, why)] = verdict {
-            return Err(CoreError::Refused(kind, why));
+        match verdict {
+            [Verdict::Refuse(Refused { kind, why, .. }) | Verdict::Later(kind, why)] => {
+                return Err(CoreError::Refused(kind, why));
+            }
+            [Verdict::Known(_) | Verdict::Accept(_)] => {}
         }
         let sealed = match sealed {
             fields::Sealed::Needs(scopes) => return Ok(Pass::Needs(scopes)),
@@ -2135,7 +2148,7 @@ impl<S: SyncStore> Server<S> {
                 {
                     // Turned off by the operator (design §6.4): for now the call waits on the device, holding the
                     // space's later changes; for good it goes to "Couldn't sync" with the operator's message.
-                    if for_now { Verdict::Later(kind, why) } else { Verdict::Refuse(kind, why) }
+                    if for_now { Verdict::Later(kind, why) } else { Verdict::refuse(kind, why) }
                 } else {
                     match self.check(session, info, member, space, e, existing, policies) {
                         Ok(ops) => match e {
@@ -2154,7 +2167,7 @@ impl<S: SyncStore> Server<S> {
                             }
                             Envelope::Sealed(_) => Verdict::Accept(ops),
                         },
-                        Err((kind, why)) => Verdict::Refuse(kind, why),
+                        Err(refused) => Verdict::Refuse(refused),
                     }
                 }
             };
@@ -2239,7 +2252,7 @@ impl<S: SyncStore> Server<S> {
                 && let Some((key, _)) = index.chunk
                 && deleted.contains(&key)
             {
-                *v = Verdict::Refuse(ErrorKind::NotFound, SERIES_DELETED.into());
+                *v = Verdict::refuse(ErrorKind::NotFound, SERIES_DELETED);
             }
             if matches!(v, Verdict::Accept(_)) {
                 let (mut admitted, mut reset) = (None, None);
@@ -2255,7 +2268,7 @@ impl<S: SyncStore> Server<S> {
                     // Refused for good, like any other rule: the device keeps its other changes going.
                     let max = max.min(self.store.caps().max_value_bytes);
                     let why = format!("a {sent}-byte change; the limit is {max} (put large values in files)");
-                    *v = Verdict::Refuse(ErrorKind::TooLarge, why);
+                    *v = Verdict::refuse(ErrorKind::TooLarge, why);
                 } else if let Some((limit, why)) = room.full(size).filter(|_| index.deleted.is_empty()) {
                     *v = Verdict::Later(ErrorKind::Quota, why.clone());
                     limited.push(limit);
@@ -2264,22 +2277,22 @@ impl<S: SyncStore> Server<S> {
                 } else if let (Some(gate), Envelope::Plain(cs)) = (&gates.trash, e)
                     && let Err(why) = gate.check(cs)
                 {
-                    *v = Verdict::Refuse(ErrorKind::NotFound, why);
+                    *v = Verdict::refuse(ErrorKind::NotFound, why);
                 } else if let (Some(refs), Envelope::Plain(cs)) = (&gates.refs, e)
                     && let Err(why) =
                         refs.check(cs, gates.taken_before.contains(&cs.change_id)).map(|a| admitted = Some(a))
                 {
-                    *v = Verdict::Refuse(ErrorKind::Invalid, why);
+                    *v = Verdict::refuse(ErrorKind::Invalid, why);
                 } else if let (Some(g), Some(schema), Envelope::Plain(cs)) =
                     (&gates.generations, self.schema.as_deref(), e)
                     && let Err(why) = g.check(schema, cs).map(|a| reset = Some(a))
                 {
-                    *v = Verdict::Refuse(ErrorKind::Invalid, why);
+                    *v = Verdict::refuse(ErrorKind::Invalid, why);
                 } else if let (Some(limits), Envelope::Plain(cs)) = (gates.records.as_mut(), e)
                     && let Err((limit, why)) = limits.admit(cs)
                 {
                     limited.push(limit);
-                    *v = Verdict::Refuse(ErrorKind::Quota, why);
+                    *v = Verdict::refuse(ErrorKind::Quota, why);
                 } else {
                     // Strict refs' targets as this change leaves them, for the changes after it.
                     if let (Some(refs), Some(a)) = (gates.refs.as_mut(), admitted) {
@@ -2308,12 +2321,13 @@ impl<S: SyncStore> Server<S> {
                     continue;
                 }
             }
-            if let Verdict::Refuse(kind, _) = v {
+            if let Verdict::Refuse(r) = v {
                 batch.entries.push(BatchEntry::Reject(Rejection {
                     change_id: e.change_id(),
                     device_id: e.device(),
                     device_seq: e.device_seq(),
-                    code: kind.code().to_owned(),
+                    code: r.kind.code().to_owned(),
+                    message: r.remembered(self.schema.as_deref()),
                 }));
             }
         }
@@ -2331,12 +2345,13 @@ impl<S: SyncStore> Server<S> {
         e: &Envelope,
         existing: &HashSet<RecordKey>,
         policies: &Policies,
-    ) -> Result<Option<Vec<Op>>, (ErrorKind, String)> {
+    ) -> Result<Option<Vec<Op>>, Refused> {
+        let own = if self.app_access { Refused::by_app } else { Refused::from };
         if e.space() != space {
-            return Err((ErrorKind::Invalid, "the change is for another space".into()));
+            return Err(Refused::new(ErrorKind::Invalid, "the change is for another space"));
         }
         if e.device() != session.device {
-            return Err((ErrorKind::Forbidden, "the change is from another device".into()));
+            return Err(Refused::new(ErrorKind::Forbidden, "the change is from another device"));
         }
         if let Envelope::Plain(cs) = e {
             self.check_ops(&cs.ops)?;
@@ -2356,8 +2371,8 @@ impl<S: SyncStore> Server<S> {
             };
             match self.intents.run(&ctx, call) {
                 Some(result) => {
-                    self.access.can_call(info, member, call)?;
-                    let ops = result?;
+                    self.access.can_call(info, member, call).map_err(own)?;
+                    let ops = result.map_err(Refused::by_app)?;
                     self.check_ops(&ops)?;
                     let rewritten = ChangeSet { ops, ..cs.clone() };
                     if let Some(schema) = &self.schema {
@@ -2367,16 +2382,17 @@ impl<S: SyncStore> Server<S> {
                 }
                 None if info.mode == SpaceMode::Server => {
                     let Some(q) = self.intents.queued(call) else {
-                        return Err((ErrorKind::Invalid, format!("no handler for {}@{}", call.name, call.version)));
+                        let why = format!("no handler for {}@{}", call.name, call.version);
+                        return Err(Refused::new(ErrorKind::Invalid, why));
                     };
-                    self.access.can_call(info, member, call)?;
-                    return self.queued_creates(q, cs, existing).map(|()| None);
+                    self.access.can_call(info, member, call).map_err(own)?;
+                    return Ok(self.queued_creates(q, cs, existing).map(|()| None)?);
                 }
                 None => {}
             }
         }
         if !member.is_some_and(|m| m.state == MemberState::Active) {
-            return Err((ErrorKind::Forbidden, "not a member of this space".into()));
+            return Err(Refused::new(ErrorKind::Forbidden, "not a member of this space"));
         }
         // The author's role must write the space kind (`write_roles`, design §7.3); in a private space members'
         // devices refuse the change otherwise, so take only what they will open. The default access policy leaves
@@ -2385,9 +2401,9 @@ impl<S: SyncStore> Server<S> {
             && let Some(m) = member
             && !self.schema.as_deref().map_or(DEFAULT_WRITE_ROLES, |s| s.write_roles(&info.kind)).contains(&m.role)
         {
-            return Err((ErrorKind::Forbidden, "this role can't write here".into()));
+            return Err(Refused::new(ErrorKind::Forbidden, "this role can't write here"));
         }
-        self.access.can_write(info, member, e)?;
+        self.access.can_write(info, member, e).map_err(own)?;
         // Who may create, update and delete in each collection and field group (design §14.1 Rules); devices check
         // the same before they push.
         if let (Envelope::Plain(cs), Some(schema), Some(m)) = (e, self.schema.as_deref(), member)
@@ -2396,7 +2412,7 @@ impl<S: SyncStore> Server<S> {
             schema
                 .kind_rules(Some(&info.kind))
                 .permits_all(m.role, &cs.ops, &|coll, rec| existing.contains(&RecordKey { coll, rec }))
-                .map_err(|why| (ErrorKind::Forbidden, why))?;
+                .map_err(|why| Refused::new(ErrorKind::Forbidden, why))?;
         }
         match (info.mode, e) {
             (SpaceMode::Private, Envelope::Sealed(s)) => {
@@ -2405,19 +2421,24 @@ impl<S: SyncStore> Server<S> {
                 if let (Some(p), Some(m)) = (policies.by_epoch.get(&s.header.epoch), member)
                     && p.roles_for(&s.header.collection).is_some_and(|roles| !roles.contains(&m.role))
                 {
-                    return Err((
+                    return Err(Refused::new(
                         ErrorKind::Forbidden,
-                        "the space's rules policy keeps this role out of that collection".into(),
+                        "the space's rules policy keeps this role out of that collection",
                     ));
                 }
-                self.check_sealed(session, s).map(|()| None)
+                Ok(self.check_sealed(session, s).map(|()| None)?)
             }
             (SpaceMode::Private, Envelope::Plain(_)) => {
-                Err((ErrorKind::Invalid, "a private space takes sealed changes only".into()))
+                Err(Refused::new(ErrorKind::Invalid, "a private space takes sealed changes only"))
             }
-            (_, Envelope::Sealed(_)) => Err((ErrorKind::Invalid, "only private spaces take sealed changes".into())),
+            (_, Envelope::Sealed(_)) => {
+                Err(Refused::new(ErrorKind::Invalid, "only private spaces take sealed changes"))
+            }
             (_, Envelope::Plain(cs)) => {
-                self.schema.as_ref().map_or(Ok(()), |schema| materialise::validate(schema, cs)).map(|()| None)
+                if let Some(schema) = &self.schema {
+                    materialise::validate(schema, cs)?;
+                }
+                Ok(None)
             }
         }
     }
@@ -2492,7 +2513,7 @@ impl<S: SyncStore> Server<S> {
                 {
                     match f.tag(ext, info.id, session.account) {
                         Ok(tag) => s.stamps = franking::stamps(tag),
-                        Err((kind, why)) => *v = Verdict::Refuse(kind, why),
+                        Err((kind, why)) => *v = Verdict::refuse(kind, why),
                     }
                 }
                 Envelope::Sealed(s)
@@ -2718,7 +2739,7 @@ fn written_first(changes: &[Envelope], verdicts: &[Verdict]) -> Vec<(usize, Vec<
 /// first such refusal on wait, and are judged again without it.
 fn refuse_first(rest: &mut [Verdict], why: String) {
     let Some((first, after)) = rest.split_first_mut() else { return };
-    *first = Verdict::Refuse(ErrorKind::TooLarge, why);
+    *first = Verdict::refuse(ErrorKind::TooLarge, why);
     if let Some(n) = after.iter().position(|v| matches!(v, Verdict::Refuse(..))) {
         wait(&mut after[n..], "a change before it was refused; send the rest again");
     }
@@ -2744,14 +2765,14 @@ fn series_indexes(changes: &[Envelope], verdicts: &mut [Verdict]) -> Vec<SeriesI
         .zip(verdicts.iter_mut())
         .map(|(e, v)| {
             if e.kv_index().is_err() && matches!(v, Verdict::Accept(_)) {
-                *v = Verdict::Refuse(ErrorKind::Invalid, "the change's kv index doesn't read".into());
+                *v = Verdict::refuse(ErrorKind::Invalid, "the change's kv index doesn't read");
             }
             if e.months_index().is_err() && matches!(v, Verdict::Accept(_)) {
-                *v = Verdict::Refuse(ErrorKind::Invalid, "the change's months index doesn't read".into());
+                *v = Verdict::refuse(ErrorKind::Invalid, "the change's months index doesn't read");
             }
             e.series_index().unwrap_or_else(|_| {
                 if matches!(v, Verdict::Accept(_)) {
-                    *v = Verdict::Refuse(ErrorKind::Invalid, "the change's series index doesn't read".into());
+                    *v = Verdict::refuse(ErrorKind::Invalid, "the change's series index doesn't read");
                 }
                 SeriesIndex::default()
             })
@@ -2917,8 +2938,9 @@ fn grant(info: SpaceInfo, role: u16) -> SpaceGrant {
 fn known_outcome(k: &KnownOutcome) -> PushOutcome {
     match k {
         KnownOutcome::Accepted(seq) => PushOutcome::Duplicate(*seq),
-        KnownOutcome::Rejected(code) => {
-            rejected(ErrorKind::from_code(code).unwrap_or(ErrorKind::Invalid), code.clone())
+        // Without a message: a refusal stored before the server kept them, or one it doesn't keep.
+        KnownOutcome::Rejected { code, message } => {
+            rejected(ErrorKind::from_code(code).unwrap_or(ErrorKind::Invalid), message.as_ref().unwrap_or(code).clone())
         }
     }
 }

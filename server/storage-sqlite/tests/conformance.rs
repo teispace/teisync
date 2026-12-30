@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use teisync_storage::{SyncStore, conformance};
+use teisync_foundation::{ChangeId, SpaceId, TenantId};
+use teisync_storage::{KnownOutcome, SyncStore, conformance};
 use teisync_storage_sqlite::SqliteStore;
 
 /// A database file in the temp dir, removed (with its WAL files) on drop.
@@ -110,5 +111,42 @@ async fn record_heads_stop_past_the_size_asked_for() {
     let mut w = store.begin_write(t, s).await.unwrap();
     for (most, n) in [(0, 1), (99, 1), (100, 2), (250, 3), (1_000, 10)] {
         assert_eq!(w.record_heads(&keys, most).await.unwrap().len(), n, "{most}");
+    }
+}
+
+/// A refusal stored before the server kept messages, or by a node of the older build beside a newer one, reads as
+/// its code alone.
+#[tokio::test]
+async fn refusals_of_the_older_build_have_no_message() {
+    let db = TempDb::new();
+    let store = SqliteStore::open(&db.0).await.unwrap();
+    store.migrate().await.unwrap();
+    drop(store);
+    let (t, s) = (TenantId::new_random(), SpaceId::new_v7(1));
+    let ids = [ChangeId::new_random(), ChangeId::new_random()];
+    let old_node = |id: ChangeId, n: i64| {
+        let conn = rusqlite::Connection::open(&db.0).unwrap();
+        conn.execute(
+            "INSERT INTO dedupe (tenant_id, space_id, change_id, device_id, device_seq, seq, rejected)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 'invalid')",
+            rusqlite::params![t.as_bytes(), s.as_bytes(), id.as_bytes(), [7u8; 16], n],
+        )
+        .unwrap();
+    };
+    // The database as it was before the migration, with a refusal in it.
+    let conn = rusqlite::Connection::open(&db.0).unwrap();
+    conn.execute("ALTER TABLE dedupe DROP COLUMN message", []).unwrap();
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    conn.pragma_update(None, "user_version", version - 1).unwrap();
+    drop(conn);
+    old_node(ids[0], 1);
+    let store = SqliteStore::open(&db.0).await.unwrap();
+    store.migrate().await.unwrap();
+    // The older node writes on after it.
+    old_node(ids[1], 2);
+    let known = store.known_changes(t, s, &ids).await.unwrap();
+    assert_eq!(known.len(), 2);
+    for k in known {
+        assert_eq!(k.outcome, KnownOutcome::Rejected { code: "invalid".into(), message: None });
     }
 }
