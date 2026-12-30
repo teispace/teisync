@@ -5,7 +5,7 @@
 //! `ref` may. A ref to a record redirected to another (design §4.3) counts when the record its redirects lead to is
 //! live. Private spaces aren't read by the server, so there the field merges and checks like any `ref`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use teisync_foundation::{RecordId, Value};
 use teisync_merge::{ChangeSet, MAX_REDIRECT_HOPS, Op, Record};
@@ -27,18 +27,21 @@ pub(crate) struct StrictRefs<'s> {
 pub(crate) struct Admitted(BTreeMap<RecordKey, Record>);
 
 impl<'s> StrictRefs<'s> {
-    /// Reads the records `changes` point strict refs at: `None` when they point none.
+    /// Looks up the records `changes` point strict refs at: `None` when they point none. A record the changes write
+    /// too is read, since what they do to it counts; of the others the body stays in the database.
     pub(crate) async fn load<'c, W: SpaceWrite + Send>(
         w: &mut W,
         stored: &mut Stored,
         schema: &'s Schema,
         changes: impl IntoIterator<Item = &'c ChangeSet>,
     ) -> Result<Option<Self>, CoreError> {
-        let keys: Vec<RecordKey> = changes.into_iter().flat_map(|cs| target_keys(schema, cs)).collect();
+        let changes: Vec<&ChangeSet> = changes.into_iter().collect();
+        let keys: Vec<RecordKey> = changes.iter().flat_map(|cs| target_keys(schema, cs)).collect();
         if keys.is_empty() {
             return Ok(None);
         }
-        let mut records = stored.outlines(w, keys).await?;
+        let written: HashSet<RecordKey> = changes.iter().flat_map(|cs| &cs.ops).filter_map(record_op).collect();
+        let mut records = Self::look_up(w, stored, &written, keys).await?;
         // The records the targets' redirects lead to, a hop at a time.
         for _ in 0..MAX_REDIRECT_HOPS {
             let next: Vec<RecordKey> = records
@@ -49,9 +52,21 @@ impl<'s> StrictRefs<'s> {
             if next.is_empty() {
                 break;
             }
-            records.extend(stored.outlines(w, next).await?);
+            records.extend(Self::look_up(w, stored, &written, next).await?);
         }
         Ok(Some(Self { schema, records }))
+    }
+
+    async fn look_up<W: SpaceWrite + Send>(
+        w: &mut W,
+        stored: &mut Stored,
+        written: &HashSet<RecordKey>,
+        keys: Vec<RecordKey>,
+    ) -> Result<BTreeMap<RecordKey, Option<Record>>, CoreError> {
+        let (read, stand) = keys.into_iter().partition(|k| written.contains(k));
+        let mut records = stored.outlines(w, read).await?;
+        records.extend(stored.standing(w, stand).await?);
+        Ok(records)
     }
 
     /// Whether every strict ref `cs` writes points at a live record once the changes admitted before it and `cs`
@@ -100,7 +115,7 @@ impl<'s> StrictRefs<'s> {
 }
 
 /// The records `cs` points strict refs at (a key per ref).
-pub(crate) fn target_keys(schema: &Schema, cs: &ChangeSet) -> impl Iterator<Item = RecordKey> {
+fn target_keys(schema: &Schema, cs: &ChangeSet) -> impl Iterator<Item = RecordKey> {
     cs.ops.iter().flat_map(|op| targets(schema, op)).map(|(_, key)| key)
 }
 

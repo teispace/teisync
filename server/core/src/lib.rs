@@ -136,10 +136,9 @@ pub struct Config {
     /// The most changes one push may carry. The rest are answered as refused for now (retryable), so the device
     /// sends them again in its next push; one transaction never grows past this.
     pub max_push_changes: usize,
-    /// The most stored bytes the records one push writes, or points strict refs at, may take together, before the
-    /// push. They are sized in the database before any is read. The changes past it are answered as refused for now
-    /// (retryable), like those past [`max_push_changes`](Self::max_push_changes); a single change that needs more
-    /// goes alone. Below what a store takes in one commit (`StoreCaps::max_batch_bytes`, 16 MiB), which a push's
+    /// The most stored bytes the records one push writes may take together, before the push. They are sized in the
+    /// database before any is read. The changes past it are answered as refused for now (retryable), like those past
+    /// [`max_push_changes`](Self::max_push_changes); a single change that needs more goes alone. Below what a store takes in one commit (`StoreCaps::max_batch_bytes`, 16 MiB), which a push's
     /// changes and the records they leave share.
     pub max_push_stored_bytes: u64,
     /// Changes at most this size are published whole; larger ones as a poke.
@@ -1956,8 +1955,8 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Has the changes wait whose records, with those of the changes before them, take more stored bytes than
-    /// [`Config::max_push_stored_bytes`]: those they write, and those they point strict refs at. The first accepted
-    /// change always goes. Nothing but sizes is read. Whether any waits; `pushes`: each push's range of `changes`.
+    /// [`Config::max_push_stored_bytes`]. The first accepted change always goes. Nothing but sizes is read, and those
+    /// not far past the limit. Whether any waits; `pushes`: each push's range of `changes`.
     async fn hold_back<W: SpaceWrite + Send>(
         &self,
         w: &mut W,
@@ -1967,27 +1966,18 @@ impl<S: SyncStore> Server<S> {
         verdicts: &mut [Verdict],
         pushes: &[std::ops::Range<usize>],
     ) -> Result<bool, CoreError> {
-        let Some(schema) = self.schema.as_deref().filter(|_| info.mode != SpaceMode::Private) else {
+        if self.schema.is_none() || info.mode == SpaceMode::Private {
             return Ok(false);
-        };
-        let max = self.config.max_push_stored_bytes;
-        // Each accepted change, with the records no change before it touches.
-        let mut seen = HashSet::new();
-        let mut touched: Vec<(usize, Vec<RecordKey>)> = Vec::new();
-        for (i, (e, v)) in changes.iter().zip(verdicts.iter()).enumerate() {
-            if let (Envelope::Plain(cs), Verdict::Accept(_)) = (e, v) {
-                let written = cs.ops.iter().filter_map(materialise::record_op);
-                let keys = written.chain(strict_refs::target_keys(schema, cs)).filter(|k| seen.insert(*k));
-                touched.push((i, keys.collect()));
-            }
         }
-        let all: Vec<RecordKey> = touched.iter().flat_map(|(_, keys)| keys).copied().collect();
-        if touched.len() < 2 || stored.within(w, &all, max).await? {
+        let max = self.config.max_push_stored_bytes;
+        let written = written_first(changes, verdicts);
+        let all: Vec<RecordKey> = written.iter().flat_map(|(_, keys)| keys).copied().collect();
+        if written.len() < 2 || stored.within(w, &all, max).await? {
             return Ok(false);
         }
         let mut total = 0_u64;
         let mut over = false;
-        for (n, (i, keys)) in touched.iter().enumerate() {
+        for (n, (i, keys)) in written.iter().enumerate() {
             total = keys.iter().map(|k| stored.size(k)).fold(total, u64::saturating_add);
             if n > 0 && total > max {
                 over = true;
@@ -2032,7 +2022,7 @@ impl<S: SyncStore> Server<S> {
         if keys.is_empty() {
             return Ok(HashSet::new());
         }
-        stored.ask(w, &keys).await?;
+        stored.ask(w, &keys, u64::MAX).await?;
         Ok(keys.into_iter().filter(|k| stored.holds(k)).collect())
     }
 
@@ -2659,6 +2649,18 @@ fn take_less(verdicts: &mut [Verdict], why: &str) -> bool {
         many => wait(&mut verdicts[many[many.len() / 2]..], &format!("{why}; send the rest again")),
     }
     true
+}
+
+/// The accepted changes that write records, each with the records none of them before it writes.
+fn written_first(changes: &[Envelope], verdicts: &[Verdict]) -> Vec<(usize, Vec<RecordKey>)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (i, (e, v)) in changes.iter().zip(verdicts).enumerate() {
+        if let (Envelope::Plain(cs), Verdict::Accept(_)) = (e, v) {
+            out.push((i, cs.ops.iter().filter_map(materialise::record_op).filter(|k| seen.insert(*k)).collect()));
+        }
+    }
+    out
 }
 
 /// Has the changes of one push from `rest` on wait for its next one. Those already answered keep their answer.

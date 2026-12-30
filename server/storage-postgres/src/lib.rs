@@ -29,13 +29,13 @@ use teisync_storage::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
     KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MonthsBehind, MutationSwitch,
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos,
-    OutboxState, PAGE_BYTES, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordSlot, RecordUpsert, RecoveryPut,
-    RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow,
-    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError,
-    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
-    SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit, plan_kv, reindex_plan,
-    storage_size,
+    OutboxState, PAGE_BYTES, ParentUpdate, PushTarget, RecordHead, RecordKey, RecordRow, RecordSlot, RecordUpsert,
+    RecoveryPut, RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
+    StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow,
+    SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit, plan_kv,
+    reindex_plan, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -5811,26 +5811,22 @@ impl SpaceWrite for PgWrite {
         u64::try_from(get::<i64>(&row, 0)?).map_err(|_| corrupt("record count"))
     }
 
-    async fn record_sizes(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<u64>>, StoreError> {
+    async fn record_heads(&mut self, keys: &[RecordKey], _most: u64) -> Result<Vec<Option<RecordHead>>, StoreError> {
         let c = self.tx.conn()?;
         let (t, s) = self.key();
         let colls: Vec<i64> = keys.iter().map(|k| i64::from(k.coll.0)).collect();
         let ids: Vec<&[u8]> = keys.iter().map(|k| &k.rec.as_bytes()[..]).collect();
         let stmt = c
             .prepare_cached(
-                "SELECT r.coll, r.rec, octet_length(r.body)::bigint
+                "SELECT r.coll, r.rec, octet_length(r.body)::bigint, r.deleted, r.redirect_to
                  FROM UNNEST($3::bigint[], $4::bytea[]) AS k(coll, rec)
                  JOIN records r ON r.tenant_id = $1 AND r.space_id = $2 AND r.coll = k.coll AND r.rec = k.rec",
             )
             .await
             .pg()?;
         let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &colls, &ids]).await.pg()?;
-        let mut found: HashMap<RecordKey, u64> = HashMap::with_capacity(rows.len());
-        for r in &rows {
-            let coll = u32::try_from(get::<i64>(r, 0)?).map_err(|_| corrupt("collection id"))?;
-            let key = RecordKey { coll: CollectionId(coll), rec: r.id(1, RecordId::from_slice, "record id")? };
-            found.insert(key, u64::try_from(get::<i64>(r, 2)?).map_err(|_| corrupt("record size"))?);
-        }
+        let found: HashMap<RecordKey, RecordHead> =
+            rows.iter().map(|r| row::head_at(r, 0)).collect::<Result<_, StoreError>>()?;
         Ok(keys.iter().map(|k| found.get(k).copied()).collect())
     }
 

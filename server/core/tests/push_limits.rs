@@ -65,6 +65,12 @@ fn title(n: usize) -> Op {
     Op::Set { coll: NOTE, rec: note(n), tag: TITLE, value: "new".into() }
 }
 
+/// A pin on a note, a strict ref.
+fn pin(n: usize) -> Op {
+    let to = Value::Uuid(*note(n).as_bytes());
+    Op::Create { coll: PIN, rec: RecordId::from_bytes([200 + n as u8; 16]), fields: vec![(FieldTag(1), to)] }
+}
+
 fn many(n: usize) -> Vec<Op> {
     (0..n).map(|_| title(0)).collect()
 }
@@ -238,15 +244,9 @@ async fn edits_of_many_large_records_go_a_few_at_a_time() {
     let again: Vec<Envelope> = (0..60).map(|n| d.change(vec![title(n % 6)])).collect();
     assert_eq!(w.sync(&d, &again).await.0, [60]);
 
-    // The notes that strict refs point at are read too.
-    let pin = |n: usize| {
-        let to = Value::Uuid(*note(n).as_bytes());
-        vec![Op::Create { coll: PIN, rec: RecordId::from_bytes([200 + n as u8; 16]), fields: vec![(FieldTag(1), to)] }]
-    };
-    let pins: Vec<Envelope> = (0..20).map(|n| d.change(pin(n))).collect();
-    let (settled, answers) = w.sync(&d, &pins).await;
-    assert!(answers.iter().all(accepted), "{answers:?}");
-    assert_eq!(settled, [9, 9, 2]);
+    // The notes that strict refs point at aren't read, however many.
+    let pins: Vec<Envelope> = (0..20).map(|n| d.change(vec![pin(n)])).collect();
+    assert_eq!(w.sync(&d, &pins).await.0, [20]);
     w.close();
 }
 
@@ -345,6 +345,38 @@ async fn changes_that_wait_are_not_read() {
     assert!(answers[..9].iter().all(accepted) && answers[9..].iter().all(later), "{answers:?}");
     // The next push starts with it, and has to read it.
     assert!(matches!(w.server.push(&d.session, w.space, edits[9..].to_vec()).await, Err(CoreError::Corrupt(_))));
+    w.close();
+}
+
+/// Whether a strict ref's target lives is known without reading its body, also through a redirect to it. A row that
+/// nothing created or gave a field is no record, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_strict_ref_leaves_its_target_unread() {
+    let w = World::new(Config::default()).await;
+    let missing = |o: &PushOutcome| {
+        matches!(o, PushOutcome::Rejected { kind: ErrorKind::Invalid, message, .. }
+            if message.starts_with("missing_ref"))
+    };
+    let mut d = w.device(0).await;
+    w.unreadable(1, LARGE).await;
+    let row = |n: usize, op: fn(RecordId) -> Op| op(note(n));
+    // Notes 2 and 3 redirect to it; 4, 5 and 6 are rows without a create or a field.
+    let made = [
+        row(2, |rec| Op::Create { coll: NOTE, rec, fields: vec![] }),
+        row(2, |rec| Op::Redirect { coll: NOTE, rec, to: note(1) }),
+        row(3, |rec| Op::Redirect { coll: NOTE, rec, to: note(1) }),
+        row(4, |rec| Op::Restore { coll: NOTE, rec }),
+        row(5, |rec| Op::Delete { coll: NOTE, rec }),
+        row(6, |rec| Op::Redirect { coll: NOTE, rec, to: note(5) }),
+        row(7, |rec| Op::Set { coll: NOTE, rec, tag: TITLE, value: "set".into() }),
+    ];
+    let made: Vec<Envelope> = made.into_iter().map(|op| d.change(vec![op])).collect();
+    assert!(w.push(&d, &made).await.iter().all(accepted));
+    let pins: Vec<Envelope> = (1..=8).map(|n| d.change(vec![pin(n)])).collect();
+    let answers = w.push(&d, &pins).await;
+    let ok: Vec<bool> = answers.iter().map(accepted).collect();
+    assert_eq!(ok, [true, true, true, false, false, false, true, false], "{answers:?}");
+    assert!(answers.iter().all(|o| accepted(o) || missing(o)), "{answers:?}");
     w.close();
 }
 

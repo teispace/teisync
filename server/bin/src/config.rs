@@ -576,8 +576,7 @@ pub(crate) struct SyncSizes {
     /// Changes per push; the rest are answered "refused for now" and the device sends them again. Also the most
     /// changes pushes that commit together take.
     pub max_push_changes: usize,
-    /// Stored bytes of the records one push writes or points strict refs at; the changes past them are answered
-    /// "refused for now" too.
+    /// Stored bytes of the records one push writes; the changes past them are answered "refused for now" too.
     pub max_push_stored_bytes: u64,
     /// How far before a device's account-feed cursor a handshake reads (design §6.3): longer than any write
     /// transaction lasts. Five minutes by default.

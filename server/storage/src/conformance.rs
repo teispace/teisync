@@ -32,10 +32,11 @@ use crate::{
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch,
     KeyEventKind, KnownOutcome, KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState,
     MonthsBehind, MutationSwitch, NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxEvent,
-    OutboxPick, OutboxPos, OutboxState, PAGE_BYTES, ParentUpdate, RecordKey, RecordRow, RecordSlot, RecordUpsert,
-    RecoveryPut, Rejection, ScheduledNotify, SearchTerm, SearchUpsert, SeriesKey, SessionRotation, ShareLink,
-    ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
-    SpaceWrite, StoreError, StoredChange, StoredFieldKey, SupportChange, SupportRequest, SupportState, SyncStore,
+    OutboxPick, OutboxPos, OutboxState, PAGE_BYTES, ParentUpdate, RecordHead, RecordKey, RecordRow, RecordSlot,
+    RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SearchTerm, SearchUpsert, SeriesKey, SessionRotation,
+    ShareLink, ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus,
+    SpaceUpdate, SpaceWrite, StoreError, StoredChange, StoredFieldKey, SupportChange, SupportRequest, SupportState,
+    SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -642,9 +643,18 @@ pub async fn pages_of_large_rows<S: SyncStore>(store: &S, relay: Option<&Relay>)
     let recs: Vec<RecordId> = (0..ROWS).map(|n| RecordId::from_bytes([n as u8 + 1; 16])).collect();
     let (rule, bucket) = (*ChangeId::new_random().as_bytes(), BucketId(*ChangeId::new_random().as_bytes()));
     let key = |n: usize| RecordKey { coll, rec: recs[n] };
+    // Two of another collection live, the second a duplicate of the first.
+    let live = |n: usize| RecordKey { coll: CollectionId(7), rec: recs[n] };
+    let lives = [(0, None), (1, Some(recs[0]))].map(|(n, redirect_to)| RecordUpsert {
+        key: live(n),
+        deleted: false,
+        body: vec![7; 10 + n],
+        redirect_to,
+    });
     let batch = CommitBatch {
         records: (0..recs.len())
             .map(|n| RecordUpsert { key: key(n), deleted: true, body: noise(n as u64, ROW), redirect_to: None })
+            .chain(lives)
             .collect(),
         // The third record is out of the bucket: its body isn't read, and doesn't count.
         buckets: (0..recs.len())
@@ -717,18 +727,30 @@ pub async fn pages_of_large_rows<S: SyncStore>(store: &S, relay: Option<&Relay>)
     assert_eq!(store.records_within(t, s, &[none], 0).await.unwrap(), [RecordSlot::Missing]);
     assert_eq!(store.records_within(t, s, &[], 0).await.unwrap(), []);
 
-    // Their sizes, in the keys' order, without a body: also for more keys than one statement names.
+    // What they are without a body, in the keys' order: also for more keys than one statement names.
     let mut w = store.begin_write(t, s).await.unwrap();
-    let sizes = reads(relay, w.record_sizes(&keys), |_| 0).await;
-    assert_eq!(sizes, [Some(ROW as u64), None, Some(ROW as u64), Some(ROW as u64), Some(ROW as u64)]);
+    let head = |bytes: usize, deleted, redirect_to| Some(RecordHead { bytes: bytes as u64, deleted, redirect_to });
+    let whole = head(ROW, true, None);
+    let heads = reads(relay, w.record_heads(&keys, u64::MAX), |_| 0).await;
+    assert_eq!(heads, [whole, None, whole, whole, whole]);
+    let heads = w.record_heads(&[live(1), key(1), live(0)], u64::MAX).await.unwrap();
+    assert_eq!(heads, [head(11, false, Some(recs[0])), whole, head(10, false, None)]);
     let absent = (0..5000_u64).map(|n| RecordKey { coll, rec: RecordId::new_v7(n) });
     let many: Vec<RecordKey> = absent.chain([key(1)]).collect();
-    let sizes = w.record_sizes(&many).await.unwrap();
-    assert!(sizes.len() == 5001 && sizes[..5000].iter().all(Option::is_none) && sizes[5000] == Some(ROW as u64));
-    assert_eq!(w.record_sizes(&[]).await.unwrap(), []);
+    let heads = w.record_heads(&many, 0).await.unwrap();
+    assert!(heads.len() == 5001 && heads[..5000].iter().all(Option::is_none) && heads[5000] == whole);
+    assert_eq!(w.record_heads(&[], 0).await.unwrap(), []);
     // Another collection's record under the same id is another record.
     let other = RecordKey { coll: CollectionId(6), rec: recs[0] };
-    assert_eq!(w.record_sizes(&[other]).await.unwrap(), [None]);
+    assert_eq!(w.record_heads(&[other], u64::MAX).await.unwrap(), [None]);
+    // The list may end once the records take more than asked for, and not before.
+    for (most, n) in [(0, 1), (ROW as u64, 3), (2 * ROW as u64, 4), (4 * ROW as u64, 5)] {
+        let heads = w.record_heads(&keys, most).await.unwrap();
+        assert!(
+            heads.len() >= n && heads[..] == [whole, None, whole, whole, whole][..heads.len()],
+            "{most}: {heads:?}"
+        );
+    }
     drop(w);
 
     // Key events and outbox events.
