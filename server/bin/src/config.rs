@@ -8,8 +8,8 @@ use base64::Engine;
 use serde::Deserialize;
 use teisync_auth::{KeySource, StaticKey, TenantConfig};
 use teisync_foundation::TenantId;
-use teisync_server_core::Limited;
 use teisync_server_core::limits::Scope as LimitScope;
+use teisync_server_core::{Limited, ReadLimits};
 
 /// Why the configuration can't be used.
 #[derive(Debug, thiserror::Error)]
@@ -775,6 +775,12 @@ pub(crate) struct Limits {
     pub max_account_file_bytes: Option<u64>,
     /// The largest HTTP request body the API reads (JSON); file bytes have their own limit.
     pub max_body_bytes: Option<usize>,
+    /// What the node holds in memory for reads and answers not sent yet; a quarter is the admin API's.
+    pub read_memory_bytes: Option<u64>,
+    /// What one account's reads hold of it.
+    pub account_read_memory_bytes: Option<u64>,
+    /// How long a read waits for memory before it is refused (ms).
+    pub read_wait_ms: Option<u64>,
 }
 
 /// The default for `limits.max_body_bytes`: room for a change of `max_change_bytes` written as JSON.
@@ -788,6 +794,26 @@ impl Limits {
             return Err(ConfigError::Invalid("limits.max_body_bytes: 4096 to 67108864".into()));
         }
         Ok(n)
+    }
+
+    /// What the node holds for reads.
+    fn reads(&self) -> Result<ReadLimits, ConfigError> {
+        let mut r = ReadLimits::default();
+        r.node_bytes = self.read_memory_bytes.unwrap_or(r.node_bytes);
+        r.account_bytes = self.account_read_memory_bytes.unwrap_or(r.account_bytes);
+        r.wait = self.read_wait_ms.map_or(r.wait, std::time::Duration::from_millis);
+        if !r.hold_every_read() {
+            return Err(ConfigError::Invalid(
+                "limits.read_memory_bytes: at least 100663296 (96 MiB); limits.account_read_memory_bytes: at least \
+                 33554432 (32 MiB) and at most three quarters of read_memory_bytes"
+                    .into(),
+            ));
+        }
+        // A request ends after 30 s by default, and devices wait for an answer about as long.
+        if !(100..=20_000).contains(&r.wait.as_millis()) {
+            return Err(ConfigError::Invalid("limits.read_wait_ms: 100 to 20000".into()));
+        }
+        Ok(r)
     }
 
     /// The proxies whose `X-Forwarded-For` is believed.
@@ -962,6 +988,7 @@ impl Limits {
         l.max_tenant_file_bytes = self.max_tenant_file_bytes;
         l.max_space_file_bytes = self.max_space_file_bytes;
         l.max_account_file_bytes = self.max_account_file_bytes;
+        l.reads = self.reads()?;
         Ok(l)
     }
 }
@@ -2403,6 +2430,25 @@ mod tests {
 #[cfg(test)]
 mod otel_tests {
     use super::Otel;
+
+    #[test]
+    fn memory_for_reads_holds_every_read() {
+        let core = |text: &str| toml::from_str::<super::Limits>(text).unwrap().core();
+        assert_eq!(core("").unwrap().reads, super::ReadLimits::default());
+        let least = "read_memory_bytes = 100663296\naccount_read_memory_bytes = 33554432\nread_wait_ms = 100";
+        let reads = core(least).unwrap().reads;
+        assert_eq!((reads.node_bytes, reads.account_bytes, reads.wait.as_millis()), (96 << 20, 32 << 20, 100));
+        for bad in [
+            "read_memory_bytes = 1048576",
+            "account_read_memory_bytes = 33554431",
+            // More than all accounts have together.
+            "read_memory_bytes = 100663296\naccount_read_memory_bytes = 100663296",
+            "read_wait_ms = 0",
+            "read_wait_ms = 30000",
+        ] {
+            assert!(core(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn the_traces_url_gets_its_path_once() {

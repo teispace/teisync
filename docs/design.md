@@ -2503,6 +2503,7 @@ buffers.
 | A pull page (changes, and key events) | 500 rows and 1 MiB | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
 | A page of stored rows a read returns (records, key events, feed events, search hits) | 8 MiB of bodies, and at least one row | A short page; the caller asks for the rest (a search names only its best hits) | fixed |
 | A page or a window sent to a device | 16 MiB as a frame before compression, the most a device takes | A page of several rows (changes, a snapshot, a bucket) is halved until it fits; a window is refused with `StreamError { kind: too_large }`, and a smaller one published later arrives on its own. Records the device already holds don't count | fixed |
+| Memory for reads, per node | 512 MiB: three quarters for accounts, one for the admin API and exports; 64 MiB per account | A read waits its turn up to 10 s and is then refused: `Error { kind: quota, retry_after_ms }` over sync, `429` (the account's share) or `503` (the node's) with `Retry-After` over HTTP (`teisync_read_refused_total{scope}`) | `[limits] read_memory_bytes`, `account_read_memory_bytes`, `read_wait_ms` |
 | Account-feed margin | 5 minutes | A handshake lists what moved since this long before the device's cursor (§6.3); it must outlast any write transaction | `[sync] feed_margin_ms` |
 | An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |
 | A change | 1 MiB | `rejected { kind: too_large }` for good; the device's other changes go on | `[limits] max_change_bytes` |
@@ -2513,6 +2514,25 @@ buffers.
 | Ephemeral rate buckets per connection | one per space and declared channel | Bounded by the schema: an undeclared channel is refused | schema |
 | Rate buckets (address, device, account, tenant) | one per active key, operation and scope | Forgotten once full again (swept every 10 s), so memory follows active clients; in Valkey each key lapses once full | `[limits]` |
 | A cluster-wide rate check | 50 ms | The node's own buckets judge the request; Valkey is left alone for 5 s (`teisync_rate_limit_fallback_total`) | `[limits] cluster_timeout_ms` |
+
+**Memory for reads.** A read reserves room before it asks the database: three times what its page may hold (the rows
+as stored, decoded, and the answer), or for a window the records of a whole frame, decoded and encoded. Once the answer
+is made the room shrinks to its size, and goes back when the socket has taken it, or the request is given up. So what a
+node holds for answers follows neither how many are asked for at once nor how slowly they are read.
+
+- An account's reads, on all its devices and requests, share its part; a read past it waits for the account's own
+  earlier ones and holds nobody else up. Accounts take turns, a read each, and one that waits for the node's memory is
+  never passed by a smaller one. The admin API's part is its own, so neither it nor the accounts can starve the other.
+- A read reserves once, before its first query: it never waits for room while it holds a database connection, nor
+  while it holds room that only it can give back.
+- A handshake's catch-up, a stream's pages and an export are read and sent a page at a time, each in room of its own. A
+  device refused on the way comes back after the wait and goes on from the last page it got; when a live update can't be
+  read, its connection closes for the same reason, so nothing is missed silently.
+- A fetch by id whose first record's series don't fit an answer sends them in parts of one message, after its length:
+  an answer cut short is an error to the device, never a record without the rest of its series.
+- A single record larger than a page counts in full once it is read, and other reads wait for it. Background work
+  (retention, back-fills, the search build, event delivery) holds a page per task and is not counted, nor are live
+  changes waiting in a connection's queue (4 KiB each at most).
 
 On the device (the engine and the Rust SDK; the bindings sit on top of them):
 

@@ -9,6 +9,7 @@
 //! records its role and the records' subjects let it see, without the fields it may not see. Private spaces are refused: their records are sealed, and only members' devices can open
 //! them.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value as Json, json};
@@ -22,6 +23,7 @@ use teisync_storage::{
 };
 
 use crate::json::value_json;
+use crate::series::SeriesRest;
 use crate::{CoreError, Server};
 
 /// The most records a page of the read API holds.
@@ -297,14 +299,7 @@ impl<S: SyncStore> Server<S> {
         Ok(RecordsPage { coll: coll.id, as_of: as_of.unwrap_or(info.seq), records, next: after })
     }
 
-    /// Records of `space` by id, each as its whole merge state, for a device taking back records it let go of for
-    /// their age (design §6.3, load by recency): what [`Server::read_records`] would show `reader` of each, Trash
-    /// included, cut to the fields a restricted collection lets it see; and for a record that owns series, the
-    /// changes holding their chunks. The records a redirect leads to come too, asked for or not. Every record comes with
-    /// its series or not at all: at 8 MiB the answer stops, with [`FetchedRecords::more`], and only its first record
-    /// (with the ones it leads to) goes past that, however large the series are. At most [`MAX_FETCH`] keys ([`ErrorKind::TooLarge`] past it). A key of a
-    /// collection the server keeps no readable records of comes back in `removed`, as an unknown or hidden record
-    /// does. Refusals as [`Server::read_records`]'s gate.
+    /// [`Server::begin_fetch`] with the rest of its first record's series read too, all in memory.
     pub async fn fetch_records(
         &self,
         tenant: TenantId,
@@ -312,6 +307,32 @@ impl<S: SyncStore> Server<S> {
         reader: Reader,
         keys: &[(CollectionId, RecordId)],
     ) -> Result<FetchedRecords, CoreError> {
+        let (mut out, rest) = self.begin_fetch(tenant, space, reader, keys).await?;
+        if let Some(mut rest) = rest {
+            while let Some(changes) = self.rest_of_series(tenant, space, &mut rest).await? {
+                out.series.extend(changes);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records of `space` by id, each as its whole merge state, for a device taking back records it let go of for
+    /// their age (design §6.3, load by recency): what [`Server::read_records`] would show `reader` of each, Trash
+    /// included, cut to the fields a restricted collection lets it see; and for a record that owns series, the
+    /// changes holding their chunks. The records a redirect leads to come too, asked for or not. Every record comes with
+    /// its series or not at all: at 8 MiB the answer stops, with [`FetchedRecords::more`], and only its first record
+    /// (with the ones it leads to) goes past that, however large the series are: then the answer holds none of them, and
+    /// the [`SeriesRest`] all, to read and send a part at a time ([`Server::rest_of_series`]). At most [`MAX_FETCH`]
+    /// keys ([`ErrorKind::TooLarge`] past it). A key of a
+    /// collection the server keeps no readable records of comes back in `removed`, as an unknown or hidden record
+    /// does. Refusals as [`Server::read_records`]'s gate.
+    pub async fn begin_fetch(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        reader: Reader,
+        keys: &[(CollectionId, RecordId)],
+    ) -> Result<(FetchedRecords, Option<SeriesRest>), CoreError> {
         let schema = self.schema.as_ref().ok_or_else(|| refused(ErrorKind::NotFound, "the server has no schema"))?;
         if keys.len() > MAX_FETCH {
             return Err(refused(ErrorKind::TooLarge, "a fetch names at most 100 records"));
@@ -336,6 +357,7 @@ impl<S: SyncStore> Server<S> {
         let mut sent = BTreeSet::new();
         let mut bytes = 0;
         let mut full = false;
+        let mut rest = None;
         let mut left = Vec::new();
         for ((coll, key), slot) in wanted.into_iter().zip(slots) {
             if sent.contains(&(key.coll, key.rec)) {
@@ -352,9 +374,18 @@ impl<S: SyncStore> Server<S> {
                     continue;
                 }
             };
-            let room = if out.records.is_empty() { u64::MAX } else { RECORD_PAGE_BYTES.saturating_sub(bytes) };
+            let room = RECORD_PAGE_BYTES.saturating_sub(bytes);
             let who = (&info, member.as_ref(), reader);
-            match self.fetch_record(tenant, space, who, coll, row, &sent, room).await? {
+            let mut got = self.fetch_record(tenant, space, who, coll, &row, &sent, Some(room)).await?;
+            if matches!(got, Fetched::NoRoom) && out.records.is_empty() {
+                // The first record goes whatever it holds, its series after the answer.
+                got = self.fetch_record(tenant, space, who, coll, &row, &sent, None).await?;
+                if let Fetched::Whole { records, .. } = &got {
+                    rest = Some(SeriesRest::new(records.iter().flat_map(|r| self.series_of(coll, r.id)), out.as_of));
+                    full = true;
+                }
+            }
+            match got {
                 Fetched::Hidden => out.removed.push((key.coll, key.rec)),
                 Fetched::NoRoom => {
                     full = true;
@@ -369,12 +400,13 @@ impl<S: SyncStore> Server<S> {
             }
         }
         out.more = left.iter().any(|k| !sent.contains(k));
-        Ok(out)
+        Ok((out, rest))
     }
 
     /// The record of `row` for [`Server::fetch_records`], with the changes holding its series, and the same of the
     /// records its redirects lead to (design §4.3), so the device reads it as the one that stands for it: all of it, or
-    /// [`Fetched::NoRoom`] when it holds more than `room` bytes. A device takes back each record an answer names, so
+    /// [`Fetched::NoRoom`] when it holds more than `room` bytes. With no `room` given, whatever its size, the series
+    /// left out. A device takes back each record an answer names, so
     /// none goes without its series. `sent` is what the answer has already: a redirect to one of them ends there.
     #[allow(clippy::too_many_arguments)]
     async fn fetch_record(
@@ -383,21 +415,23 @@ impl<S: SyncStore> Server<S> {
         space: SpaceId,
         (info, member, reader): (&SpaceInfo, Option<&Option<Member>>, Reader),
         coll: &Collection,
-        row: RecordRow,
+        row: &RecordRow,
         sent: &BTreeSet<(CollectionId, RecordId)>,
-        room: u64,
+        room: Option<u64>,
     ) -> Result<Fetched, CoreError> {
         let (mut records, mut series, mut bytes) = (Vec::<Record>::new(), Vec::new(), 0);
-        let mut next = Some(row);
+        let mut next = Some(Cow::Borrowed(row));
         while let Some(row) = next.take() {
             bytes += row.body.len() as u64;
-            if bytes > room {
+            if room.is_some_and(|r| bytes > r) {
                 return Ok(Fetched::NoRoom);
             }
             let mut record = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
             self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
             let Some(record) = self.shown(info, coll, member, reader, record) else { break };
-            if !self.fetch_series(tenant, space, coll, record.id, &mut series, (&mut bytes, room)).await? {
+            if let Some(room) = room
+                && !self.fetch_series(tenant, space, coll, record.id, &mut series, (&mut bytes, room)).await?
+            {
                 return Ok(Fetched::NoRoom);
             }
             let to = record.redirect.filter(|to| {
@@ -405,10 +439,19 @@ impl<S: SyncStore> Server<S> {
             });
             records.push(record);
             if let Some(rec) = to.filter(|_| records.len() <= MAX_REDIRECT_HOPS) {
-                next = self.store.records(tenant, space, &[RecordKey { coll: coll.id, rec }]).await?.pop().flatten();
+                let led_to = self.store.records(tenant, space, &[RecordKey { coll: coll.id, rec }]).await?;
+                next = led_to.into_iter().next().flatten().map(Cow::Owned);
             }
         }
         Ok(if records.is_empty() { Fetched::Hidden } else { Fetched::Whole { records, series, bytes } })
+    }
+
+    /// The series `parent`, a record of `coll`, may own.
+    fn series_of(&self, coll: &Collection, parent: RecordId) -> impl Iterator<Item = SeriesKey> {
+        let children = self.schema.iter().flat_map(|s| s.collections.values());
+        children
+            .filter(|s| s.parent.as_ref().is_some_and(|p| p.collection == coll.name))
+            .map(move |c| SeriesKey { coll: c.id, parent })
     }
 
     /// Adds the changes holding the chunks of `parent`'s series to `out`, and their stored bytes to the count; `false`
@@ -422,11 +465,7 @@ impl<S: SyncStore> Server<S> {
         out: &mut Vec<(Seq, ChangeSet)>,
         (bytes, room): (&mut u64, u64),
     ) -> Result<bool, CoreError> {
-        let Some(schema) = self.schema.as_ref() else { return Ok(true) };
-        for child in
-            schema.collections.values().filter(|s| s.parent.as_ref().is_some_and(|p| p.collection == coll.name))
-        {
-            let series = SeriesKey { coll: child.id, parent };
+        for series in self.series_of(coll, parent) {
             let mut after = None;
             loop {
                 let page = self.store.series_chunks(tenant, space, series, after, crate::series::INDEX_PAGE).await?;

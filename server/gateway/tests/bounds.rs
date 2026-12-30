@@ -12,11 +12,11 @@ use jsonwebtoken::{EncodingKey, Header, encode};
 use teisync::{Client, Config, SpaceId, SyncStatus, WsTransport};
 use teisync_auth::{KeySource, StaticKey, TenantAuthenticator, TenantConfig, account_id};
 use teisync_bus::MemoryBus;
-use teisync_client::{Incoming, Outgoing};
+use teisync_client::{About, Incoming, Outgoing};
 use teisync_foundation::{Clock, DeviceId, ErrorKind, Seq, SystemClock, TenantId};
 use teisync_gateway::{Bounds, Gateway, router};
 use teisync_schema::Schema;
-use teisync_server_core::{ROLE_ADMIN, Server};
+use teisync_server_core::{ROLE_ADMIN, ReadBy, Server};
 use teisync_storage::{Member, MemberState, NewSpace, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 use teisync_wire::ClientCodec;
@@ -65,7 +65,11 @@ async fn fixture(bounds: Bounds) -> Fixture {
     store.migrate().await.unwrap();
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let server = Arc::new(Server::new(Arc::new(store), Some(schema.clone()), clock.clone()));
+    // A read with no memory free is refused soon.
+    let mut config = teisync_server_core::Config::default();
+    config.limits.reads.wait = Duration::from_millis(200);
+    let server = Server::new(Arc::new(store), Some(schema.clone()), clock.clone()).with_config(config);
+    let server = Arc::new(server);
     let tenant = TenantId::new_random();
     let keys = KeySource::Static(vec![StaticKey::Hs256DevOnly { kid: None, secret: SECRET.to_vec() }]);
     let auth = TenantAuthenticator::new(vec![TenantConfig::new(tenant, ISS, vec!["teisync".into()], keys)]).unwrap();
@@ -175,7 +179,10 @@ async fn a_device_that_does_not_read_is_closed_as_slow() {
         send(&mut ws, &mut codec, Outgoing::Pull { space: f.space, after: Seq::ZERO }).await;
     }
     let slow = || teisync_telemetry::metrics().encode().contains("teisync_connections_closed_total{reason=\"slow\"}");
+    let reads = f.gw.server.reads();
+    let mut most = 0;
     for _ in 0..500 {
+        most = most.max(reads.held());
         if slow() {
             break;
         }
@@ -193,6 +200,8 @@ async fn a_device_that_does_not_read_is_closed_as_slow() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(dropped, "the slow device's socket is still open");
+    assert!(most > 0, "pages the device doesn't take are counted");
+    assert_eq!(held(&f).await, 0, "and nothing once it is gone");
 
     // A device that reads keeps working.
     let (mut ws, mut codec) = raw(&f).await;
@@ -257,6 +266,72 @@ async fn live_subscriptions_per_connection_are_capped() {
         }
     }
     assert_eq!(ids, vec![2, 3]);
+}
+
+/// What reads hold, once it is nothing or 2 s went by.
+async fn held(f: &Fixture) -> u64 {
+    for _ in 0..100 {
+        if f.gw.server.reads().held() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    f.gw.server.reads().held()
+}
+
+/// With its account's memory for reads taken, a device's requests are refused with a time to come back, about the pull
+/// or the connection; a live update it can't be sent closes the connection. With memory free, all is as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_with_no_memory_free_is_told_when_to_come_back() {
+    let f = fixture(Bounds::default()).await;
+    let (coll, rec) = (teisync_foundation::CollectionId(1), teisync_foundation::RecordId::new_v7(1));
+    let op = teisync_merge::Op::Create { coll, rec, fields: vec![(teisync_foundation::FieldTag(1), "x".into())] };
+    f.gw.server.write_as_server(f.tenant, f.space, vec![op]).await.unwrap();
+    let key = teisync_storage::RecordKey { coll, rec };
+    f.gw.publish_window(f.tenant, "feed", "", f.space, &[key]).await.unwrap();
+    let account = ReadBy::Account(f.tenant, account_id(f.tenant, ISS, "rider-1"));
+    let take = async || f.gw.server.reads().reserve(account, u64::MAX).await.unwrap();
+    let subscribe = |id| Outgoing::Subscribe {
+        id,
+        stream: "feed".into(),
+        params: BTreeMap::new(),
+        have: Vec::new(),
+        have_filter: Vec::new(),
+        positions: Vec::new(),
+    };
+    let refusal = async |ws: &mut Raw, codec: &mut ClientCodec| loop {
+        if let Incoming::Error { kind, about, retry_after_ms, .. } = next(ws, codec).await.unwrap() {
+            return (kind, about, retry_after_ms);
+        }
+    };
+
+    let (mut ws, mut codec) = raw(&f).await;
+    send(&mut ws, &mut codec, subscribe(1)).await;
+    assert!(matches!(answer(&mut ws, &mut codec).await, Incoming::Window { .. }));
+    assert_eq!(held(&f).await, 0);
+
+    let taken = take().await;
+    send(&mut ws, &mut codec, Outgoing::Pull { space: f.space, after: Seq::ZERO }).await;
+    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, Some(About::Pull(f.space)), 5000));
+    send(&mut ws, &mut codec, subscribe(2)).await;
+    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, None, 5000));
+    drop(taken);
+    send(&mut ws, &mut codec, subscribe(2)).await;
+    assert!(matches!(answer(&mut ws, &mut codec).await, Incoming::Window { id: 2, .. }));
+
+    // The window it follows is published again, and there is no memory to read it.
+    let taken = take().await;
+    f.gw.publish_window(f.tenant, "feed", "", f.space, &[key]).await.unwrap();
+    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, None, 5000));
+    while next(&mut ws, &mut codec).await.is_some() {}
+
+    // A new connection gets its welcome, is refused its catch-up, and closes too.
+    let (mut ws, mut codec) = raw(&f).await;
+    assert!(matches!(next(&mut ws, &mut codec).await, Some(Incoming::Welcome { .. })));
+    assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, None, 5000));
+    assert_eq!(next(&mut ws, &mut codec).await, None);
+    drop(taken);
+    assert_eq!(held(&f).await, 0);
 }
 
 /// The next window or refusal of a subscription.

@@ -17,7 +17,7 @@ use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use teisync_auth::{Authenticator, account_id};
 use teisync_blobs::{BlobId, blob_prefix};
 use teisync_blobstore::{BlobStore, ObjectStream};
@@ -25,10 +25,10 @@ use teisync_bus::Bus;
 use teisync_foundation::{
     AccountId, CollectionId, ErrorKind, Hlc, Points, RecordId, SeriesKey, SpaceId, SpaceStatus, TenantId,
 };
-use teisync_gateway::{Gateway, RequestId};
+use teisync_gateway::{Gateway, RequestId, answer, reads_full};
 use teisync_schema::CollectionKind;
 use teisync_server_core::events::status_name;
-use teisync_server_core::{Actor, CoreError, SeriesRange, account_key, ops_from_json};
+use teisync_server_core::{Actor, CoreError, PAGE_ROOM, ReadBy, ReadRoom, SeriesRange, account_key, ops_from_json};
 use teisync_storage::{
     AuditEntry, Member, MemberState, NewSpace, ParentUpdate, RecordKey, SpaceInfo, SpaceMode, SpaceUpdate, StoreError,
     SyncStore,
@@ -678,6 +678,12 @@ impl<S, A, B> Admin<S, A, B> {
             }
         }
         scope.ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "admin token required"))
+    }
+
+    /// Room for a page this request reads (design §8.4), from the backend's part of the node's; held until the answer is
+    /// written.
+    pub(crate) async fn read_room(&self) -> Result<ReadRoom, Response> {
+        self.gw.server.reads().reserve(ReadBy::Backend, PAGE_ROOM).await.map_err(|full| reads_full(&full))
     }
 
     /// The issuer a subject is from: the one given (it must be the tenant's), else the tenant's only one.
@@ -2124,6 +2130,7 @@ async fn read_series<S: SyncStore, A: Authenticator, B: Bus>(
     let series = a.series_key(&collection, &parent)?;
     let limit = q.limit.unwrap_or(DEFAULT_POINTS).clamp(1, MAX_POINTS) as usize;
     let range = SeriesRange { from: q.from, to: q.to, limit };
+    let room = a.read_room().await?;
     let read = a.gw.server.read_series(tenant, space, series, range).await.map_err(|e| series_fail(&e))?;
     let points: usize = read.parts.iter().map(|p| p.points.len()).sum();
     let detail =
@@ -2133,20 +2140,36 @@ async fn read_series<S: SyncStore, A: Authenticator, B: Bus>(
         .more
         .then(|| read.parts.last().and_then(|p| p.points.keys().last()).map(|k| k.saturating_add(1)))
         .flatten();
-    let parts: Vec<_> = read
-        .parts
-        .iter()
-        .map(|p| {
-            serde_json::json!({
-                "seq": p.seq,
-                "id": p.id.to_string(),
-                "change": p.change.0,
-                "columns": p.points.columns(),
-                "values": p.points.values(),
-            })
-        })
-        .collect();
-    Ok(Json(serde_json::json!({ "parts": parts, "more": read.more, "next_from": next_from })).into_response())
+    // Written without a tree of its numbers.
+    let parts = read.parts.iter().map(|p| PartJson {
+        seq: p.seq,
+        id: p.id.to_string(),
+        change: p.change.0,
+        columns: p.points.columns(),
+        values: p.points.values(),
+    });
+    let page = SeriesJson { parts: parts.collect(), more: read.more, next_from };
+    let body = serde_json::to_vec(&page)
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "the series couldn't be written"))?;
+    drop(page);
+    drop(read);
+    Ok(answer("application/json", body, room))
+}
+
+#[derive(Serialize)]
+struct SeriesJson<'a> {
+    parts: Vec<PartJson<'a>>,
+    more: bool,
+    next_from: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct PartJson<'a> {
+    seq: u64,
+    id: String,
+    change: u64,
+    columns: usize,
+    values: &'a [i64],
 }
 
 /// A page of a series' points.
@@ -2334,6 +2357,12 @@ async fn export_space<S: SyncStore, A: Authenticator, B: Bus>(
     let schema = a.gw.server.schema().map(|s| &**s);
     let (collections, latest) = (crate::export::collections(schema), crate::export::latest(schema));
     let residency = a.residency.tenants.get(&tenant).cloned();
-    let body = crate::export::body(a.store.clone(), (tenant, residency), info, collections, latest);
+    let body = crate::export::body(
+        (a.store.clone(), a.gw.server.reads().clone()),
+        (tenant, residency),
+        info,
+        collections,
+        latest,
+    );
     Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
 }

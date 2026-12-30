@@ -32,9 +32,9 @@ use serde_json::{Value, json};
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_foundation::TenantId;
-use teisync_gateway::RequestId;
+use teisync_gateway::{RequestId, answer};
 use teisync_server_core::events::{MAX_OLD_SECRETS, Origin, WHSEC, render, valid_feed_name};
-use teisync_server_core::{FeedKind, FeedSpec, Format, OldSecret, OnFull};
+use teisync_server_core::{FeedKind, FeedSpec, Format, OldSecret, OnFull, ReadRoom};
 use teisync_storage::{FeedId, OutboxEvent, OutboxPick, OutboxPos, OutboxState, SyncStore};
 use teisync_telemetry::metrics;
 
@@ -502,6 +502,24 @@ fn shown(e: &OutboxEvent) -> Value {
     v
 }
 
+/// A page of events as JSON, written one at a time: `{"events"}`, with `next` when given.
+fn events_page(events: Vec<OutboxEvent>, next: Option<&Value>, room: ReadRoom) -> Response {
+    let mut out = b"{\"events\":[".to_vec();
+    for (i, e) in events.into_iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        // Writing JSON to a Vec can't fail.
+        let _ = serde_json::to_writer(&mut out, &shown(&e));
+    }
+    out.push(b']');
+    if let Some(next) = next {
+        out.extend_from_slice(format!(",\"next\":{next}").as_bytes());
+    }
+    out.push(b'}');
+    answer("application/json", out, room)
+}
+
 /// A feed's definition as shown: never its secrets; for old ones, only when each stops signing.
 fn spec_json(spec: &FeedSpec) -> Value {
     let mut v = serde_json::to_value(spec).unwrap_or_default();
@@ -903,6 +921,7 @@ async fn read_events<S: SyncStore, A: Authenticator, B: Bus>(
         let (id, _) = a.feed_of(scope, &name, false).await?;
         let limit = q.limit.unwrap_or(DEFAULT_EVENTS).clamp(1, MAX_EVENTS);
         let after = OutboxPos(q.after.unwrap_or(0));
+        let room = a.read_room().await?;
         let events = a.store.outbox_read(&id, state, after, limit).await.map_err(|e| store_fail(&e))?;
         let next = match events.last() {
             Some(last) if events.len() == limit as usize => Some(last.pos.0),
@@ -913,7 +932,7 @@ async fn read_events<S: SyncStore, A: Authenticator, B: Bus>(
             }
             None => None,
         };
-        Ok(Json(json!({ "events": events.iter().map(shown).collect::<Vec<_>>(), "next": next })).into_response())
+        Ok(events_page(events, Some(&json!(next)), room))
     };
     result.await.unwrap_or_else(|r| r)
 }
@@ -947,13 +966,15 @@ async fn lease_events<S: SyncStore, A: Authenticator, B: Bus>(
         let body = body.map(|Json(b)| b).unwrap_or_default();
         let (id, _) = a.feed_of(scope, &name, true).await?;
         let limit = body.limit.unwrap_or(DEFAULT_EVENTS).clamp(1, MAX_EVENTS);
+        // Before the lease: refused, no event is anyone's.
+        let room = a.read_room().await?;
         let secs = body.lease_secs.unwrap_or(60).clamp(1, MAX_LEASE_SECS);
         let events = a
             .store
             .outbox_lease(&id, now_ms() as i64, (secs * 1000) as i64, limit)
             .await
             .map_err(|e| store_fail(&e))?;
-        Ok(Json(json!({ "events": events.iter().map(shown).collect::<Vec<_>>() })).into_response())
+        Ok(events_page(events, None, room))
     };
     result.await.unwrap_or_else(|r| r)
 }

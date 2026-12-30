@@ -18,11 +18,14 @@
 //! stream without its `end` line was cut short.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use base64::Engine;
 use futures_util::Stream;
 use teisync_foundation::{AccountId, CollectionId, RecordId, Seq, TenantId};
+use teisync_gateway::held;
+use teisync_server_core::{CoreError, PAGE_ROOM, ReadBudget, ReadBy, ReadRoom};
 use teisync_storage::{Limit, SpaceInfo, StoreError, StoredChange, SyncStore};
 
 /// Rows per page read from storage.
@@ -43,6 +46,7 @@ enum Phase {
 
 struct Export<S> {
     store: Arc<S>,
+    reads: ReadBudget,
     tenant: TenantId,
     space: SpaceInfo,
     /// The tenant's residency label (`[[tenants]] residency`), carried on the space line.
@@ -81,7 +85,7 @@ fn change_line(out: &mut Vec<u8>, c: &StoredChange) {
 
 impl<S: SyncStore> Export<S> {
     /// The next chunk of lines, or `None` when done.
-    async fn next(&mut self) -> Result<Option<Bytes>, StoreError> {
+    async fn next(&mut self) -> Result<Option<Vec<u8>>, StoreError> {
         let (t, s) = (self.tenant, self.space.id);
         let mut out = Vec::new();
         match self.phase {
@@ -110,7 +114,7 @@ impl<S: SyncStore> Export<S> {
             Phase::Kept(i, after) => {
                 let Some(&coll) = self.latest.get(i) else {
                     self.phase = Phase::Changes(Seq(self.space.floor.0.saturating_sub(1)));
-                    return Ok(Some(Bytes::new()));
+                    return Ok(Some(out));
                 };
                 let page = self.store.kv_page(t, s, coll, after, Limit { rows: PAGE, bytes: LOG_BYTES }).await?;
                 // Those from the floor to the head come with the log. One past the head replaced a kept change
@@ -143,7 +147,7 @@ impl<S: SyncStore> Export<S> {
             Phase::Records(i, after) => {
                 let Some(&coll) = self.collections.get(i) else {
                     self.phase = Phase::End;
-                    return Ok(Some(Bytes::new()));
+                    return Ok(Some(out));
                 };
                 let page = self.store.snapshot_page(t, s, coll, after, PAGE).await?;
                 for r in &page.records {
@@ -175,30 +179,42 @@ impl<S: SyncStore> Export<S> {
             }
             Phase::Done => return Ok(None),
         }
-        Ok(Some(Bytes::from(out)))
+        Ok(Some(out))
     }
+}
+
+/// How long an export waits for room for its next page, before it ends short: other reads give theirs back well within
+/// it, and the client's connection isn't idle for too long.
+const ROOM_WAIT: Duration = Duration::from_secs(60);
+
+/// Room for an export's next page.
+pub(crate) async fn room(reads: &ReadBudget) -> Result<ReadRoom, CoreError> {
+    Ok(reads.reserve_within(ReadBy::Backend, PAGE_ROOM, ROOM_WAIT).await?)
 }
 
 /// The export's body. `residency` is the tenant's label; `collections` are the schema's (records exist only with a
 /// schema), `latest` its kv collections that keep only their latest entries.
 pub(crate) fn body<S: SyncStore>(
-    store: Arc<S>,
+    (store, reads): (Arc<S>, ReadBudget),
     (tenant, residency): (TenantId, Option<String>),
     space: SpaceInfo,
     collections: Vec<CollectionId>,
     latest: Vec<CollectionId>,
 ) -> Body {
-    let state = Export { store, tenant, space, residency, collections, latest, phase: Phase::Space, counts: [0; 3] };
+    let state =
+        Export { store, reads, tenant, space, residency, collections, latest, phase: Phase::Space, counts: [0; 3] };
     Body::from_stream(stream(state))
 }
 
-fn stream<S: SyncStore>(state: Export<S>) -> impl Stream<Item = Result<Bytes, StoreError>> + Send {
+fn stream<S: SyncStore>(state: Export<S>) -> impl Stream<Item = Result<Bytes, CoreError>> + Send {
     futures_util::stream::try_unfold(state, |mut st| async move {
+        // Room for one page at a time (design §8.4): it goes back once the client has taken the page.
+        let room = room(&st.reads).await?;
         // Skip empty chunks (a collection with no records) without ending the stream.
         loop {
             match st.next().await? {
                 Some(b) if b.is_empty() => {}
-                Some(b) => return Ok(Some((b, st))),
+                Some(b) => return Ok(Some((held(b, room), st))),
                 None => return Ok(None),
             }
         }
@@ -272,6 +288,7 @@ mod tests {
         let batch = CommitBatch { entries: vec![BatchEntry::Accept(change(5, key(2)))], ..CommitBatch::default() };
         store.begin_write(t, s).await.unwrap().commit(batch).await.unwrap();
         let mut export = Export {
+            reads: ReadBudget::new(teisync_server_core::ReadLimits::default()),
             store: store.clone(),
             tenant: t,
             space: info,

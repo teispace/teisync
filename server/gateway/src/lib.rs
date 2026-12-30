@@ -38,6 +38,7 @@ pub mod openapi;
 mod ops;
 mod push;
 mod queue;
+mod reads;
 mod records;
 mod rest;
 mod scheduled;
@@ -72,6 +73,7 @@ pub use members::members_router;
 pub use ops::{READY_TIMEOUT, REQUEST_ID, RequestId, observe, ops_router};
 pub use push::{MAX_PER_DEVICE as MAX_PUSH_TARGETS, NotifyIn, ToIn, notify_refusal, push_router};
 pub use queue::{Bounds, OutRx, OutTx, outbound};
+pub use reads::{answer, held, reads_full};
 pub use records::{read_refusal, records_router};
 pub use scheduled::{armed_topic, listen_armed};
 pub use sessions::{REFRESH_GRACE, SessionApi, sessions_router};
@@ -81,6 +83,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 pub use support::{support_router, support_shown};
 pub use tls::{HANDSHAKE_TIMEOUT, MAX_HANDSHAKES, TlsFiles, TlsListener, server_config as tls_server_config};
 
+use reads::RulePages;
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
 use teisync_client::{About, Incoming, Outgoing, PushOutcome};
@@ -88,7 +91,8 @@ use teisync_foundation::{
     AccountId, BucketId, BucketPos, Clock, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceStatus, TenantId, Value,
 };
 use teisync_server_core::{
-    ConnBuckets, CoreError, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session, SpaceErased, Who, WindowHeld,
+    CatchUp, ConnBuckets, CoreError, Greeting, KeyPosted, Limited, Pushed, Ranked, ReadBy, ReadRoom, ReadsFull,
+    RuleAnswer, Server, Session, SpaceErased, WINDOW_ROOM, Who,
 };
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
@@ -141,6 +145,7 @@ impl<S, A, B: Bus> Gateway<S, A, B> {
 impl<S, A, B> Gateway<S, A, B> {
     /// A gateway with the default timeouts.
     pub fn new(server: Arc<Server<S>>, auth: Arc<A>, bus: Arc<B>, clock: Arc<dyn Clock>) -> Self {
+        reads::count(server.reads());
         Self {
             inspect: Arc::new(Inspect::new(clock.clone())),
             server,
@@ -200,6 +205,15 @@ fn bucket_topic(tenant: TenantId, space: SpaceId, bucket: BucketId) -> Topic {
 #[derive(Default)]
 struct LiveRules(HashMap<u64, LiveRule>);
 
+impl LiveRules {
+    /// Subscription `id`'s device was sent these buckets up to there.
+    fn at(&mut self, id: u64, sent: &[(SpaceId, BucketId, BucketPos)]) {
+        if let Some(live) = self.0.get_mut(&id) {
+            live.at(sent);
+        }
+    }
+}
+
 /// One sync-rule subscription: its stream and parameters, how far the device has been sent each bucket, and the
 /// task following each bucket's topic.
 struct LiveRule {
@@ -207,6 +221,18 @@ struct LiveRule {
     params: BTreeMap<String, Value>,
     positions: Vec<(SpaceId, BucketId, BucketPos)>,
     follows: HashMap<(SpaceId, BucketId), JoinHandle<()>>,
+}
+
+impl LiveRule {
+    /// The device was sent these buckets up to there.
+    fn at(&mut self, sent: &[(SpaceId, BucketId, BucketPos)]) {
+        for &(space, bucket, pos) in sent {
+            match self.positions.iter_mut().find(|(s, b, _)| *s == space && *b == bucket) {
+                Some(p) => p.2 = pos,
+                None => self.positions.push((space, bucket, pos)),
+            }
+        }
+    }
 }
 
 impl Drop for LiveRule {
@@ -244,11 +270,11 @@ impl Subs<'_> {
     }
 }
 
-/// A window a provider ranked: the subscription, its stream and parameters, and the server's answer.
-type ProvidedAnswer = (u64, String, BTreeMap<String, Value>, Result<(Incoming, WindowHeld), CoreError>);
+/// A subscription whose window a provider ranked, its records still to be read.
+type ProvidedAnswer = (WindowAsk, Result<Ranked, CoreError>);
 
-/// A subscription waiting its turn to ask the app's backend.
-struct ProviderAsk {
+/// A subscription to a window: waiting its turn to ask the app's backend, or for its records to be read.
+struct WindowAsk {
     id: u64,
     stream: String,
     params: BTreeMap<String, Value>,
@@ -262,7 +288,7 @@ struct ProviderAsk {
 #[derive(Default)]
 struct ProviderAsks {
     asking: HashSet<u64>,
-    waiting: VecDeque<ProviderAsk>,
+    waiting: VecDeque<WindowAsk>,
 }
 
 /// A connection's windows being ranked by the app's backend: answers arrive on `tx`'s channel; `asks` holds the
@@ -364,26 +390,53 @@ const ROUTINE_CLOSES: [&str; 5] = ["idle", "expired", "renew", "reauth", "device
 impl Conn {
     /// Sends messages; `false` when the device is gone.
     async fn send(&mut self, msgs: Vec<Incoming>) -> bool {
+        self.send_held(msgs, None).await
+    }
+
+    /// Sends messages read in `room`, which shrinks to their frames and goes back as the socket takes them.
+    async fn send_held(&mut self, msgs: Vec<Incoming>, mut room: Option<ReadRoom>) -> bool {
         for m in &msgs {
             self.note(m);
         }
+        let mut frames = Vec::with_capacity(msgs.len());
         for m in msgs {
             let Ok(frame) = self.codec.encode(m, self.epoch) else { continue };
-            if !self.raw(encode_frame(&frame)).await {
+            frames.push(encode_frame(&frame));
+        }
+        if let Some(room) = &mut room {
+            room.settle(frames.iter().map(Vec::len).sum());
+        }
+        for frame in frames {
+            let held = room.as_mut().map(|r| r.split(frame.len()));
+            if !self.raw(frame, held).await {
                 return false;
             }
         }
         true
     }
 
+    /// Answers a request that failed.
+    async fn failed(&mut self, op: &'static str, e: &CoreError, about: Option<About>) {
+        if let CoreError::ReadsFull(full) = e {
+            return self.reads_full(full, about).await;
+        }
+        log_failure(op, e);
+        self.error_about(e.kind(), e.to_string(), about).await;
+    }
+
+    /// Refuses a request for want of room to read; the device asks again after the wait.
+    async fn reads_full(&mut self, full: &ReadsFull, about: Option<About>) {
+        self.reply_error(ErrorKind::Quota, full.to_string(), about, full.retry_after_ms).await;
+    }
+
     /// Sends an encoded frame; `false` when the device is gone, or reads so slowly that the queue stayed full
     /// for [`Bounds::slow_send`] (then the connection closes for `slow`).
-    async fn raw(&mut self, frame: Vec<u8>) -> bool {
+    async fn raw(&mut self, frame: Vec<u8>, held: Option<ReadRoom>) -> bool {
         metrics().frame("out", frame.len());
         if let Some(c) = &self.cell {
             c.sent(self.ins.now());
         }
-        match self.tx.send(frame).await {
+        match self.tx.send_held(frame, held).await {
             Ok(()) => true,
             Err(queue::SendError::Slow) => {
                 self.reason = "slow";
@@ -608,6 +661,15 @@ fn count_push(p: &Pushed) {
     }
 }
 
+/// Counts the bootstrap pages among `replies`.
+fn count_snapshots(replies: &[Incoming]) {
+    for r in replies {
+        if let Incoming::Snapshot { records, kv, .. } = r {
+            metrics().snapshot_page(records.len() + kv.len());
+        }
+    }
+}
+
 /// Logs a failed request when the server, not the client, is at fault.
 fn log_failure(op: &'static str, e: &teisync_server_core::CoreError) {
     let kind = e.kind();
@@ -634,6 +696,11 @@ fn listed_awake(welcome: Option<&Incoming>) -> Vec<SpaceId> {
     }
 }
 
+/// Whose room a session's reads take.
+const fn reads_as(session: &Session) -> ReadBy {
+    ReadBy::Account(session.tenant, session.account)
+}
+
 /// Whether two `Welcome`s list the same spaces, with the same roles and statuses, in any order.
 fn same_grants(a: Option<&Incoming>, b: &Incoming) -> bool {
     let list = |m: &Incoming| match m {
@@ -655,8 +722,8 @@ struct Covered {
 }
 
 impl Covered {
-    fn of(catch_up: &[Incoming]) -> Self {
-        let mut c = Self::default();
+    /// Counts what `catch_up` told the device.
+    fn see(&mut self, catch_up: &[Incoming]) {
         let raise = |m: &mut HashMap<SpaceId, teisync_foundation::Seq>, space, seq| {
             let e = m.entry(space).or_default();
             *e = (*e).max(seq);
@@ -664,14 +731,13 @@ impl Covered {
         for msg in catch_up {
             match msg {
                 Incoming::Changes { space, after, changes } => {
-                    raise(&mut c.changes, *space, changes.last().map_or(*after, |(s, _)| *s));
+                    raise(&mut self.changes, *space, changes.last().map_or(*after, |(s, _)| *s));
                 }
-                Incoming::Poke { space, seq } => raise(&mut c.changes, *space, *seq),
-                Incoming::KeyPoke { space, seq } => raise(&mut c.keys, *space, *seq),
+                Incoming::Poke { space, seq } => raise(&mut self.changes, *space, *seq),
+                Incoming::KeyPoke { space, seq } => raise(&mut self.keys, *space, *seq),
                 _ => {}
             }
         }
-        c
     }
 }
 
@@ -755,7 +821,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return;
         }
         conn.op = "hello";
-        let (mut session, welcome) = match self.server.hello(principal.tenant, principal.account, &msg).await {
+        let greeting = match self.server.greet(principal.tenant, principal.account, &msg).await {
             Ok(r) => r,
             Err(CoreError::DeviceRevoked) => {
                 metrics().request("hello", false, start.elapsed());
@@ -768,6 +834,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 return conn.error(e.kind(), e.to_string()).await;
             }
         };
+        let Greeting { mut session, welcome, catch_up } = greeting;
         if principal.device.is_some_and(|d| d != session.device) {
             metrics().request("hello", false, start.elapsed());
             return conn.error(ErrorKind::Forbidden, "the token is for another device").await;
@@ -795,14 +862,23 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             conn.cell = Some(self.inspect.opened(who, conn.read_only, *schema, &session.spaces, cursors));
         }
         tracing::debug!("connection open");
-        let covered = Covered::of(&welcome);
+        let mut covered = Covered::default();
         let granted = welcome.first().cloned();
         // The account feed's cursor, once the device reads it: what moved since is sent as a partial list.
         let mut feed_cursor = feed_of(granted.as_ref()).map(|f| f.cursor.clone());
         if !conn.send(welcome).await {
             return;
         }
-        // The catch-up was read before the subscriptions above: what was committed in between reached neither.
+        // The catch-up, a page at a time: each is read once the one before is queued.
+        for step in catch_up {
+            if *stop.borrow_and_update() {
+                return self.go_elsewhere(&mut conn).await;
+            }
+            if !self.catch_up(&mut conn, &session, step, &mut covered).await {
+                return;
+            }
+        }
+        // The handshake was read before the subscriptions above: what was committed in between reached neither.
         if let Some(cursor) = &mut feed_cursor {
             if !self.feed_past(&mut conn, &session, cursor, granted.as_ref()).await {
                 return;
@@ -876,32 +952,20 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         return;
                     }
                 }
-                Some((id, stream, params, result)) = provided_rx.recv() => {
+                Some((ask, ranked)) = provided_rx.recv() => {
                     // The app's backend ranked a window the device subscribed to; the next one waiting asks now.
-                    let asked = provided.asks().asking.remove(&id);
+                    let asked = provided.asks().asking.remove(&ask.id);
                     self.ask_waiting(&session, &provided);
                     if !asked {
                         continue;
                     }
-                    if !self.took_window(&mut conn, &session, id, stream, params, result, &mut windows, &win_tx).await {
+                    if !self.window(&mut conn, &session, ask, Some(ranked), &mut windows, &win_tx).await {
                         return;
                     }
                 }
                 Some(id) = win_rx.recv() => {
-                    // The window was published again: send the new list. Only a published one: a poke never makes
-                    // every subscriber's connection call the app's backend.
-                    let Some((stream, params, _, have)) = windows.0.get_mut(&id) else { continue };
-                    let known = teisync_server_core::Have::exact(have.iter().copied());
-                    let Ok(Some((reply, held))) =
-                        self.server.published_window(&session, id, stream, params, &known).await
-                    else {
-                        continue;
-                    };
-                    // Refused, the device keeps what it has.
-                    if matches!(reply, Incoming::Window { .. }) {
-                        *have = held.listed.into_iter().collect();
-                    }
-                    if !conn.send(vec![reply]).await {
+                    // The window was published again: send the new list.
+                    if !self.reread_window(&mut conn, &session, id, &mut windows).await {
                         return;
                     }
                 }
@@ -932,16 +996,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                                 }
                                 // Windows cut restricted records by role too: each is sent again for the new one.
                                 if membership {
-                                    for (&id, (stream, params, _, have)) in &mut windows.0 {
-                                        let known = teisync_server_core::Have::exact(have.iter().copied());
-                                        let Ok(Some((reply, held))) = self.server.published_window(&session, id, stream, params, &known).await else {
-                                            continue;
-                                        };
-                                        // Refused, the device keeps what it has.
-                                        if matches!(reply, Incoming::Window { .. }) {
-                                            *have = held.listed.into_iter().collect();
-                                        }
-                                        ok = ok && conn.send(vec![reply]).await;
+                                    let ids: Vec<u64> = windows.0.keys().copied().collect();
+                                    for id in ids {
+                                        ok = ok && self.reread_window(&mut conn, &session, id, &mut windows).await;
                                     }
                                 }
                                 ok
@@ -1020,6 +1077,36 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
     }
 
+    /// Sends one step of the handshake's catch-up; `false` ends the connection (the device comes back, from where these
+    /// pages brought it).
+    async fn catch_up(&self, conn: &mut Conn, session: &Session, step: CatchUp, covered: &mut Covered) -> bool {
+        let (msgs, room) = match step {
+            CatchUp::Say(msg) => (vec![msg], None),
+            CatchUp::Pull { space, after } => {
+                let room = match self.server.reads().reserve(reads_as(session), self.server.pull_room()).await {
+                    Ok(room) => room,
+                    Err(full) => {
+                        conn.reason = "reads";
+                        conn.reads_full(&full, None).await;
+                        return false;
+                    }
+                };
+                match self.server.pull(session, space, after).await {
+                    Ok(msgs) => (msgs, Some(room)),
+                    // Left or deleted since the handshake listed it: the account's own topic says so next.
+                    Err(e) if matches!(e.kind(), ErrorKind::Forbidden | ErrorKind::NotFound) => return true,
+                    Err(e) => {
+                        log_failure("hello", &e);
+                        conn.error(e.kind(), e.to_string()).await;
+                        return false;
+                    }
+                }
+            }
+        };
+        covered.see(&msgs);
+        conn.send_held(msgs, room).await
+    }
+
     /// The server is shutting down: asks the device to reconnect after a short, spread-out wait (to another node).
     async fn go_elsewhere(&self, conn: &mut Conn) {
         let (lo, hi) = RECONNECT_SPREAD_MS;
@@ -1037,7 +1124,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 if let Some(c) = &conn.cell {
                     c.served(space, seq);
                 }
-                conn.raw(p.to_vec()).await
+                conn.raw(p.to_vec(), None).await
             }
             Delivery::Event(ev) => conn.send(vec![Incoming::Poke { space, seq: ev.seq }]).await,
             Delivery::Lagged { .. } => {
@@ -1097,7 +1184,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     | None => true,
                 }
             }
-            Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec()).await,
+            Delivery::Event(BusEvent { payload: Some(p), .. }) => conn.raw(p.to_vec(), None).await,
             Delivery::Event(_) => self.resync(conn, session, live, eph).await,
             Delivery::Lagged { .. } => {
                 metrics().bus_lagged("account");
@@ -1292,7 +1379,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         let Outgoing::Subscribe { id, stream, params, have, have_filter, positions } = msg else { return true };
         {
-            let ruled = self.server.subscribe_rules(session, id, &stream, &params, &positions, None).await;
+            let mut pages = RulePages::new(conn, self.server.reads(), reads_as(session), false);
+            let ruled = self.server.read_rules(session, id, &stream, &params, &positions, None, &mut pages).await;
+            let (gone, sent) = (pages.gone, pages.sent);
+            if gone {
+                return false;
+            }
+            if ruled.is_err() {
+                subs.rules.at(id, &sent);
+            }
             match ruled {
                 Ok(Some(answer)) => {
                     metrics().request(op, true, start.elapsed());
@@ -1301,6 +1396,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     return self.took_rules(conn, session, subs.rules, subs.rule_tx, id, answer, true).await;
                 }
                 Ok(None) => {}
+                Err(CoreError::ReadsFull(full)) => {
+                    metrics().request(op, false, start.elapsed());
+                    // About the connection: the device comes back and subscribes from where these pages brought it.
+                    conn.reads_full(&full, None).await;
+                    return true;
+                }
                 Err(e) => {
                     metrics().request(op, false, start.elapsed());
                     log_failure(op, &e);
@@ -1310,18 +1411,17 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             let have = teisync_server_core::Have::new(have, &have_filter);
             if self.server.provides(&stream) {
                 // The app's backend may rank it: asked off the loop, so a slow backend never holds the connection.
-                self.ask_provider(session, subs.provided, ProviderAsk { id, stream, params, have, op, start });
+                self.ask_provider(session, subs.provided, WindowAsk { id, stream, params, have, op, start });
                 return true;
             }
-            let result = self.server.subscribe(session, id, &stream, &params, &have).await;
-            metrics().request(op, result.is_ok(), start.elapsed());
-            self.took_window(conn, session, id, stream, params, result, subs.windows, subs.win_tx).await
+            let ask = WindowAsk { id, stream, params, have, op, start };
+            self.window(conn, session, ask, None, subs.windows, subs.win_tx).await
         }
     }
 
     /// Asks for a window the provider may rank on a task of its own, or after those already asking; its answer comes
     /// back on `provided`. The subscription limit counts it meanwhile.
-    fn ask_provider(&self, session: &Session, provided: &Provided, ask: ProviderAsk) {
+    fn ask_provider(&self, session: &Session, provided: &Provided, ask: WindowAsk) {
         {
             let mut asks = provided.asks();
             // Asked again while its answer is on the way: that answer serves both.
@@ -1343,32 +1443,46 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     fn ask_waiting(&self, session: &Session, provided: &Provided) {
         let mut asks = provided.asks();
         while asks.asking.len() < MAX_PROVIDED_IN_FLIGHT {
-            let Some(ProviderAsk { id, stream, params, have, op, start }) = asks.waiting.pop_front() else { break };
-            asks.asking.insert(id);
+            let Some(ask) = asks.waiting.pop_front() else { break };
+            asks.asking.insert(ask.id);
             let (server, tx, session) = (self.server.clone(), provided.tx.clone(), session.clone());
             tokio::spawn(async move {
-                let result = server.subscribe(&session, id, &stream, &params, &have).await;
-                metrics().request(op, result.is_ok(), start.elapsed());
-                let _ = tx.send((id, stream, params, result)).await;
+                let ranked = server.rank_window(&session, ask.id, &ask.stream, &ask.params).await;
+                let _ = tx.send((ask, ranked)).await;
             });
         }
     }
 
-    /// Sends a subscription's window (or why it has none) and follows its announcements: also when it is refused as too
-    /// large.
-    #[allow(clippy::too_many_arguments)]
-    async fn took_window(
+    /// Reads the window of a subscription (as the provider `ranked` it, else as it is published), sends it (or why there
+    /// is none) and follows its announcements: also when it is refused as too large.
+    async fn window(
         &self,
         conn: &mut Conn,
         session: &Session,
-        id: u64,
-        stream: String,
-        params: BTreeMap<String, Value>,
-        result: Result<(Incoming, WindowHeld), CoreError>,
+        WindowAsk { id, stream, params, have, op, start }: WindowAsk,
+        ranked: Option<Result<Ranked, CoreError>>,
         windows: &mut LiveWindows,
         win_tx: &mpsc::Sender<u64>,
     ) -> bool {
+        let mut room = None;
+        let result = async {
+            let ranked = match ranked {
+                Some(ranked) => ranked?,
+                None => Ranked::Published,
+            };
+            if !matches!(ranked, Ranked::Refused(_)) {
+                room = Some(self.server.reads().reserve(reads_as(session), WINDOW_ROOM).await?);
+            }
+            self.server.read_window(session, id, &stream, &params, ranked, &have).await
+        }
+        .await;
+        metrics().request(op, result.is_ok(), start.elapsed());
         match result {
+            Err(CoreError::ReadsFull(full)) => {
+                // About the connection, as for a rate limit: the device comes back and subscribes again.
+                conn.reads_full(&full, None).await;
+                true
+            }
             Ok((reply, held)) => {
                 // One refused as too large is followed too: the app may publish a smaller one.
                 if let Some(space) = held.space {
@@ -1378,7 +1492,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     let taken = matches!(reply, Incoming::Window { .. });
                     self.follow_window(session, id, space, stream, params, (held.listed, taken), windows, win_tx).await;
                 }
-                conn.send(vec![reply]).await
+                conn.send_held(vec![reply], room).await
             }
             Err(e) => {
                 log_failure("subscribe", &e);
@@ -1470,7 +1584,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             subs.forget(*id);
         }
         let about = msg.about();
-        let result = self.server.handle(session, msg).await;
+        let mut room = None;
+        let result = async {
+            if let Some(bytes) = self.server.room_for(&msg) {
+                room = Some(self.server.reads().reserve(reads_as(session), bytes).await?);
+            }
+            self.server.handle(session, msg).await
+        }
+        .await;
         metrics().request(op, result.is_ok(), start.elapsed());
         match result {
             Ok((replies, pushed)) => {
@@ -1480,23 +1601,42 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         metrics().plan_limited(l.scope, l.limit);
                     }
                 }
-                for r in &replies {
-                    if let Incoming::Snapshot { records, kv, .. } = r {
-                        metrics().snapshot_page(records.len() + kv.len());
-                    }
-                }
-                let ok = conn.send(replies).await;
+                count_snapshots(&replies);
+                let ok = conn.send_held(replies, room).await;
                 if let Some(p) = pushed {
                     self.publish(session.tenant, p).await;
                 }
                 ok
             }
             Err(e) => {
-                log_failure(op, &e);
-                conn.error_about(e.kind(), e.to_string(), about).await;
+                conn.failed(op, &e, about).await;
                 true
             }
         }
+    }
+
+    /// Sends subscription `id`'s window again, as published now. Only a published one: a poke never makes every
+    /// subscriber's connection call the app's backend. `false` ends the connection.
+    async fn reread_window(&self, conn: &mut Conn, session: &Session, id: u64, windows: &mut LiveWindows) -> bool {
+        let Some((stream, params, _, have)) = windows.0.get_mut(&id) else { return true };
+        let room = match self.server.reads().reserve(reads_as(session), WINDOW_ROOM).await {
+            Ok(room) => room,
+            Err(full) => {
+                // Nothing says so again until the next publish: the device comes back and subscribes then.
+                conn.reason = "reads";
+                conn.reads_full(&full, None).await;
+                return false;
+            }
+        };
+        let known = teisync_server_core::Have::exact(have.iter().copied());
+        let Ok(Some((reply, held))) = self.server.published_window(session, id, stream, params, &known).await else {
+            return true;
+        };
+        // Refused, the device keeps what it has.
+        if matches!(reply, Incoming::Window { .. }) {
+            *have = held.listed.into_iter().collect();
+        }
+        conn.send_held(vec![reply], Some(room)).await
     }
 
     /// Reads a sync-rule subscription again with the positions this connection sent the device: one bucket to the
@@ -1513,19 +1653,21 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     ) -> bool {
         let Some(live) = rules.0.get(&id) else { return true };
         let (stream, params, positions) = (live.stream.clone(), live.params.clone(), live.positions.clone());
-        match self.server.subscribe_rules(session, id, &stream, &params, &positions, only).await {
-            Ok(Some(mut answer)) => {
-                if only.is_some() {
-                    // A page that says nothing new is noise to the device.
-                    let news = |m: &Incoming| match m {
-                        Incoming::Rows { after, upto, records, removed, reset, .. } => {
-                            *reset || after != upto || !records.is_empty() || !removed.is_empty()
-                        }
-                        _ => true,
-                    };
-                    answer.msgs.retain(news);
-                }
-                self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await
+        // After a poke, a page that says nothing new is noise to the device.
+        let mut pages = RulePages::new(conn, self.server.reads(), reads_as(session), only.is_some());
+        let answer = self.server.read_rules(session, id, &stream, &params, &positions, only, &mut pages).await;
+        let (gone, sent) = (pages.gone, pages.sent);
+        if gone {
+            return false;
+        }
+        rules.at(id, &sent);
+        match answer {
+            Ok(Some(answer)) => self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await,
+            // Nothing says so again until the bucket's next change: the device comes back and reads it then.
+            Err(CoreError::ReadsFull(full)) => {
+                conn.reason = "reads";
+                conn.reads_full(&full, None).await;
+                false
             }
             // The stream is gone (a new schema) or storage failed: the device asks again when it reconnects.
             Ok(None) | Err(_) => true,
@@ -1589,12 +1731,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             }
             live.positions = answer.positions;
         } else {
-            for (space, bucket, pos) in answer.positions {
-                match live.positions.iter_mut().find(|(s, b, _)| *s == space && *b == bucket) {
-                    Some(p) => p.2 = pos,
-                    None => live.positions.push((space, bucket, pos)),
-                }
-            }
+            live.at(&answer.positions);
         }
         if let Some(c) = &conn.cell {
             c.rules(id, &live.stream, &live.positions);
@@ -1828,7 +1965,8 @@ mod tests {
     #[test]
     fn a_catch_up_covers_its_last_change_poke_and_key_poke() {
         let (a, b, k) = (SpaceId::new_v7(1), SpaceId::new_v7(2), SpaceId::new_v7(3));
-        let covered = Covered::of(&[
+        let mut covered = Covered::default();
+        covered.see(&[
             Incoming::Changes { space: a, after: Seq(4), changes: vec![] },
             Incoming::Changes { space: b, after: Seq(1), changes: vec![] },
             Incoming::Poke { space: b, seq: Seq(9) },

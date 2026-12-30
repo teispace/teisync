@@ -16,7 +16,7 @@ use teisync_merge::Op;
 use teisync_proto::MAX_FRAME_BYTES;
 use teisync_schema::Schema;
 use teisync_server_core::{
-    Config, FetchedRecords, Have, ROLE_READER, Reader, RecordsQuery, SearchQuery, Server, Session,
+    Config, FetchedRecords, Have, ROLE_READER, Reader, RecordsQuery, SearchQuery, SeriesRange, Server, Session,
 };
 use teisync_storage::{Member, MemberState, NewSpace, PAGE_BYTES, RecordKey, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
@@ -421,5 +421,78 @@ async fn a_new_streams_buckets_are_built_from_every_large_record() {
     let server = Server::new(Arc::new(SqliteStore::open(&w.path).await.unwrap()), Some(schema), Arc::new(SystemClock));
     assert_eq!(server.build_rules().await.unwrap().rows, 12);
     drop(server);
+    w.close();
+}
+
+/// A track past an answer's 8 MiB comes in parts of about 1 MiB, the same however often it is read, chunks added since
+/// left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_track_is_read_a_part_at_a_time() {
+    let mut w = World::empty(SCHEMA, Config::default()).await;
+    let (long, next) = (w.note("long", 10).await, w.note("next", 10).await);
+    for _ in 0..35 {
+        w.track(long).await;
+    }
+    let keys = [(NOTE, long), (NOTE, next)];
+    let reader = Reader::Account(w.account);
+    let (page, rest) = w.server.begin_fetch(w.tenant, w.space, reader, &keys).await.unwrap();
+    assert_eq!((page.records.len(), page.series.len(), page.more), (1, 0, true));
+    w.track(long).await;
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let mut rest = rest.clone().unwrap();
+        let mut parts = Vec::new();
+        while let Some(part) = w.server.rest_of_series(w.tenant, w.space, &mut rest).await.unwrap() {
+            assert!(part.len() <= 4, "{} changes of about 270 KB in one part", part.len());
+            parts.push(part);
+        }
+        seen.push(parts);
+    }
+    assert_eq!(seen[0].iter().map(Vec::len).sum::<usize>(), 35);
+    assert!(seen[0].iter().flatten().all(|(seq, _)| *seq <= page.as_of));
+    assert_eq!(seen[0], seen[1]);
+    // All at once, it holds the same; a short one comes with its record.
+    let whole = w.server.fetch_records(w.tenant, w.space, reader, &keys).await.unwrap();
+    assert_eq!((whole.records.len(), whole.series.len()), (1, 36));
+    let (page, rest) = w.server.begin_fetch(w.tenant, w.space, reader, &keys[1..]).await.unwrap();
+    assert_eq!((page.records.len(), rest.is_none()), (1, true));
+    w.close();
+}
+
+/// A series reads in the order of its chunks' numbers and ids, whatever order the log and the changes hold them in, and
+/// the same a few points at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_series_reads_in_order_whatever_the_log_holds() {
+    let mut w = World::empty(SCHEMA, Config::default()).await;
+    let note = w.note("n", 10).await;
+    let series = SeriesKey { coll: TRACK, parent: note };
+    // Each change's chunk numbers.
+    let changes: [&[u64]; 7] = [&[5, 1], &[7, 6, 2], &[4], &[3, 3, 9], &[1], &[8, 2], &[4, 5]];
+    for (n, numbers) in changes.iter().enumerate() {
+        let chunk = |(i, &seq): (usize, &u64)| {
+            let key = i64::try_from(seq * 100).unwrap();
+            let points = Points::new(2, vec![key, n as i64, key + 1, i as i64]).unwrap().encode();
+            let series = Some(teisync_merge::SeriesChunk { parent: note, seq, points });
+            Op::Append { coll: TRACK, rec: RecordId::new_v7(1), items: Vec::new(), series }
+        };
+        let ops = numbers.iter().enumerate().map(chunk).collect();
+        w.server.write_as_server(w.tenant, w.space, ops).await.unwrap();
+    }
+    let read = async |range| w.server.read_series(w.tenant, w.space, series, range).await.unwrap();
+    let whole = read(SeriesRange::default()).await;
+    let order: Vec<_> = whole.parts.iter().map(|p| (p.seq, p.id)).collect();
+    assert_eq!(order.len(), changes.iter().map(|c| c.len()).sum::<usize>());
+    assert!(order.is_sorted() && !whole.more, "{order:?}");
+    for limit in 1..=2 * order.len() + 1 {
+        let part = read(SeriesRange { limit, ..SeriesRange::default() }).await;
+        let points = |r: &teisync_server_core::SeriesRead| -> Vec<Vec<i64>> {
+            r.parts.iter().flat_map(|p| p.points.rows().map(<[i64]>::to_vec).collect::<Vec<_>>()).collect()
+        };
+        let all = points(&whole);
+        assert_eq!(points(&part), all[..limit.min(all.len())]);
+        assert_eq!(part.more, limit < all.len());
+    }
+    let some = read(SeriesRange { from: Some(300), to: Some(501), limit: 3 }).await;
+    assert_eq!((some.parts.iter().map(|p| p.seq).collect::<Vec<_>>(), some.more), (vec![3, 3], true));
     w.close();
 }

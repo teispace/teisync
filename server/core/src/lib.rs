@@ -21,6 +21,7 @@
 //! Not yet: re-running named mutations on the server, quotas and rates.
 
 mod access;
+mod budget;
 mod contacts;
 mod devices;
 mod error;
@@ -41,6 +42,7 @@ mod link;
 mod materialise;
 mod membership;
 pub mod notify;
+mod page_json;
 mod policy;
 mod provider;
 mod read;
@@ -67,6 +69,9 @@ use group::Waiting;
 use tokio::sync::oneshot;
 
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
+pub use budget::{
+    PAGE_ROOM, ROOM_PAGES, ReadBudget, ReadBy, ReadLimits, ReadObserver, ReadRoom, ReadsFull, WINDOW_ROOM,
+};
 pub use contacts::{ASK_TTL_MS, AskSide, CONTACTS_METHOD, MAX_ASK_ANSWER_BYTES, MAX_CONTACT_SET_BYTES, MAX_OPEN_ASKS};
 pub use devices::check_cert;
 pub use error::CoreError;
@@ -101,10 +106,10 @@ pub use read::{
     DEFAULT_READ_PAGE, FetchedMonths, FetchedRecords, MAX_FETCH, MAX_FETCH_MONTHS, MAX_MONTH_PAGE, MAX_READ_PAGE,
     MonthsStep, ReadRecord, Reader, RecordsPage, RecordsQuery,
 };
-pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
+pub use rules::{MAX_RULE_SPACES, PageSink, RuleAnswer, RulesBuilt, SPACE_PARAM};
 pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};
 pub use search::{DEFAULT_SEARCH_LIMIT, SearchBuilt, SearchHit, SearchPage, SearchQuery};
-pub use series::{SeriesAppended, SeriesPart, SeriesRange, SeriesRead};
+pub use series::{SERIES_PART_BYTES, SeriesAppended, SeriesPart, SeriesRange, SeriesRead, SeriesRest};
 pub use shares::{
     MAX_LIVE_SHARES, MAX_PIN_FAILURES, MAX_SHARE_BYTES, MAX_SHARE_TTL_MS, MIN_SHARE_TTL_MS, NewShare, ShareStatus,
 };
@@ -123,6 +128,31 @@ use teisync_storage::{
     NewSpace, PAGE_BYTES, RecordKey, RecordSlot, Rejection, SpaceAuthor, SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite,
     StoreError, StoredChange, SyncStore,
 };
+
+/// The answer to a `Hello` ([`Server::greet`]).
+#[derive(Debug)]
+pub struct Greeting {
+    /// The session it opened.
+    pub session: Session,
+    /// The `Welcome`, with the account feed's invitations.
+    pub welcome: Vec<Incoming>,
+    /// What comes after it, in order.
+    pub catch_up: Vec<CatchUp>,
+}
+
+/// One step of a device's catch-up after its `Welcome`.
+#[derive(Debug)]
+pub enum CatchUp {
+    /// The first page of `space`'s changes after `after` ([`Server::pull`]).
+    Pull {
+        /// The space.
+        space: SpaceId,
+        /// Where the device is in its log.
+        after: Seq,
+    },
+    /// This message.
+    Say(Incoming),
+}
 
 /// Limits, sizes and per-account defaults.
 #[derive(Clone, Debug)]
@@ -166,6 +196,23 @@ pub struct WindowHeld {
     pub space: Option<SpaceId>,
     /// The fingerprints of its records on the device (of a refused window: those found so far).
     pub listed: Vec<u64>,
+}
+
+/// A subscription's window before its records are read ([`Server::rank_window`]).
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Ranked {
+    /// A published window, found again as it is when it is read.
+    Published,
+    /// The window provider's list.
+    Provided(ProvidedWindow),
+    /// None: this answers the subscription.
+    Refused(Incoming),
+}
+
+/// The answer to a subscription no stream or window answers.
+fn no_stream(id: u64, stream: &str) -> Incoming {
+    Incoming::StreamError { id, kind: ErrorKind::NotFound, message: format!("no stream {stream}") }
 }
 
 /// Stored bytes of records or changes that surely fit a frame. A value may take more bytes there than stored: four
@@ -323,6 +370,8 @@ pub struct Server<S> {
     switches: Arc<Switches>,
     config: Config,
     limiter: Arc<Limiter>,
+    /// What this node holds for reads (design §8.4).
+    reads: ReadBudget,
     events: Arc<Events>,
     field_keys: Option<Arc<FieldKeys>>,
     /// What this node heard on channels that extend silence timers, not yet written.
@@ -395,6 +444,13 @@ enum Verdict {
     Later(ErrorKind, String),
 }
 
+impl<S> Server<S> {
+    /// What this node holds in memory for reads (design §8.4): whoever answers one reserves its room there first.
+    pub const fn reads(&self) -> &ReadBudget {
+        &self.reads
+    }
+}
+
 impl<S: SyncStore> Server<S> {
     /// A server. `schema` enables validation and materialised records in readable and server spaces.
     ///
@@ -403,6 +459,7 @@ impl<S: SyncStore> Server<S> {
     pub fn new(store: Arc<S>, schema: Option<Arc<Schema>>, clock: Arc<dyn Clock>) -> Self {
         Self {
             limiter: Arc::new(Limiter::new(Limits::default(), clock.clone())),
+            reads: ReadBudget::new(ReadLimits::default()),
             store,
             schema,
             clock,
@@ -467,6 +524,7 @@ impl<S: SyncStore> Server<S> {
     #[must_use]
     pub fn with_config(mut self, config: Config) -> Self {
         self.limiter = Arc::new(Limiter::new(config.limits.clone(), self.clock.clone()));
+        self.reads = ReadBudget::new(config.limits.reads);
         self.config = config;
         self
     }
@@ -476,19 +534,51 @@ impl<S: SyncStore> Server<S> {
         &self.limiter
     }
 
+    /// What a page of changes reserves in [`Server::reads`].
+    pub fn pull_room(&self) -> u64 {
+        // One change larger than a page still goes, alone.
+        let page = (self.config.pull_bytes as usize).max(self.config.limits.max_change_bytes);
+        ROOM_PAGES * page as u64
+    }
+
+    /// What `msg` reserves in [`Server::reads`] before [`Server::handle`] answers it; `None` when it reads no page. (A
+    /// subscription reserves on its own, as it reads.)
+    pub fn room_for(&self, msg: &Outgoing) -> Option<u64> {
+        match msg {
+            Outgoing::Pull { .. } => Some(self.pull_room()),
+            // Key events are read by the page and cut to `pull_bytes` after.
+            Outgoing::PullSnapshot { .. } | Outgoing::PullKeys { .. } => Some(PAGE_ROOM),
+            _ => None,
+        }
+    }
+
     /// The storage backend.
     pub fn store(&self) -> &Arc<S> {
         &self.store
     }
 
     /// Opens a session for an authenticated account and answers its `Hello`: `Welcome`, then each space's
-    /// changes after the device's cursor (or from the start), so the device catches up at once.
+    /// changes after the device's cursor (or from the start), so the device catches up at once. All of it at once in
+    /// memory; a connection takes it a page at a time instead ([`Server::greet`]).
     pub async fn hello(
         &self,
         tenant: TenantId,
         account: AccountId,
         hello: &Outgoing,
     ) -> Result<(Session, Vec<Incoming>), CoreError> {
+        let Greeting { session, welcome: mut out, catch_up } = self.greet(tenant, account, hello).await?;
+        for step in catch_up {
+            match step {
+                CatchUp::Pull { space, after } => out.extend(self.pull(&session, space, after).await?),
+                CatchUp::Say(msg) => out.push(msg),
+            }
+        }
+        Ok((session, out))
+    }
+
+    /// Opens a session for an authenticated account and answers its `Hello`, with the `Welcome` made and what the
+    /// device catches up on named: a page per space, for the caller to read and send one after the other.
+    pub async fn greet(&self, tenant: TenantId, account: AccountId, hello: &Outgoing) -> Result<Greeting, CoreError> {
         let Outgoing::Hello { device, schema, cursors, account: feed_cursor } = hello else {
             return Err(CoreError::Protocol("the first message must be hello"));
         };
@@ -545,21 +635,22 @@ impl<S: SyncStore> Server<S> {
         };
         // The account feed (design §6.3): with a cursor, only what moved since, and no changes.
         if let Some(cursor) = feed_cursor
-            && let Some(mut out) = self.feed_welcome(tenant, account, cursor, &listed).await?
+            && let Some(welcome) = self.feed_welcome(tenant, account, cursor, &listed).await?
         {
             let asleep = feed::asleep(&listed);
+            let mut catch_up = Vec::new();
             // A device without a cursor said where it is in each space: its changes come now, as without the feed,
             // except in archived spaces, which sleep.
             if cursor.is_empty() {
                 for (info, _) in &listed {
                     if !asleep.contains(&info.id) && !self.syncs_by_rules(info) {
                         let after = cursors.iter().find(|(s, _)| *s == info.id).map_or(Seq::ZERO, |(_, q)| *q);
-                        out.extend(self.pull(&session, info.id, after).await?);
+                        catch_up.push(CatchUp::Pull { space: info.id, after });
                     }
                 }
             }
             session.asleep = Some(asleep);
-            return Ok((session, out));
+            return Ok(Greeting { session, welcome, catch_up });
         }
         let by_rules: HashSet<SpaceId> =
             listed.iter().filter(|(i, _)| self.syncs_by_rules(i)).map(|(i, _)| i.id).collect();
@@ -568,32 +659,28 @@ impl<S: SyncStore> Server<S> {
         let blind = feed_cursor.as_ref().is_some_and(|c| !c.is_empty());
         let grants = listed.into_iter().map(|(info, role)| grant(info, role)).collect();
         let backend_epoch = self.store.backend_epoch().await?.0;
-        let mut out = vec![Incoming::Welcome {
-            server_ms: self.clock.now_ms(),
-            account,
-            spaces: grants,
-            feed: None,
-            backend_epoch,
-        }];
+        let welcome =
+            Incoming::Welcome { server_ms: self.clock.now_ms(), account, spaces: grants, feed: None, backend_epoch };
+        let mut catch_up = Vec::new();
         for space in spaces {
             // A space that syncs by rules is read through subscriptions only.
             if !by_rules.contains(&space) && !blind {
                 let after = cursors.iter().find(|(s, _)| *s == space).map_or(Seq::ZERO, |(_, q)| *q);
-                out.extend(self.pull(&session, space, after).await?);
+                catch_up.push(CatchUp::Pull { space, after });
             }
             let keys = self.store.key_head(tenant, space).await?;
             if keys > Seq::ZERO {
-                out.push(Incoming::KeyPoke { space, seq: keys });
+                catch_up.push(CatchUp::Say(Incoming::KeyPoke { space, seq: keys }));
             }
         }
         // Open invitations: the device pulls their key logs to learn of them (no data until it accepts).
         for (space, _) in self.store.account_spaces_in(tenant, account, MemberState::Invited).await? {
             let keys = self.store.key_head(tenant, space).await?;
             if keys > Seq::ZERO {
-                out.push(Incoming::KeyPoke { space, seq: keys });
+                catch_up.push(CatchUp::Say(Incoming::KeyPoke { space, seq: keys }));
             }
         }
-        Ok((session, out))
+        Ok(Greeting { session, welcome: vec![welcome], catch_up })
     }
 
     /// The account's spaces as they are now, as the `Welcome` that replaces the list a device holds: for an open
@@ -758,14 +845,48 @@ impl<S: SyncStore> Server<S> {
         params: &BTreeMap<String, Value>,
         have: &Have,
     ) -> Result<(Incoming, WindowHeld), CoreError> {
-        if let Some(published) = self.published_window(session, id, stream, params, have).await? {
-            return Ok(published);
+        let ranked = self.rank_window(session, id, stream, params).await?;
+        self.read_window(session, id, stream, params, ranked, have).await
+    }
+
+    /// The first half of [`Server::subscribe`]: finds the subscription's window, or asks the provider for its list,
+    /// which may take a while and holds next to nothing.
+    pub async fn rank_window(
+        &self,
+        session: &Session,
+        id: u64,
+        stream: &str,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<Ranked, CoreError> {
+        if self.published(session, stream, params).await?.is_some() {
+            return Ok(Ranked::Published);
         }
         if let Some(p) = self.window_provider.as_deref().filter(|p| p.ranks(stream)) {
-            return self.provided_window(p, session, id, stream, params, have).await;
+            return self.provided_window(p, session, id, stream, params).await;
         }
-        let missing = Incoming::StreamError { id, kind: ErrorKind::NotFound, message: format!("no stream {stream}") };
-        Ok((missing, WindowHeld::default()))
+        Ok(Ranked::Refused(no_stream(id, stream)))
+    }
+
+    /// The second half of [`Server::subscribe`]: reads the records of the window ranked ([`WINDOW_ROOM`] at most).
+    pub async fn read_window(
+        &self,
+        session: &Session,
+        id: u64,
+        stream: &str,
+        params: &BTreeMap<String, Value>,
+        ranked: Ranked,
+        have: &Have,
+    ) -> Result<(Incoming, WindowHeld), CoreError> {
+        match ranked {
+            Ranked::Published => {
+                let published = self.published_window(session, id, stream, params, have).await?;
+                Ok(published.unwrap_or_else(|| (no_stream(id, stream), WindowHeld::default())))
+            }
+            Ranked::Provided(w) => {
+                self.window_reply(session, id, w.space, PROVIDED_VERSION, &w.ids, w.next_cursor, have).await
+            }
+            Ranked::Refused(reply) => Ok((reply, WindowHeld::default())),
+        }
     }
 
     /// Whether the window provider ranks `stream`: subscribing to it may wait for the app's backend.
@@ -784,6 +905,23 @@ impl<S: SyncStore> Server<S> {
         params: &BTreeMap<String, Value>,
         have: &Have,
     ) -> Result<Option<(Incoming, WindowHeld)>, CoreError> {
+        let Some(w) = self.published(session, stream, params).await? else { return Ok(None) };
+        let (listed_ids, next_cursor) = match window_page(&w.ids, w.version, params) {
+            Ok(page) => page,
+            Err((kind, message)) => {
+                return Ok(Some((Incoming::StreamError { id, kind, message }, WindowHeld::default())));
+            }
+        };
+        self.window_reply(session, id, w.space, w.version, listed_ids, next_cursor, have).await.map(Some)
+    }
+
+    /// The published window a subscription reads: the `key` parameter's, else the account's, else everyone's.
+    async fn published(
+        &self,
+        session: &Session,
+        stream: &str,
+        params: &BTreeMap<String, Value>,
+    ) -> Result<Option<teisync_storage::StoredWindow>, CoreError> {
         let mut keys = Vec::with_capacity(3);
         if let Some(Value::Text(k)) = params.get("key") {
             keys.push(k.clone());
@@ -797,18 +935,11 @@ impl<S: SyncStore> Server<S> {
                 break;
             }
         }
-        let Some(w) = found else { return Ok(None) };
-        let (listed_ids, next_cursor) = match window_page(&w.ids, w.version, params) {
-            Ok(page) => page,
-            Err((kind, message)) => {
-                return Ok(Some((Incoming::StreamError { id, kind, message }, WindowHeld::default())));
-            }
-        };
-        self.window_reply(session, id, w.space, w.version, listed_ids, next_cursor, have).await.map(Some)
+        Ok(found)
     }
 
-    /// A window the provider ranks (design §6.4): asked with the subscription's parameters and page, checked, and
-    /// delivered like a published one.
+    /// A window the provider ranks (design §6.4): asked with the subscription's parameters and page, and
+    /// checked.
     async fn provided_window(
         &self,
         p: &dyn WindowProvider,
@@ -816,9 +947,8 @@ impl<S: SyncStore> Server<S> {
         id: u64,
         stream: &str,
         params: &BTreeMap<String, Value>,
-        have: &Have,
-    ) -> Result<(Incoming, WindowHeld), CoreError> {
-        let refuse = |kind, message: String| Ok((Incoming::StreamError { id, kind, message }, WindowHeld::default()));
+    ) -> Result<Ranked, CoreError> {
+        let refuse = |kind, message: String| Ok(Ranked::Refused(Incoming::StreamError { id, kind, message }));
         let max = teisync_client::MAX_PAGE;
         let limit = match params.get(teisync_client::LIMIT_PARAM) {
             None => None,
@@ -855,7 +985,7 @@ impl<S: SyncStore> Server<S> {
                 return refuse(ErrorKind::Retry, format!("the app's backend didn't rank {stream}; try again later"));
             }
         }
-        self.window_reply(session, id, answer.space, PROVIDED_VERSION, &answer.ids, answer.next_cursor, have).await
+        Ok(Ranked::Provided(answer))
     }
 
     /// A window of `listed_ids` in `space` for the session's device, as [`Server::subscribe`] answers.

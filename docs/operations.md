@@ -447,6 +447,21 @@ transfers retry, and the SDKs hand the wait to the app (`Error::retry_after`, `T
   client. The load test in [benchmarks](benchmarks.md#rate-limits-under-a-flood-serverbintestsload_limitsrs) shows a flooding account held to
   its rate while the others keep their latency.
 
+### Memory for reads
+
+A node holds at most `[limits] read_memory_bytes` (512 MiB) for reads and answers its clients haven't taken yet, and
+one account at most `account_read_memory_bytes` (64 MiB) of it; a quarter is kept for the admin API and exports (design
+§8.4). A read that finds none free waits up to `read_wait_ms` (10 s) and is then refused with a time to come back, which
+devices do on their own.
+
+- **Sizing.** Connections, pushes and the rest of the process come on top: give the process about twice
+  `read_memory_bytes`, and lower it on a small machine or container (96 MiB is the least). Raise the account's part, not
+  only the node's, for accounts with very many devices starting at once.
+- **Watching.** `teisync_read_reserved_bytes{pool}` is what is held now; `teisync_read_wait_seconds` counts the reads
+  that had to wait. `teisync_read_refused_total{scope="account"}` rising is usually one client that asks for much and
+  doesn't read it; `scope="node"` means the node needs more memory for reads, or more nodes; `scope="backend"` that
+  exports or admin reads run too many at once.
+
 ## Tenants and schemas
 
 A server runs one schema (`schema` in `teisync.toml`), and every tenant it serves syncs against it. Tenants are
@@ -822,7 +837,8 @@ tenant's budget.
 Measured numbers are in [benchmarks](benchmarks.md). The database does the heavy lifting: size its disk for the
 change logs within the history window plus current records, and watch `teisync_storage_seconds` p95 and the
 database's growth (`teisync_storage_database_bytes`, `teisync_storage_table_bytes`; the "Storage growth" panel).
-Connections are cheap per node (memory per connection is bounded by `[connection]`); add nodes for connection count
+Connections are cheap per node (memory per connection is bounded by `[connection]`, and reads by
+[`read_memory_bytes`](#memory-for-reads)); add nodes for connection count
 and CPU, and database capacity for write rate.
 
 ### R1 on one machine

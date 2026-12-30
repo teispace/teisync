@@ -21,13 +21,14 @@
 //! [`Access::can_subscribe`]: crate::Access::can_subscribe
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::ready;
 
 use teisync_client::Incoming;
 use teisync_foundation::{BucketId, BucketPos, RecordId, Seq, SpaceId, TenantId, Value};
 use teisync_schema::{Reader, Stream, SyncMode, Visibility};
 use teisync_storage::{BucketRead, BucketUpsert, Limit, Member, SpaceInfo, SpaceMode, StoreError, SyncStore};
 
-use crate::{CoreError, Server, Session, materialise};
+use crate::{CoreError, ROOM_PAGES, Server, Session, materialise};
 
 /// The most spaces one subscription reads (spaces of the account that the stream applies to).
 pub const MAX_RULE_SPACES: usize = 64;
@@ -45,6 +46,35 @@ pub struct RuleAnswer {
     pub msgs: Vec<Incoming>,
     /// The buckets the subscription reads, with the device's position in each after `msgs`.
     pub positions: Vec<(SpaceId, BucketId, BucketPos)>,
+}
+
+/// Where a subscription's pages go as they are read, one at a time ([`Server::read_rules`]), so a subscription of many
+/// buckets never sits in memory whole. A `Vec` takes them all.
+pub trait PageSink: Send {
+    /// Called before each page is read, which may hold `bytes` in memory: waits for the room. An error ends the read.
+    fn room(&mut self, bytes: u64) -> impl Future<Output = Result<(), CoreError>> + Send;
+
+    /// Takes a page, after which the device is at `at` in the bucket. An error ends the read.
+    fn page(
+        &mut self,
+        page: Incoming,
+        at: (SpaceId, BucketId, BucketPos),
+    ) -> impl Future<Output = Result<(), CoreError>> + Send;
+}
+
+impl PageSink for Vec<Incoming> {
+    fn room(&mut self, _: u64) -> impl Future<Output = Result<(), CoreError>> + Send {
+        ready(Ok(()))
+    }
+
+    fn page(
+        &mut self,
+        page: Incoming,
+        _: (SpaceId, BucketId, BucketPos),
+    ) -> impl Future<Output = Result<(), CoreError>> + Send {
+        self.push(page);
+        ready(Ok(()))
+    }
 }
 
 /// Whether `stream` reads `space`: a readable or server space of one of its kinds (any kind when it lists none).
@@ -77,6 +107,27 @@ impl<S: SyncStore> Server<S> {
         params: &BTreeMap<String, Value>,
         positions: &[(SpaceId, BucketId, BucketPos)],
         only: Option<(SpaceId, BucketId)>,
+    ) -> Result<Option<RuleAnswer>, CoreError> {
+        let mut pages = Vec::new();
+        let answer = self.read_rules(session, id, name, params, positions, only, &mut pages).await?;
+        Ok(answer.map(|mut a| {
+            pages.append(&mut a.msgs);
+            RuleAnswer { msgs: pages, ..a }
+        }))
+    }
+
+    /// [`Server::subscribe_rules`] with each page given to `sink` as it is read; the answer's `msgs` hold only what
+    /// comes after them (the stream status, or a stream error).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_rules(
+        &self,
+        session: &Session,
+        id: u64,
+        name: &str,
+        params: &BTreeMap<String, Value>,
+        positions: &[(SpaceId, BucketId, BucketPos)],
+        only: Option<(SpaceId, BucketId)>,
+        sink: &mut impl PageSink,
     ) -> Result<Option<RuleAnswer>, CoreError> {
         let Some(schema) = self.schema.clone() else { return Ok(None) };
         // A declared stream reads the same bucket everywhere; a visibility stream the bucket of the subscriber's
@@ -139,7 +190,7 @@ impl<S: SyncStore> Server<S> {
             };
             let pages = if only.is_some() { usize::MAX } else { PAGES_PER_BUCKET };
             let read = Read { stream, bucket, reader: reader.unwrap_or(Reader { role: 0, account: session.account }) };
-            let at = self.read_bucket(session.tenant, info.id, &read, from, reset, id, pages, &mut msgs).await?;
+            let at = self.read_bucket(session.tenant, info.id, &read, from, reset, id, pages, sink).await?;
             out.push((info.id, bucket, at));
         }
         if only.is_none() {
@@ -203,7 +254,7 @@ impl<S: SyncStore> Server<S> {
         reset: bool,
         id: u64,
         pages: usize,
-        out: &mut Vec<Incoming>,
+        sink: &mut impl PageSink,
     ) -> Result<BucketPos, CoreError> {
         let Read { stream, bucket, reader } = *read;
         let horizon = stream.since.map(|s| s.horizon(self.clock.now_ms()));
@@ -215,6 +266,7 @@ impl<S: SyncStore> Server<S> {
         while sent < pages {
             // From the start there is nothing to drop: only what is in, and in the time window.
             let fresh = pos.is_start();
+            sink.room(ROOM_PAGES * u64::from(limit.bytes)).await?;
             let read =
                 BucketRead { after: pos, present_only: fresh, min_sort: if fresh { horizon } else { None }, limit };
             let page = self.store.bucket_page(t, space, bucket, read).await?;
@@ -268,7 +320,7 @@ impl<S: SyncStore> Server<S> {
                 limit.rows = crate::half(rows);
                 continue;
             }
-            out.push(reply);
+            sink.page(reply, (space, bucket, upto)).await?;
             sent += 1;
             pos = upto;
             if !page.more {

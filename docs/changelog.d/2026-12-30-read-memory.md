@@ -1,0 +1,2 @@
+change: §8.4: a node holds 512 MiB at most for reads and answers not sent yet, a quarter of it for the admin API, and one account 64 MiB; a read waits its turn up to 10 s and is then refused with `quota` and a time to come back (`[limits] read_memory_bytes`, `account_read_memory_bytes`, `read_wait_ms`). A handshake's catch-up, a stream's pages and a fetched record's long series are read and sent a page at a time
+why: a node's memory for reads has a known bound that operators can size for, and accounts share it fairly
