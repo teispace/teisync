@@ -35,7 +35,7 @@ const SCAN_PAGES: usize = 10;
 /// The most records one fetch by id names ([`Server::fetch_records`]).
 pub const MAX_FETCH: usize = 100;
 
-/// The bytes of records a read stops at, past its first record: the caller asks for the rest.
+/// The bytes of records a read or a fetch by id stops at, past its first record: the caller asks for the rest.
 const RECORD_PAGE_BYTES: u64 = PAGE_BYTES as u64;
 
 /// The most month buckets one fetch of a private space's changes names ([`Server::fetch_months`]).
@@ -84,6 +84,8 @@ pub struct FetchedRecords {
     pub removed: Vec<(CollectionId, RecordId)>,
     /// For a record that owns series (a ride's track): the changes that hold its chunks, in log order.
     pub series: Vec<(Seq, ChangeSet)>,
+    /// Whether some of the keys asked for are in neither list, as the answer was full: ask for those again.
+    pub more: bool,
 }
 
 /// Who reads records.
@@ -290,7 +292,8 @@ impl<S: SyncStore> Server<S> {
     /// Records of `space` by id, each as its whole merge state, for a device taking back records it let go of for
     /// their age (design §6.3, load by recency): what [`Server::read_records`] would show `reader` of each, Trash
     /// included, cut to the fields a restricted collection lets it see; and for a record that owns series, the
-    /// changes holding their chunks. At most [`MAX_FETCH`] keys ([`ErrorKind::TooLarge`] past it). A key of a
+    /// changes holding their chunks. Past a few MiB the answer stops, with [`FetchedRecords::more`]; the first record
+    /// always comes whole. At most [`MAX_FETCH`] keys ([`ErrorKind::TooLarge`] past it). A key of a
     /// collection the server keeps no readable records of comes back in `removed`, as an unknown or hidden record
     /// does. Refusals as [`Server::read_records`]'s gate.
     pub async fn fetch_records(
@@ -307,19 +310,36 @@ impl<S: SyncStore> Server<S> {
         let (info, member) = self.read_gate(tenant, space, reader).await?;
         let mut out = FetchedRecords { as_of: info.seq, ..FetchedRecords::default() };
         let mut wanted = Vec::with_capacity(keys.len());
-        for &(coll, rec) in keys {
+        let mut named = BTreeSet::new();
+        for &(coll, rec) in keys.iter().filter(|k| named.insert(**k)) {
             match schema.by_id(coll).filter(|c| collection(schema, &c.name).is_ok()) {
                 Some(c) => wanted.push((c, teisync_storage::RecordKey { coll, rec })),
                 None => out.removed.push((coll, rec)),
             }
         }
         let stored: Vec<teisync_storage::RecordKey> = wanted.iter().map(|(_, k)| *k).collect();
-        let rows = if stored.is_empty() { Vec::new() } else { self.store.records(tenant, space, &stored).await? };
-        for ((coll, key), row) in wanted.into_iter().zip(rows) {
-            let Some(row) = row else {
-                out.removed.push((key.coll, key.rec));
-                continue;
+        let slots = if stored.is_empty() {
+            Vec::new()
+        } else {
+            self.store.records_within(tenant, space, &stored, PAGE_BYTES).await?
+        };
+        // The bytes answered, and the records the answered ones' redirects lead to.
+        let mut sent = 0;
+        let mut left = Vec::new();
+        let mut led_to: BTreeMap<(CollectionId, RecordId), Record> = BTreeMap::new();
+        for ((coll, key), slot) in wanted.into_iter().zip(slots) {
+            let row = match slot {
+                RecordSlot::Missing => {
+                    out.removed.push((key.coll, key.rec));
+                    continue;
+                }
+                RecordSlot::Read(row) if sent < RECORD_PAGE_BYTES => row,
+                RecordSlot::Read(_) | RecordSlot::Left => {
+                    left.push((key.coll, key.rec));
+                    continue;
+                }
             };
+            sent += row.body.len() as u64;
             let mut record = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
             self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
             let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) else {
@@ -338,6 +358,7 @@ impl<S: SyncStore> Server<S> {
                         // Only the chunks of this series go: nothing else of the change is the reader's to see.
                         // (A schema with series keeps the log whole, so an indexed change is never pruned.)
                         if let Some(mut set) = self.indexed_change(tenant, space, row).await? {
+                            sent += row.bytes;
                             set.ops.retain(|op| op.series_chunk().is_some_and(|(k, _)| k == series));
                             if !set.ops.is_empty() {
                                 out.series.push((row.change, set));
@@ -350,33 +371,26 @@ impl<S: SyncStore> Server<S> {
                     }
                 }
             }
+            // A record redirected to another (design §4.3) comes with the records its redirects lead to, so the device
+            // reads it as the one that stands for it.
+            let mut to = record.redirect.map(|rec| teisync_storage::RecordKey { coll: key.coll, rec });
             out.records.push(record);
-        }
-        // A record redirected to another (design §4.3) comes with the records its redirects lead to, so the device
-        // reads it as the one that stands for it.
-        let mut held: BTreeSet<(CollectionId, RecordId)> = out.records.iter().map(|r| (r.coll, r.id)).collect();
-        let mut from: Vec<Record> = out.records.iter().filter(|r| r.redirect.is_some()).cloned().collect();
-        for _ in 0..MAX_REDIRECT_HOPS {
-            let targets: Vec<teisync_storage::RecordKey> = from
-                .iter()
-                .filter_map(|r| r.redirect.map(|to| (r.coll, to)))
-                .filter(|k| held.insert(*k))
-                .map(|(coll, rec)| teisync_storage::RecordKey { coll, rec })
-                .collect();
-            if targets.is_empty() {
-                break;
-            }
-            from.clear();
-            for (key, row) in targets.iter().zip(self.store.records(tenant, space, &targets).await?) {
-                let (Some(row), Some(coll)) = (row, schema.by_id(key.coll)) else { continue };
+            for _ in 0..MAX_REDIRECT_HOPS {
+                let Some(key) = to.filter(|k| !led_to.contains_key(&(k.coll, k.rec))) else { break };
+                let Some(row) = self.store.records(tenant, space, &[key]).await?.pop().flatten() else { break };
+                sent += row.body.len() as u64;
                 let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
                 self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
-                if let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) {
-                    from.push(record.clone());
-                    out.records.push(record);
-                }
+                let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) else { break };
+                to = record.redirect.map(|rec| teisync_storage::RecordKey { coll: key.coll, rec });
+                led_to.insert((key.coll, key.rec), record);
             }
         }
+        out.more = left.iter().any(|k| !led_to.contains_key(k));
+        for r in &out.records {
+            led_to.remove(&(r.coll, r.id));
+        }
+        out.records.extend(led_to.into_values());
         Ok(out)
     }
 

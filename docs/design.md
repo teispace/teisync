@@ -2184,7 +2184,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   - **Fetch by id** (#175, §6.3 load by recency): `POST /v1/spaces/{space}/fetch` with a protobuf `Fetch` naming at
     most 100 records, answered with a protobuf `SnapshotPage`: each record's whole merge state (`plain`, Trash
     included), `removed` for those the server doesn't have or won't show the caller, `snapshot_seq` the space's head
-    before they were read, and in `kv_changes` the changes holding the chunks of the series they own. The members'
+    before they were read, and in `kv_changes` the changes holding the chunks of the series they own. Past 8 MiB it
+    stops with `has_more`: records in neither list are to be asked for again (the first always comes whole). The members'
     route's checks and refusals; devices take back what they evicted for its age with it. In a private space it
     takes `month_buckets` instead of records (at most 100, each 16 bytes: a month blinded with an epoch's key, as in
     a sealed header's months index, §7.2) and answers with one page of the sealed changes whose months index names one

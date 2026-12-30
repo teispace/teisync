@@ -157,6 +157,68 @@ async fn old_rides_leave_the_device_and_come_back_when_opened() {
     assert_eq!(post(common::token(&name), ask(vec![key(new); 101])).await.0, 400);
 }
 
+/// More large rides come due than one answer holds: the server says it left some out, and the device asks again until
+/// it has every one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_rides_come_back_in_more_than_one_answer() {
+    const RIDES: usize = 12;
+    let server = common::start(SCHEMA).await;
+    let addr = server.addr.clone();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let name = common::subject("rider");
+    let open = |db: &str| {
+        let c = Client::open(
+            Config::new(schema.clone())
+                .path(server.dir.join(format!("{db}.db")))
+                .token(common::token(&name))
+                .server(format!("http://{addr}")),
+            WsTransport::new(format!("ws://{addr}/v1/sync")),
+        )
+        .unwrap();
+        c.start();
+        c
+    };
+    let body = serde_json::json!({ "tenant": common::TENANT, "kind": "rides", "mode": "readable",
+        "members": [{ "subject": name, "role": 2 }] });
+    let (status, out) = common::http(&addr, "POST", "/v1/admin/spaces", common::ADMIN, &body.to_string()).await;
+    assert_eq!(status, 201, "{out}");
+    let space: SpaceId =
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["id"].as_str().unwrap().parse().unwrap();
+    let phone = open("phone");
+    live(&phone).await;
+    let now = now_ms();
+    let uploaded = || phone.read(teisync::Store::pending_spaces).unwrap().is_empty();
+    let mut rides = Vec::new();
+    for i in 0..RIDES as i64 {
+        let title = "x".repeat(900 << 10);
+        let fields = [("title", title.into()), ("started", Value::I64(now - (180 + i) * DAY))];
+        rides.push(phone.write(space, |w| w.create("ride", fields)).unwrap().0);
+        eventually("the ride uploads", uploaded).await;
+    }
+
+    let records = rides.iter().map(|r| pb::RecordKey { coll: 1, id: r.as_bytes().to_vec() }).collect();
+    let answer = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/spaces/{space}/fetch"))
+        .bearer_auth(common::token(&name))
+        .header("content-type", "application/x-protobuf")
+        .body(pb::Fetch { records, ..pb::Fetch::default() }.encode_to_vec())
+        .send()
+        .await
+        .unwrap();
+    let page = pb::SnapshotPage::decode(answer.bytes().await.unwrap()).unwrap();
+    assert_eq!((page.records.len(), page.removed.len(), page.has_more), (9, 0, true));
+
+    let tablet = open("tablet");
+    live(&tablet).await;
+    eventually("the rides are let go of", || tablet.evicted(space, "ride", 0).unwrap().len() == RIDES).await;
+    phone.write(space, |w| rides.iter().try_for_each(|r| w.set("ride", *r, "started", Value::I64(now)))).unwrap();
+    eventually("every ride comes back", || {
+        rides.iter().all(|r| field(&tablet, space, *r, "started") == Some(Value::I64(now)))
+    })
+    .await;
+    assert_eq!(tablet.evicted(space, "ride", 0).unwrap(), vec![]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines)] // one story: share, evict, open, then the endpoint and what the server stores
 async fn old_rides_of_a_private_space_come_back_from_their_month() {

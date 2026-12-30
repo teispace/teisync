@@ -1,5 +1,6 @@
-//! Reads of many large records answer a few MiB at a time: a page of the read API ends early with `next`, a search
-//! still ranks every match, Trash still expires whole, and a window no frame can carry is refused.
+//! Reads of many large records answer a few MiB at a time: a page of the read API ends early with `next`, a fetch by id
+//! says it left some out, a search still ranks every match, Trash still expires whole, and a window no frame can carry
+//! is refused.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
@@ -96,6 +97,26 @@ async fn large_records_come_a_few_mib_at_a_time() {
     let rest = read(first.next).await.unwrap();
     assert_eq!(rest.records.iter().map(|r| r.record.id).collect::<Vec<_>>(), w.notes[full..]);
     assert_eq!(rest.next, None);
+
+    // By id: what comes, what is gone, and that some are left; asking for those ends it.
+    let gone = (NOTE, RecordId::from_bytes([0; 16]));
+    let mut left: Vec<_> = w.notes.iter().map(|&n| (NOTE, n)).chain([gone]).collect();
+    let (mut got, mut removed, mut rounds) = (Vec::new(), Vec::new(), 0);
+    loop {
+        let page = w.server.fetch_records(w.tenant, w.space, reader, &left).await.unwrap();
+        assert!(page.records.len() <= full);
+        removed.extend(page.removed.iter().copied());
+        let came: Vec<_> = page.records.iter().map(|r| (r.coll, r.id)).chain(page.removed).collect();
+        left.retain(|k| !came.contains(k));
+        got.extend(page.records.into_iter().map(|r| r.id));
+        rounds += 1;
+        assert_eq!(page.more, !left.is_empty());
+        if !page.more {
+            break;
+        }
+    }
+    got.sort_unstable();
+    assert_eq!((got, removed, rounds), (w.notes.clone(), vec![gone], 2));
 
     // A build of the index reads every record; every match is ranked, those past the first few MiB too.
     assert_eq!(w.server.build_search().await.unwrap().rows, w.notes.len() as u64);
