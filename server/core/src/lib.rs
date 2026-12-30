@@ -1328,6 +1328,17 @@ impl<S: SyncStore> Server<S> {
             if sealed.is_some() && refused {
                 continue;
             }
+            // The changes alone can be more than a commit takes: what a call's handler writes counts, not what the
+            // device sent.
+            let most = self.store.caps().max_batch_bytes;
+            if batch.body_bytes() > most {
+                if units.len() > 1 {
+                    return Ok(GroupPass::Apart);
+                }
+                if take_less(&mut verdicts, &format!("the changes take more than {most} bytes in one commit")) {
+                    continue;
+                }
+            }
             if let Some(schema) = schema {
                 // Each accepted change with the seq the commit gives it: the next ones after the space's, in order.
                 let mut at = info.seq;
@@ -2645,7 +2656,7 @@ fn take_less(verdicts: &mut [Verdict], why: &str) -> bool {
         verdicts.iter().enumerate().filter(|(_, v)| matches!(v, Verdict::Accept(_))).map(|(i, _)| i).collect();
     match accepted.as_slice() {
         [] => return false,
-        [only] => verdicts[*only] = Verdict::Refuse(ErrorKind::TooLarge, why.to_owned()),
+        [only] => refuse_first(&mut verdicts[*only..], why.to_owned()),
         many => wait(&mut verdicts[many[many.len() / 2]..], &format!("{why}; send the rest again")),
     }
     true
@@ -2661,6 +2672,17 @@ fn written_first(changes: &[Envelope], verdicts: &[Verdict]) -> Vec<(usize, Vec<
         }
     }
     out
+}
+
+/// Refuses the first of `rest`, the changes of one push from there on, as too large. One after it may have been refused
+/// because the first was in (it took the last place under a limit, or created the same record), so those from the
+/// first such refusal on wait, and are judged again without it.
+fn refuse_first(rest: &mut [Verdict], why: String) {
+    let Some((first, after)) = rest.split_first_mut() else { return };
+    *first = Verdict::Refuse(ErrorKind::TooLarge, why);
+    if let Some(n) = after.iter().position(|v| matches!(v, Verdict::Refuse(..))) {
+        wait(&mut after[n..], "a change before it was refused; send the rest again");
+    }
 }
 
 /// Has the changes of one push from `rest` on wait for its next one. Those already answered keep their answer.

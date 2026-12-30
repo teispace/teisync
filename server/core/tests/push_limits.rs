@@ -17,8 +17,8 @@ use teisync_server_core::{
     Config, CoreError, EventLimits, Events, FeedKind, FeedSpec, IntentMap, Pushed, ROLE_WRITER, Server, Session,
 };
 use teisync_storage::{
-    BatchEntry, CommitBatch, FeedId, Member, MemberState, NewChange, NewSpace, RecordKey, RecordUpsert, SpaceMode,
-    SpaceWrite, StoreError, SyncStore,
+    BatchEntry, CommitBatch, FeedId, Member, MemberState, NewChange, NewSpace, RecordKey, RecordUpsert, SpaceLimits,
+    SpaceMode, SpaceWrite, StoreError, SyncStore,
 };
 use teisync_storage_sqlite::SqliteStore;
 
@@ -27,6 +27,9 @@ version = 1
 [collections.note]
 id = 1
 fields = { title = { tag = 1, type = "text" }, body = { tag = 2, type = "text" }, more = { tag = 3, type = "text" }, rest = { tag = 4, type = "text" }, last = { tag = 5, type = "text" } }
+[collections.state]
+id = 3
+kind = "kv"
 [collections.pin]
 id = 2
 fields = { note = { tag = 1, type = "ref<note>", strict = true } }
@@ -84,6 +87,12 @@ impl World {
         let intents = IntentMap::new().on("fill", 1, |_, args| {
             let Value::I64(n) = args else { panic!() };
             Ok(many(usize::try_from(*n).unwrap()))
+        });
+        // Key-value entries make no records: what the call writes is all in its change.
+        let intents = intents.on("put", 1, |ctx, args| {
+            let Value::I64(n) = args else { panic!() };
+            let (key, value) = (ctx.change.as_bytes().to_vec(), Value::Bytes(vec![7; usize::try_from(*n).unwrap()]));
+            Ok(vec![Op::KvPut { coll: CollectionId(3), key, value, expires_at: None }])
         });
         let events = Arc::new(Events::new(EventLimits::default()));
         let server = Server::new(Arc::new(store), Some(schema), Arc::new(SystemClock))
@@ -345,6 +354,61 @@ async fn changes_that_wait_are_not_read() {
     assert!(answers[..9].iter().all(accepted) && answers[9..].iter().all(later), "{answers:?}");
     // The next push starts with it, and has to read it.
     assert!(matches!(w.server.push(&d.session, w.space, edits[9..].to_vec()).await, Err(CoreError::Corrupt(_))));
+    w.close();
+}
+
+/// Calls whose handlers write more key-value bytes together than one commit takes go a part at a time, and so do
+/// pushes of such calls that would share a commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_that_write_too_much_together_go_a_part_at_a_time() {
+    let w = World::new(Config::default()).await;
+    let put = || Some(MutationCall { name: "put".into(), version: 1, args: Value::I64(1000 << 10) });
+    let rewritten = |o: &PushOutcome| matches!(o, PushOutcome::Rewritten(..));
+    let mut d = w.device(0).await;
+    let calls: Vec<Envelope> = (0..17).map(|_| d.call(vec![], put())).collect();
+    let (settled, answers) = w.sync(&d, &calls).await;
+    assert!(answers.iter().all(rewritten));
+    assert_eq!(settled, [8, 9]);
+
+    let mut tasks = Vec::new();
+    let lock = w.server.store().begin_write(w.tenant, w.space).await.unwrap();
+    for i in 0..3 {
+        let mut d = w.device(i).await;
+        let calls: Vec<Envelope> = (0..9).map(|_| d.call(vec![], put())).collect();
+        let (server, space) = (w.server.clone(), w.space);
+        tasks.push(tokio::spawn(async move { server.push(&d.session, space, calls).await.unwrap() }));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(lock);
+    for t in tasks {
+        let pushed = t.await.unwrap();
+        assert!(outcomes(&pushed).iter().all(rewritten) && pushed.group == 1, "{}", pushed.group);
+    }
+    w.close();
+}
+
+/// A change refused as too much for the store took a place under the record limit: the changes refused for that
+/// place are judged again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refusals_that_rested_on_a_refused_change_are_judged_again() {
+    let w = World::new(Config::default()).await;
+    for tag in 2..=5 {
+        w.fill(0, FieldTag(tag)).await;
+    }
+    let limits = SpaceLimits { records: [(PIN, 1)].into(), ..SpaceLimits::default() };
+    w.server.store().set_space_limits(w.tenant, w.space, &limits).await.unwrap();
+    let mut d = w.device(0).await;
+    // The note grows past the 4 MiB one record takes.
+    let grow = Op::Set { coll: NOTE, rec: note(0), tag: TITLE, value: "x".repeat(LARGE).into() };
+    let pin = |n: usize| Op::Create { coll: PIN, rec: RecordId::from_bytes([200 + n as u8; 16]), fields: vec![] };
+    let changes = [d.change(vec![grow, pin(0)]), d.change(vec![pin(1)]), d.change(vec![pin(2)])];
+    let (settled, answers) = w.sync(&d, &changes).await;
+    assert!(too_large(&answers[0]) && accepted(&answers[1]), "{answers:?}");
+    assert!(
+        matches!(answers[2], PushOutcome::Rejected { kind: ErrorKind::Quota, retryable: false, .. }),
+        "{answers:?}"
+    );
+    assert_eq!(settled, [1, 2]);
     w.close();
 }
 

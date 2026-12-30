@@ -41,7 +41,8 @@ with the reason; the app's other changes go on. A backend write of more is answe
 limit (`[limits] max_change_ops`), but the SDK keeps to 10,000.
 
 A push that changes many large records takes more round trips: the server takes changes to 8 MiB of stored records a
-push (`[sync] max_push_stored_bytes`), and devices send the rest at once.
+push (`[sync] max_push_stored_bytes`), and devices send the rest at once. An app build from before this upgrade waits
+2 seconds first when the answer starts with a change refused for good.
 
 ### Sign-out and local spaces on Swift and Kotlin (#213)
 
