@@ -88,7 +88,7 @@ use teisync_foundation::{
     AccountId, BucketId, BucketPos, Clock, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceStatus, TenantId, Value,
 };
 use teisync_server_core::{
-    ConnBuckets, CoreError, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session, SpaceErased, Who,
+    ConnBuckets, CoreError, KeyPosted, Limited, Pushed, RuleAnswer, Server, Session, SpaceErased, Who, WindowHeld,
 };
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
@@ -196,9 +196,49 @@ fn bucket_topic(tenant: TenantId, space: SpaceId, bucket: BucketId) -> Topic {
     Topic::bucket(tenant, space, format!("rules/{}", bucket.hex()))
 }
 
-/// A connection's sync-rule subscriptions, by id.
+/// A connection's sync-rule subscriptions, by id, the buckets with more to send than one read brought, each once (they
+/// are read again in turn, between the connection's other work), and the reads that failed.
 #[derive(Default)]
-struct LiveRules(HashMap<u64, LiveRule>);
+struct LiveRules(HashMap<u64, LiveRule>, VecDeque<RulePoke>, FailedReads);
+
+/// Reads of a subscription (one bucket, or `None` for all of it) that failed, with when each is tried again and how
+/// often it failed in a row.
+#[derive(Default)]
+struct FailedReads(HashMap<FailedRead, (Instant, u32)>);
+
+type FailedRead = (u64, Option<(SpaceId, BucketId)>);
+
+/// How often in a row a read may fail before the connection is closed, for the device to come back later.
+const MAX_FAILED_READS: u32 = 5;
+
+impl FailedReads {
+    /// Tries `read` again after a pause, twice as long each time it fails (1 s at first); `false` when it failed too
+    /// often.
+    fn failed(&mut self, read: FailedRead, now: Instant) -> bool {
+        let (at, times) = self.0.entry(read).or_insert((now, 0));
+        *at = now + Duration::from_secs(1 << (*times).min(MAX_FAILED_READS));
+        *times += 1;
+        *times < MAX_FAILED_READS
+    }
+
+    /// The read to try again first, and when.
+    fn next(&self) -> Option<(Instant, FailedRead)> {
+        self.0.iter().map(|(read, (at, _))| (*at, *read)).min_by_key(|(at, _)| *at)
+    }
+}
+
+impl LiveRules {
+    /// Keeps an ask that failed, to try it again after a pause; `false` when it failed too often.
+    fn ask_again(
+        &mut self,
+        id: u64,
+        (stream, params): (String, BTreeMap<String, Value>),
+        positions: Vec<(SpaceId, BucketId, BucketPos)>,
+    ) -> bool {
+        self.0.entry(id).or_insert_with(|| LiveRule::new(stream, params)).ask = Some(positions);
+        self.2.failed((id, None), Instant::now())
+    }
+}
 
 /// One sync-rule subscription: its stream and parameters, how far the device has been sent each bucket, and the
 /// task following each bucket's topic.
@@ -207,6 +247,15 @@ struct LiveRule {
     params: BTreeMap<String, Value>,
     positions: Vec<(SpaceId, BucketId, BucketPos)>,
     follows: HashMap<(SpaceId, BucketId), JoinHandle<()>>,
+    /// The positions the device last asked from, while that ask failed and is to be tried again.
+    ask: Option<Vec<(SpaceId, BucketId, BucketPos)>>,
+}
+
+impl LiveRule {
+    /// One the device was sent nothing of yet.
+    fn new(stream: String, params: BTreeMap<String, Value>) -> Self {
+        Self { stream, params, positions: Vec::new(), follows: HashMap::new(), ask: None }
+    }
 }
 
 impl Drop for LiveRule {
@@ -238,6 +287,8 @@ impl Subs<'_> {
             h.abort();
         }
         self.rules.0.remove(&id);
+        self.rules.1.retain(|p| p.0 != id);
+        self.rules.2.0.retain(|read, _| read.0 != id);
         let mut asks = self.provided.asks();
         asks.asking.remove(&id);
         asks.waiting.retain(|w| w.id != id);
@@ -245,7 +296,7 @@ impl Subs<'_> {
 }
 
 /// A window a provider ranked: the subscription, its stream and parameters, and the server's answer.
-type ProvidedAnswer = (u64, String, BTreeMap<String, Value>, Result<(Incoming, Vec<u64>), CoreError>);
+type ProvidedAnswer = (u64, String, BTreeMap<String, Value>, Result<(Incoming, WindowHeld), CoreError>);
 
 /// A subscription waiting its turn to ask the app's backend.
 struct ProviderAsk {
@@ -851,6 +902,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return self.go_elsewhere(&mut conn).await;
         }
         loop {
+            let again = rules.2.next();
             tokio::select! {
                 frame = rx.recv() => {
                     let Some(bytes) = frame else { return };
@@ -871,8 +923,24 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     }
                 }
                 Some((id, space, bucket)) = rule_rx.recv() => {
-                    // A bucket the device reads changed: send its new rows from where the device got to.
+                    // A bucket the device reads changed: send its new rows from where the device got to. One waiting
+                    // its turn, or to be tried again, is read to the end anyway.
+                    if rules.1.contains(&(id, space, bucket)) || rules.2.0.contains_key(&(id, Some((space, bucket)))) {
+                        continue;
+                    }
                     if !self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, Some((space, bucket))).await {
+                        return;
+                    }
+                }
+                () = std::future::ready(()), if !rules.1.is_empty() => {
+                    let Some((id, space, bucket)) = rules.1.pop_front() else { continue };
+                    if !self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, Some((space, bucket))).await {
+                        return;
+                    }
+                }
+                () = tokio::time::sleep_until(again.map_or(expires, |(at, _)| at)), if again.is_some() => {
+                    let Some((_, (id, only))) = again else { continue };
+                    if !self.reread_rules(&mut conn, &session, &mut rules, &rule_tx, id, only).await {
                         return;
                     }
                 }
@@ -891,13 +959,16 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     // The window was published again: send the new list. Only a published one: a poke never makes
                     // every subscriber's connection call the app's backend.
                     let Some((stream, params, _, have)) = windows.0.get_mut(&id) else { continue };
-                    let held = teisync_server_core::Have::exact(have.iter().copied());
-                    let Ok(Some((reply, listed))) =
-                        self.server.published_window(&session, id, stream, params, &held).await
+                    let known = teisync_server_core::Have::exact(have.iter().copied());
+                    let Ok(Some((reply, held))) =
+                        self.server.published_window(&session, id, stream, params, &known).await
                     else {
                         continue;
                     };
-                    *have = listed.into_iter().collect();
+                    // Refused, the device keeps what it has.
+                    if matches!(reply, Incoming::Window { .. }) {
+                        *have = held.listed.into_iter().collect();
+                    }
                     if !conn.send(vec![reply]).await {
                         return;
                     }
@@ -930,11 +1001,14 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                                 // Windows cut restricted records by role too: each is sent again for the new one.
                                 if membership {
                                     for (&id, (stream, params, _, have)) in &mut windows.0 {
-                                        let held = teisync_server_core::Have::exact(have.iter().copied());
-                                        let Ok(Some((reply, listed))) = self.server.published_window(&session, id, stream, params, &held).await else {
+                                        let known = teisync_server_core::Have::exact(have.iter().copied());
+                                        let Ok(Some((reply, held))) = self.server.published_window(&session, id, stream, params, &known).await else {
                                             continue;
                                         };
-                                        *have = listed.into_iter().collect();
+                                        // Refused, the device keeps what it has.
+                                        if matches!(reply, Incoming::Window { .. }) {
+                                            *have = held.listed.into_iter().collect();
+                                        }
                                         ok = ok && conn.send(vec![reply]).await;
                                     }
                                 }
@@ -1290,14 +1364,18 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             match ruled {
                 Ok(Some(answer)) => {
                     metrics().request(op, true, start.elapsed());
-                    let live = LiveRule { stream, params, positions: Vec::new(), follows: HashMap::new() };
-                    subs.rules.0.entry(id).or_insert(live);
+                    subs.rules.0.entry(id).or_insert_with(|| LiveRule::new(stream, params));
                     return self.took_rules(conn, session, subs.rules, subs.rule_tx, id, answer, true).await;
                 }
                 Ok(None) => {}
                 Err(e) => {
                     metrics().request(op, false, start.elapsed());
                     log_failure(op, &e);
+                    // The device asks once: what may work later is tried again here.
+                    if e.kind().is_retryable() {
+                        return subs.rules.ask_again(id, (stream, params), positions)
+                            || conn.close("error", ErrorKind::Retry, "the server is busy").await;
+                    }
                     return conn.send(vec![Incoming::StreamError { id, kind: e.kind(), message: e.to_string() }]).await;
                 }
             }
@@ -1348,7 +1426,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
     }
 
-    /// Sends a subscription's window (or why it has none) and follows its announcements.
+    /// Sends a subscription's window (or why it has none) and follows its announcements: also when it is refused as too
+    /// large.
     #[allow(clippy::too_many_arguments)]
     async fn took_window(
         &self,
@@ -1357,17 +1436,22 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         id: u64,
         stream: String,
         params: BTreeMap<String, Value>,
-        result: Result<(Incoming, Vec<u64>), CoreError>,
+        result: Result<(Incoming, WindowHeld), CoreError>,
         windows: &mut LiveWindows,
         win_tx: &mpsc::Sender<u64>,
     ) -> bool {
+        // The device said what it holds: that is what counts from now on, refused or not.
+        if let Some(w) = windows.0.get_mut(&id) {
+            w.3 = result.as_ref().map(|(_, held)| held.listed.iter().copied().collect()).unwrap_or_default();
+        }
         match result {
-            Ok((reply, listed)) => {
-                if let Incoming::Window { space, .. } = &reply {
+            Ok((reply, held)) => {
+                // One refused as too large is followed too: the app may publish a smaller one.
+                if let Some(space) = held.space {
                     if let Some(c) = &conn.cell {
                         c.window(id, &stream);
                     }
-                    self.follow_window(session, id, *space, stream, params, listed, windows, win_tx).await;
+                    self.follow_window(session, id, space, stream, params, held.listed, windows, win_tx).await;
                 }
                 conn.send(vec![reply]).await
             }
@@ -1490,9 +1574,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
     }
 
-    /// Reads a sync-rule subscription again with the positions this connection sent the device: one bucket to the
-    /// end (`only`, after a poke), or all of them with a new stream status (after joining or leaving a space).
-    /// `false` ends the connection.
+    /// Reads a sync-rule subscription again with the positions this connection sent the device: a few pages of one
+    /// bucket (`only`, after a poke), which takes its turn again when more follow, or all of them with a new stream
+    /// status (after joining or leaving a space). A read that fails is tried again later; one that keeps failing closes
+    /// the connection. `false` ends the connection.
     async fn reread_rules(
         &self,
         conn: &mut Conn,
@@ -1502,10 +1587,20 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         id: u64,
         only: Option<(SpaceId, BucketId)>,
     ) -> bool {
-        let Some(live) = rules.0.get(&id) else { return true };
-        let (stream, params, positions) = (live.stream.clone(), live.params.clone(), live.positions.clone());
-        match self.server.subscribe_rules(session, id, &stream, &params, &positions, only).await {
+        let Some(live) = rules.0.get(&id) else {
+            rules.2.0.remove(&(id, only));
+            return true;
+        };
+        // All of it is read from where the device last asked, if that ask waits for its answer.
+        let from = live.ask.as_ref().filter(|_| only.is_none()).unwrap_or(&live.positions);
+        let (stream, params, positions) = (live.stream.clone(), live.params.clone(), from.clone());
+        let read = self.server.subscribe_rules(session, id, &stream, &params, &positions, only).await;
+        if read.is_ok() {
+            rules.2.0.remove(&(id, only));
+        }
+        match read {
             Ok(Some(mut answer)) => {
+                let more = matches!(answer.msgs.last(), Some(Incoming::Rows { more: true, .. }));
                 if only.is_some() {
                     // A page that says nothing new is noise to the device.
                     let news = |m: &Incoming| match m {
@@ -1516,10 +1611,21 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     };
                     answer.msgs.retain(news);
                 }
-                self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await
+                let ok = self.took_rules(conn, session, rules, rule_tx, id, answer, only.is_none()).await;
+                if let Some((space, bucket)) = only.filter(|_| more) {
+                    rules.1.push_back((id, space, bucket));
+                }
+                ok
             }
-            // The stream is gone (a new schema) or storage failed: the device asks again when it reconnects.
-            Ok(None) | Err(_) => true,
+            // The stream is gone (a new schema): the device asks again when it reconnects.
+            Ok(None) => true,
+            Err(e) => {
+                log_failure("subscribe", &e);
+                if rules.2.failed((id, only), Instant::now()) {
+                    return true;
+                }
+                conn.close("error", ErrorKind::Retry, "the server is busy").await
+            }
         }
     }
 
@@ -1533,7 +1639,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         rules: &mut LiveRules,
         rule_tx: &mpsc::Sender<RulePoke>,
         id: u64,
-        answer: RuleAnswer,
+        mut answer: RuleAnswer,
         whole: bool,
     ) -> bool {
         let refused = answer.msgs.iter().any(|m| matches!(m, Incoming::StreamError { .. }));
@@ -1546,6 +1652,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         let Some(live) = rules.0.get_mut(&id) else { return conn.send(answer.msgs).await };
         if whole {
+            live.ask = None;
+            rules.2.0.remove(&(id, None));
             let now: HashSet<(SpaceId, BucketId)> = answer.positions.iter().map(|(s, b, _)| (*s, *b)).collect();
             live.follows.retain(|k, h| {
                 let keep = now.contains(k);
@@ -1578,6 +1686,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 });
                 live.follows.insert((space, bucket), h);
             }
+            answer.after(&live.positions);
             live.positions = answer.positions;
         } else {
             for (space, bucket, pos) in answer.positions {
@@ -1594,7 +1703,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     }
 
     /// Follows a window's announcements for subscription `id`, so a new publish reaches the device. `listed` is what
-    /// the device holds once it takes the window just sent; later lists send only what differs from it.
+    /// the device holds of it; later lists send only what differs from it.
     #[allow(clippy::too_many_arguments)]
     async fn follow_window(
         &self,
@@ -1607,10 +1716,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         windows: &mut LiveWindows,
         win_tx: &mpsc::Sender<u64>,
     ) {
-        let listed: HashSet<u64> = listed.into_iter().collect();
-        if let Some(w) = windows.0.get_mut(&id) {
-            // Asked again (pull to refresh, or exact fingerprints after a checksum mismatch).
-            w.3 = listed;
+        // Asked again (pull to refresh, or exact fingerprints after a checksum mismatch): followed already.
+        if windows.0.contains_key(&id) {
             return;
         }
         let Ok(mut sub) = self.bus.subscribe(&window_topic(session.tenant, space, &stream)).await else { return };
@@ -1625,7 +1732,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 }
             }
         });
-        windows.0.insert(id, (stream, params, h, listed));
+        windows.0.insert(id, (stream, params, h, listed.into_iter().collect()));
     }
 
     /// Publishes a window ([`Server::publish_window`]) and tells subscribed connections, which get the new list.
@@ -1811,7 +1918,21 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
 mod tests {
     use teisync_foundation::{Seq, SpaceId};
 
-    use super::{Covered, Incoming};
+    use super::{Covered, FailedReads, Incoming, Instant};
+
+    /// A read that failed is tried again after 1, 2, 4 and 8 s; the fifth failure in a row is the last.
+    #[test]
+    fn a_failed_read_is_tried_again_ever_later_and_not_for_ever() {
+        let mut failed = FailedReads::default();
+        let mut now = Instant::now();
+        for pause in [1, 2, 4, 8] {
+            assert!(failed.failed((1, None), now));
+            let (at, read) = failed.next().unwrap();
+            assert_eq!((at.duration_since(now).as_secs(), read), (pause, (1, None)));
+            now = at;
+        }
+        assert!(!failed.failed((1, None), now));
+    }
 
     #[test]
     fn a_catch_up_covers_its_last_change_poke_and_key_poke() {

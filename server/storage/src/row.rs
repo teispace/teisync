@@ -8,17 +8,18 @@
 //! The row types belong to the drivers, so a backend implements `Columns<B>` with a marker type `B` of its own (the
 //! orphan rule allows that); the decoders are generic over it and infer it from the row.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use teisync_foundation::{
-    AccountId, CollectionId, DeviceId, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq, SpaceId, Stamp, TenantId,
+    AccountId, ChangeId, CollectionId, DeviceId, DeviceSeq, FieldKeyName, FieldKeyScope, Hlc, RecordId, Seq, SpaceId,
+    Stamp, TenantId,
 };
 
 use crate::{
     ApiKeyRow, ContactAsk, DeviceLink, FeedId, KeyEventKind, KeyPage, KvKey, KvLatestRow, Member, MemberState,
     MonthsBehind, MutationSwitch, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow,
-    ScheduledNotify, ShareLink, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredFieldKey,
-    StoredKeyEvent, SupportRequest, SupportState,
+    RecordSlot, ScheduledNotify, ShareLink, SnapshotPage, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError,
+    StoredChange, StoredFieldKey, StoredKeyEvent, SupportRequest, SupportState,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -198,6 +199,39 @@ pub fn outbox_event<B>(r: &impl Columns<B>) -> Result<OutboxEvent, StoreError> {
         last_error: r.opt_text(8)?,
         payload: r.bytes(9)?,
     })
+}
+
+/// A change of the log from columns `at` (seq), change id, device id, device seq, hlc and body.
+pub fn change_at<B>(r: &impl Columns<B>, at: usize) -> Result<StoredChange, StoreError> {
+    Ok(StoredChange {
+        seq: r.seq(at)?,
+        change_id: r.id(at + 1, ChangeId::from_slice, "change id")?,
+        device_id: r.id(at + 2, DeviceId::from_slice, "device id")?,
+        device_seq: DeviceSeq(r.int(at + 3)? as u64),
+        hlc: Hlc::from_u64(r.int(at + 4)? as u64),
+        body: r.bytes(at + 5)?,
+    })
+}
+
+/// A page of a collection's records from up to `limit + 1` read: the extra one only says there is more, as `cut` does
+/// (the byte limit left some out).
+pub fn snapshot(as_of: Seq, mut records: Vec<RecordRow>, limit: u32, cut: bool) -> SnapshotPage {
+    let more = cut || records.len() > limit as usize;
+    records.truncate(limit as usize);
+    let next = records.last().filter(|_| more).map(|r| r.key.rec);
+    SnapshotPage { as_of, records, next }
+}
+
+/// What a read of `keys` in key order found: `rows`, having looked as far as key `upto` (`None`: at all of them).
+pub fn record_slots(keys: &[RecordKey], rows: Vec<RecordRow>, upto: Option<RecordKey>) -> Vec<RecordSlot> {
+    let mut found: HashMap<RecordKey, RecordRow> = rows.into_iter().map(|r| (r.key, r)).collect();
+    keys.iter()
+        .map(|k| match found.remove(k) {
+            Some(row) => RecordSlot::Read(row),
+            None if upto.is_some_and(|u| *k > u) => RecordSlot::Left,
+            None => RecordSlot::Missing,
+        })
+        .collect()
 }
 
 /// The columns [`invite`] reads, in its order.
@@ -448,9 +482,10 @@ pub fn key_event<B>(r: &impl Columns<B>) -> Result<StoredKeyEvent, StoreError> {
 }
 
 /// A page of key events from up to `limit + 1` events read past the account's cursor (each decoded with
-/// [`key_event`]): the extra one only says there is more. `head` is the log's head as the read saw it.
-pub fn key_page(mut events: Vec<StoredKeyEvent>, limit: u32, head: Seq) -> KeyPage {
-    let has_more = events.len() > limit as usize;
+/// [`key_event`]): the extra one only says there is more, as `cut` does (the byte limit left some out). `head` is the
+/// log's head as the read saw it.
+pub fn key_page(mut events: Vec<StoredKeyEvent>, limit: u32, cut: bool, head: Seq) -> KeyPage {
+    let has_more = cut || events.len() > limit as usize;
     events.truncate(limit as usize);
     let upto = if has_more { events.last().map_or(head, |e| e.seq) } else { head };
     KeyPage { events, upto, has_more }
@@ -570,12 +605,14 @@ mod tests {
     #[test]
     fn a_key_page_says_whether_there_is_more() {
         let ev = |seq| Row(vec![V::I(seq), V::I(KeyEventKind::Epoch.code().into()), V::I(1), V::B(vec![])]);
-        let page = |rows: &[Row], limit| {
-            key_page(rows.iter().map(key_event).collect::<Result<_, _>>().unwrap(), limit, Seq(9))
+        let page = |rows: &[Row], limit, cut| {
+            key_page(rows.iter().map(key_event).collect::<Result<_, _>>().unwrap(), limit, cut, Seq(9))
         };
-        let full = page(&[ev(3), ev(5), ev(8)], 2);
+        let full = page(&[ev(3), ev(5), ev(8)], 2, false);
         assert_eq!((full.events.len(), full.upto, full.has_more), (2, Seq(5), true));
-        let last = page(&[ev(3)], 2);
+        let cut = page(&[ev(3)], 2, true);
+        assert_eq!((cut.events.len(), cut.upto, cut.has_more), (1, Seq(3), true));
+        let last = page(&[ev(3)], 2, false);
         assert_eq!((last.events.len(), last.upto, last.has_more), (1, Seq(9), false));
         assert_eq!(sql_u64(u64::MAX), i64::MAX);
     }

@@ -627,6 +627,15 @@ fn a_window_checksum_mismatch_asks_again_exactly_once() {
     // A matching (or absent) checksum asks nothing.
     let acts = d.engine.handle(&mut d.store, 1_003, Event::Received(window(0))).unwrap();
     assert_eq!(resubscribes(&acts), 0);
+
+    // Asked again and refused, that ask is over: the next window that doesn't match is asked for again too.
+    let acts = d.engine.handle(&mut d.store, 1_004, Event::Received(window(42))).unwrap();
+    assert_eq!(resubscribes(&acts), 1);
+    let refused = Incoming::StreamError { id, kind: ErrorKind::TooLarge, message: "too large".into() };
+    let acts = d.engine.handle(&mut d.store, 1_005, Event::Received(refused)).unwrap();
+    assert_eq!(resubscribes(&acts), 0);
+    let acts = d.engine.handle(&mut d.store, 1_006, Event::Received(window(42))).unwrap();
+    assert_eq!(resubscribes(&acts), 1);
 }
 
 #[test]
@@ -1123,6 +1132,119 @@ fn a_lifted_restriction_takes_a_snapshot_with_the_log_held_and_lets_go_when_the_
     assert_eq!(store.due_snapshots().unwrap(), vec![space]);
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A page of `space`'s snapshot at `upto`, from place `from` (0: the start) to the next.
+fn snapshot_page(space: SpaceId, upto: u64, from: u32, more: bool) -> Event {
+    let (after, next) = (place(from), place(from + 1));
+    Event::Received(Incoming::Snapshot { space, upto: Seq(upto), after, next, records: vec![], kv: vec![], more })
+}
+
+fn place(n: u32) -> teisync_client::SnapshotPos {
+    teisync_client::SnapshotPos { coll: teisync_foundation::CollectionId(n), after: None }
+}
+
+/// A device that never read `space`, on a new connection.
+fn new_device(space: SpaceId) -> (SyncEngine, Store) {
+    let clock: Arc<dyn Clock> = Arc::new(Wall(Arc::new(AtomicU64::new(1_000))));
+    let schema = "version = 1\n[collections.note]\nid = 1\nfields = { body = { tag = 1, type = \"text\" } }\n";
+    let mut store = Store::open_in_memory(Arc::new(Schema::from_toml(schema).unwrap()), clock).unwrap();
+    let mut engine = SyncEngine::new(1);
+    connect(&mut engine, &mut store, space);
+    (engine, store)
+}
+
+/// What a change elsewhere has the device ask for.
+fn asks_on_poke(engine: &mut SyncEngine, store: &mut Store, space: SpaceId) -> Vec<Outgoing> {
+    let poke = Event::Received(Incoming::Poke { space, seq: Seq(99) });
+    sent(&engine.handle(store, 1_000, poke).unwrap()).into_iter().cloned().collect()
+}
+
+/// A snapshot that came with the handshake is read to its end whatever is written meanwhile, then the log after it.
+#[test]
+fn a_change_during_the_handshakes_snapshot_starts_no_second_one() {
+    let space = SpaceId::new_v7(1);
+    let (mut engine, mut store) = new_device(space);
+    let mut take = |event| engine.handle(&mut store, 1_000, event).unwrap();
+    assert_eq!(
+        sent(&take(snapshot_page(space, 5, 0, true))),
+        [&Outgoing::PullSnapshot { space, upto: Seq(5), after: place(1) }]
+    );
+    assert_eq!(sent(&take(Event::Received(Incoming::Poke { space, seq: Seq(6) }))), Vec::<&Outgoing>::new());
+    let live = Incoming::Changes { space, after: Seq(6), changes: vec![] };
+    assert_eq!(sent(&take(Event::Received(live))), Vec::<&Outgoing>::new());
+    assert_eq!(sent(&take(snapshot_page(space, 5, 1, false))), [&Outgoing::Pull { space, after: Seq(5) }]);
+    // The log's answer ends the read: the next change starts one again.
+    take(Event::Received(Incoming::Changes { space, after: Seq(5), changes: vec![] }));
+    assert_eq!(asks_on_poke(&mut engine, &mut store, space), [Outgoing::Pull { space, after: Seq(5) }]);
+}
+
+/// Two runs, as when a change comes before the handshake's first page: the later one goes on and the other's pages are
+/// let go of, instead of each starting the other over.
+#[test]
+fn a_page_of_a_replaced_snapshot_does_not_start_over() {
+    let space = SpaceId::new_v7(1);
+    let (mut engine, mut store) = new_device(space);
+    assert_eq!(asks_on_poke(&mut engine, &mut store, space), [Outgoing::Pull { space, after: Seq(0) }]);
+    let mut take = |page| engine.handle(&mut store, 1_000, page).unwrap();
+    take(snapshot_page(space, 5, 0, true));
+    let acts = take(snapshot_page(space, 6, 0, true));
+    assert_eq!(sent(&acts), [&Outgoing::PullSnapshot { space, upto: Seq(6), after: place(1) }]);
+    assert_eq!(sent(&take(snapshot_page(space, 5, 1, true))), Vec::<&Outgoing>::new());
+    let acts = take(snapshot_page(space, 6, 1, true));
+    assert_eq!(sent(&acts), [&Outgoing::PullSnapshot { space, upto: Seq(6), after: place(2) }]);
+    assert_eq!(sent(&take(snapshot_page(space, 6, 2, false))), [&Outgoing::Pull { space, after: Seq(6) }]);
+}
+
+/// However a snapshot is cut short, the space is read again after.
+#[test]
+fn a_snapshot_cut_short_leaves_the_space_free_to_be_read() {
+    let space = SpaceId::new_v7(1);
+    let from_the_start = [Outgoing::Pull { space, after: Seq(0) }];
+    let begun = || {
+        let (mut engine, mut store) = new_device(space);
+        engine.handle(&mut store, 1_000, snapshot_page(space, 5, 0, true)).unwrap();
+        assert_eq!(asks_on_poke(&mut engine, &mut store, space), []);
+        (engine, store)
+    };
+
+    // The very page asked for doesn't follow on: this device's place is gone (another process took the snapshot).
+    let (mut engine, mut store) = begun();
+    store.apply_snapshot(space, Seq(4), true, b"", b"elsewhere", &[], true).unwrap();
+    let acts = engine.handle(&mut store, 1_000, snapshot_page(space, 5, 1, true)).unwrap();
+    assert_eq!(sent(&acts), [&from_the_start[0]]);
+
+    // The server refuses the next page for good.
+    let (mut engine, mut store) = begun();
+    let refused = Incoming::Error {
+        kind: ErrorKind::Forbidden,
+        message: "not a member".into(),
+        about: Some(teisync_client::About::Pull(space)),
+        retry_after_ms: 0,
+    };
+    engine.handle(&mut store, 1_000, Event::Received(refused)).unwrap();
+    assert_eq!(asks_on_poke(&mut engine, &mut store, space), from_the_start);
+
+    // The connection ends.
+    let (mut engine, mut store) = begun();
+    engine.handle(&mut store, 1_000, Event::Disconnected).unwrap();
+    engine.handle(&mut store, 60_000, Event::Tick).unwrap();
+    connect(&mut engine, &mut store, space);
+    assert_eq!(asks_on_poke(&mut engine, &mut store, space), from_the_start);
+
+    // The account leaves the space and is let back in, on the same connection.
+    let (mut engine, mut store) = begun();
+    for spaces in [vec![], vec![grant(space)]] {
+        let welcome = Incoming::Welcome {
+            server_ms: 1_000,
+            account: teisync_foundation::AccountId::from_bytes([1; 16]),
+            spaces,
+            feed: None,
+            backend_epoch: [0; 16],
+        };
+        engine.handle(&mut store, 1_000, Event::Received(welcome)).unwrap();
+    }
+    assert_eq!(asks_on_poke(&mut engine, &mut store, space), from_the_start);
 }
 
 /// A record with one text field, as the server sends it in a window or a bucket page.

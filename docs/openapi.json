@@ -4010,7 +4010,7 @@
           "spaces"
         ],
         "summary": "Searches a space's records.",
-        "description": "`GET /v1/spaces/{space}/search/{collection}`: the records of `collection` holding every word of `q` in its\n`fts` fields, as written or by its key (so Nepali and Hindi find Devanagari and romanised forms), the last word\nas a prefix unless `q` ends with a space; best first. The caller must be allowed to read the space, and finds\nonly the records it may read. Never a private space: its records are sealed, and its members' devices search them\non their own. 400 for a collection the server searches nothing of. Read-only credentials and support access may\nsearch.",
+        "description": "`GET /v1/spaces/{space}/search/{collection}`: the records of `collection` holding every word of `q` in its\n`fts` fields, as written or by its key (so Nepali and Hindi find Devanagari and romanised forms), the last word\nas a prefix unless `q` ends with a space; best first. The caller must be allowed to read the space, and finds\nonly the records it may read. Never a private space: its records are sealed, and its members' devices search them\non their own. 400 for a collection the server searches nothing of. Read-only credentials and support access may\nsearch. The list may be shorter than `limit` though more records match: it stops at 8 MiB of records, best first.",
         "operationId": "searchRecords",
         "parameters": [
           {
@@ -4043,7 +4043,7 @@
           {
             "name": "limit",
             "in": "query",
-            "description": "The most hits: 20 by default, at most 1000.",
+            "description": "The most hits: 20 by default, at most 1000. The best ones that hold 8 MiB of records come, so there may be fewer\nthough more match.",
             "required": false,
             "schema": {
               "type": "integer",
@@ -4226,7 +4226,7 @@
           "spaces"
         ],
         "summary": "Fetches records by id, with their merge state.",
-        "description": "`POST /v1/spaces/{space}/fetch`: the records a protobuf `teisync.sync.v1.Fetch` names (at most 100), as a protobuf\n`SnapshotPage`: each record's whole merge state (`plain`, Trash included), `removed` for those the server doesn't\nhave or won't show the caller, `snapshot_seq` the space's head before they were read, and in `kv_changes` the\nchanges holding the chunks of the series they own. A device takes back with it what it let go of for its age (load\nby recency). Refused as a records read is: sync-rule spaces, private spaces. In a private space it takes\n`month_buckets` instead (at most 100, each 16 bytes: a month blinded with an epoch's key, as in a sealed header's\nmonths index) and answers with one page of the sealed changes whose months index names one of them, in `changes` in\nlog order, after the seq in `page_token` (8 bytes, big-endian; empty: from the start), at most `limit` (500), with\n`has_more`, `next_page_token` and `snapshot_seq` (the head read first). Only a member who may read the space.",
+        "description": "`POST /v1/spaces/{space}/fetch`: the records a protobuf `teisync.sync.v1.Fetch` names (at most 100), as a protobuf\n`SnapshotPage`: each record's whole merge state (`plain`, Trash included), `removed` for those the server doesn't\nhave or won't show the caller, `snapshot_seq` the space's head before they were read, and in `kv_changes` the\nchanges holding the chunks of the series they own (a record comes with all of them or not at all). At 8 MiB the\nanswer stops with `has_more`: ask again for the records in neither list. A device takes back with it what it let go of for its age (load\nby recency). Refused as a records read is: sync-rule spaces, private spaces. In a private space it takes\n`month_buckets` instead (at most 100, each 16 bytes: a month blinded with an epoch's key, as in a sealed header's\nmonths index) and answers with one page of the sealed changes whose months index names one of them, in `changes` in\nlog order, after the seq in `page_token` (8 bytes, big-endian; empty: from the start), at most `limit` (500), with\n`has_more`, `next_page_token` and `snapshot_seq` (the head read first). Only a member who may read the space.",
         "operationId": "fetchRecords",
         "parameters": [
           {
@@ -7673,7 +7673,7 @@
           "admin-events"
         ],
         "summary": "Reads a feed's events by state, a page at a time.",
-        "description": "Pending events by default; `state=dead` lists its dead letters. Reading doesn't lease or acknowledge.",
+        "description": "Pending events by default; `state=dead` lists its dead letters. Reading doesn't lease or acknowledge. A page of large\nevents may be shorter than `limit`: `next` says whether more follow.",
         "operationId": "readEvents",
         "parameters": [
           {
@@ -7767,7 +7767,7 @@
           "admin-events"
         ],
         "summary": "Leases a pull feed's due events to this consumer.",
-        "description": "They stay this consumer's for `lease_secs`; those not acknowledged by then are due again.",
+        "description": "They stay this consumer's for `lease_secs`; those not acknowledged by then are due again. A lease holds 8 MiB of\nevents at most, so it may return fewer than `limit` while more wait: lease again until it returns none.",
         "operationId": "leaseEvents",
         "parameters": [
           {
@@ -9297,7 +9297,7 @@
           "admin-data"
         ],
         "summary": "Searches a space's records.",
-        "description": "`GET /v1/admin/spaces/{space}/search/{collection}`: the records of `collection` holding every word of `q` in its\n`fts` fields, as written or by its key (so Nepali and Hindi find Devanagari and romanised forms), best first, as\nthe backend or (with `subject`) on behalf of an account, which then finds only what its access rules let through.\nNever a private space. Every search answered goes to the audit log (`records.search`), without its text.",
+        "description": "`GET /v1/admin/spaces/{space}/search/{collection}`: the records of `collection` holding every word of `q` in its\n`fts` fields, as written or by its key (so Nepali and Hindi find Devanagari and romanised forms), best first, as\nthe backend or (with `subject`) on behalf of an account, which then finds only what its access rules let through.\nNever a private space. Every search answered goes to the audit log (`records.search`), without its text. The list\nmay be shorter than `limit` though more records match: it stops at 8 MiB of records, best first.",
         "operationId": "adminSearchRecords",
         "parameters": [
           {
@@ -9339,7 +9339,7 @@
           {
             "name": "limit",
             "in": "query",
-            "description": "The most hits (20 by default, at most 1000).",
+            "description": "The most hits (20 by default, at most 1000). The best ones that hold 8 MiB of records come, so there may be fewer\nthough more match.",
             "required": false,
             "schema": {
               "type": "integer",
@@ -10778,7 +10778,7 @@
             "items": {
               "$ref": "#/components/schemas/AdminSearchHit"
             },
-            "description": "The hits, best first."
+            "description": "The hits, best first: at most `limit`, and at most 8 MiB of records (the best always comes)."
           }
         }
       },
@@ -12200,7 +12200,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "The most events leased (default 100, at most 1000).",
+            "description": "The most events leased (default 100, at most 1000); fewer come when they hold 8 MiB.",
             "minimum": 0
           },
           "lease_secs": {
@@ -13198,7 +13198,7 @@
             "items": {
               "$ref": "#/components/schemas/FeedEvent"
             },
-            "description": "The due events, held for `lease_secs`; acknowledge each by `pos`."
+            "description": "The due events, held for `lease_secs`; acknowledge each by `pos`. Fewer than `limit` doesn't mean that no more\nwait: only an empty list does."
           }
         }
       },
@@ -15017,7 +15017,7 @@
             "items": {
               "$ref": "#/components/schemas/SearchHit"
             },
-            "description": "The hits, best first."
+            "description": "The hits, best first: at most `limit`, and at most 8 MiB of records (the best always comes)."
           }
         }
       },

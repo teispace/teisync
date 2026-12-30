@@ -14,7 +14,7 @@ use teisync_storage::{
     CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch,
     KeyEventKind, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, MonthsBehind,
     MutationSwitch, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick,
-    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, RestoreState, ScannedRecord,
+    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecordSlot, RecoveryPut, RestoreState, ScannedRecord,
     ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
     SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceUpdate, SpaceWrite,
     StorageSize, StoreCaps, StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
@@ -856,6 +856,16 @@ impl<S: SyncStore> SyncStore for MeteredStore<S> {
 
     async fn records(&self, t: TenantId, s: SpaceId, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
         timed("records", self.0.records(t, s, keys)).await
+    }
+
+    async fn records_within(
+        &self,
+        t: TenantId,
+        s: SpaceId,
+        keys: &[RecordKey],
+        bytes: u32,
+    ) -> Result<Vec<RecordSlot>, StoreError> {
+        timed("records_within", self.0.records_within(t, s, keys, bytes)).await
     }
 
     async fn account_card_set(

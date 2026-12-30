@@ -137,7 +137,7 @@ fn post_id(feed: &FeedId, events: &[OutboxEvent]) -> String {
 
 /// How long to wait before attempt `n + 1` after `n` failed ones: 1 s, doubling, at most `max`, less a random part
 /// of up to half so retries from many events don't line up.
-fn backoff(n: u32, max: Duration) -> Duration {
+pub(crate) fn backoff(n: u32, max: Duration) -> Duration {
     let full = Duration::from_secs(1u64 << n.saturating_sub(1).min(30)).min(max);
     let jitter = getrandom::u64().unwrap_or(0) % (full.as_millis() as u64 / 2 + 1);
     full.saturating_sub(Duration::from_millis(jitter))

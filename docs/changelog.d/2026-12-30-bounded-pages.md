@@ -1,0 +1,2 @@
+change: §8.4: a read returns pages of 8 MiB of stored bodies at most (records, key events, feed events, search hits); a page of several rows sent to a device is cut where the frame a device takes is full, and a window that doesn't fit is refused as too large and followed
+why: what a node holds for a page read follows the page and not the rows behind it, and devices can take the pages they are sent

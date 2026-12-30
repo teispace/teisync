@@ -888,12 +888,18 @@ who = "members"                    # members (default) | anyone (server spaces o
   the device asks again from where it is.
 - **Pruning and reset.** "Out" rows below the space's compaction floor are deleted. A device whose position is below
   the floor is sent a `reset`: the bucket's present records from the start, and it drops every record that
-  subscription held there that the reset doesn't resend. A read that starts fresh pins its `base` (the head when it
+  subscription held there that the reset doesn't resend. A device that asks from the start for a bucket its connection
+  was already sent (it asked again before the first answer arrived) is sent a `reset` too when the new answer's first
+  page reaches past the point the first was read at: records deleted in between are in the first answer, and the first
+  page of a read from the start doesn't name them (later pages do). A read that starts fresh pins its `base` (the head when it
   began), so later pages of the same read are never reset again while the floor moves; this avoids a reset loop on
   a busy space.
 - **Live.** After each commit the gateway pokes each bucket the commit changed (`bucket topic`), never the space, and
   never sends a sync-rule space's change log: catch-up pulls and `Changes` are refused or skipped for it. A
-  connection subscribed to a poked bucket reads it again from where that connection last left it. A membership
+  connection subscribed to a poked bucket reads it again from where that connection last left it, at most 4 pages
+  at a time: with more to send, the bucket waits its turn behind the connection's others. A read that fails is tried
+  again after 1 s, then twice as long each time; the fifth failure in a row closes the connection with `Retry`. The same
+  goes for an ask that fails for a reason that may pass. A membership
   change re-resolves every sync-rule subscription of the connection, so a removed member's device drops what it held.
 - **What keeps a record on the device.** A record stays while any subscription holds it, a window lists it, a local
   change to it is pending, or its space syncs in full. A space syncs in full on a device when the last handshake
@@ -1136,8 +1142,11 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     (a pull feed defined like a configuration's; `on_full = block`, so a ledger a million events behind holds the
     writes that would add to it back rather than miss one) takes every `record.deleted`, `member.changed`,
     `space.deleted`, `device.revoked` and `account.erased` event in the transaction of its write. A worker on each
-    node writes them, a batch per object, to the file store under `ledger/<epoch>/` (`BlobStore::put`), without an
-    erased account's `subject`, then acknowledges them. A database restore doesn't roll the file store back, so the
+    node writes them, a batch per object, to the file store under `ledger/<epoch>/` (`BlobStore::put`; an object's
+    name has a digest of its lines, so none ever replaces one that holds others, and a replay takes a line that is there
+    twice once), without an
+    erased account's `subject`, then acknowledges them; the events of an object the store refuses go one to an
+    object, so one that is always refused holds back only its space's later ones. A database restore doesn't roll the file store back, so the
     ledger outlives it. At start, after a restore the ledger wasn't applied for (`SyncStore::restore_state`,
     `set_ledger_replayed`; `new_epoch` keeps the epoch it replaced as `restored_from`), the server notes which ledger
     events the restored database holds (its own `teisync.ledger` outbox rows) before any task writes, reads the
@@ -1220,7 +1229,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   (`pull_rows` records, empty collections skipped, tombstones included), each naming the snapshot's seq and the
   next position, which the device sends back in `Fetch.page_token` (`'S'`, seq, position) for the next. The device
   takes each page as its confirmed base with its outbox on top, so offline writes stay and are pushed again; a page
-  that doesn't follow on is refused and the snapshot starts over. After the last page it drops the records no page
+  that doesn't follow on is refused and the snapshot starts over, unless it is of a run that a later one took the place
+  of, which goes on. Changes that arrive meanwhile start no other run. After the last page it drops the records no page
   named (Trash the server emptied) unless its outbox still changes them, sets its applied seq to the snapshot's and
   pulls the log after it. A brand-new device bootstraps the same way, and so does a device whose schema lifted a
   visibility restriction (§6.3.2), which asks for the snapshot itself. kv collections with `log = "latest"` (§5)
@@ -2240,7 +2250,9 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   - **Fetch by id** (#175, §6.3 load by recency): `POST /v1/spaces/{space}/fetch` with a protobuf `Fetch` naming at
     most 100 records, answered with a protobuf `SnapshotPage`: each record's whole merge state (`plain`, Trash
     included), `removed` for those the server doesn't have or won't show the caller, `snapshot_seq` the space's head
-    before they were read, and in `kv_changes` the changes holding the chunks of the series they own. The members'
+    before they were read, and in `kv_changes` the changes holding the chunks of the series they own. A record
+    comes with its whole series or not at all, the ones its redirects lead to as well. At 8 MiB the answer stops with
+    `has_more`: records in neither list are to be asked for again (only the first, with those, may go past the 8 MiB). The members'
     route's checks and refusals; devices take back what they evicted for its age with it. In a private space it
     takes `month_buckets` instead of records (at most 100, each 16 bytes: a month blinded with an epoch's key, as in
     a sealed header's months index, §7.2) and answers with one page of the sealed changes whose months index names one
@@ -2251,7 +2263,8 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   - **Search** (#185, §14.2 B6): `GET /v1/spaces/{space}/search/{collection}?q=…&limit=…` and
     `GET /v1/admin/spaces/{space}/search/{collection}?tenant=…&q=…[&subject=…&issuer=…]`, with the same readers,
     checks and refusals as the routes above: the records holding every word of `q` in the collection's `fts`
-    fields, best first, `{"collection", "as_of", "hits": [{"score", "record"}]}`; 400 for a collection the server
+    fields, best first, `{"collection", "as_of", "hits": [{"score", "record"}]}` (at most `limit` and 8 MiB of
+    records, so a list may be short though more match); 400 for a collection the server
     searches nothing of. Admin searches are audited as `records.search`, without the search text.
 
   Who sees what:
@@ -2265,7 +2278,7 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   - **Collections:** `collection` is a schema name or id. Only table and append collections can be read: key-value
     and series data live in the log (400). An unknown space or collection is 404.
   - **Pages:** pages are in record id order, 100 records by default and at most 1000. `next` is the cursor. A page
-    may come back short while `next` is set, when records were left out. Tombstones come only with `deleted=true`.
+    may come back short while `next` is set, when records were left out or are large (§8.4). Tombstones come only with `deleted=true`.
   - **Records:** each record is `{"id", "seq", "deleted", "created_ms", "updated_ms", "created_by", "updated_by",
     "fields"}`, with fields by name and values as the admin API writes them. `created_by` and `updated_by` are the
     accounts behind the create stamp and the newest stamp (below), `null` when unknown.
@@ -2554,6 +2567,8 @@ buffers.
 | A connection's bus and window forwarders | as the outbound queue (frames) | The forwarder waits, so the bus channel above lags instead | `[connection] send_queue_frames` |
 | Changes per push (server) | 1000 | The first 1000 are judged in one transaction; the rest are answered `rejected { kind: quota, retryable }` and the device sends them again after its pause | `[sync] max_push_changes` |
 | A pull page (changes, and key events) | 500 rows and 1 MiB | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
+| A page of stored rows a read returns (records, key events, feed events, search hits) | 8 MiB of bodies, and at least one row | A short page; the caller asks for the rest (a search names only its best hits) | fixed |
+| A page or a window sent to a device | 16 MiB as a frame before compression, the most a device takes | A page of several rows (changes, a snapshot, a bucket) is cut where the frame is full, and the rest follows; a window is refused with `StreamError { kind: too_large }`, and a smaller one published later arrives on its own. Records the device already holds don't count | fixed |
 | Account-feed margin | 5 minutes | A handshake lists what moved since this long before the device's cursor (§6.3); it must outlast any write transaction | `[sync] feed_margin_ms` |
 | An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |
 | A change | 1 MiB | `rejected { kind: too_large }` for good; the device's other changes go on | `[limits] max_change_bytes` |
