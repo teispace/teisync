@@ -675,9 +675,12 @@ since the server opens old values by it.
     opens and then applies it to the record back here), and merges each record's ops, its series' chunks and deletes
     from scratch; an answer without the record's create, or with fewer of its own changes (not its series' chunks,
     which a series delete drops) than this device applied naming its month (counted per record as each change
-    applies, in the same transaction, once per change), leaves it evicted and not due, to be opened again later, and
+    applies, in the same transaction, once per change), leaves it evicted and not due, to be opened again later (still due when a change heard since is
+    newer than the answer), and
     the `snapshot_seq` rule below holds as for readable spaces. A record back keeps the count of what its answer held.
-    An evicted record counts as held when a member judges a change's write rules. A server restore resets the counts
+    An evicted record counts as held when a member judges a change's write rules, except for the changes of an answer
+    this device applied before: they were judged when they came, so a `Create` passes there when its author may create
+    the record or write over it. A server restore resets the counts
     (the restored log may hold fewer) and keeps what was kept for evicted records, as a device keeps what it applied
     to the records it holds. The server never prunes a private space's log (§6.5), so a record's changes stay; and at
     each start it indexes the changes a node took without indexing them (a node without this build in a rolling

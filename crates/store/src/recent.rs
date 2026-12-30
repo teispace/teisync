@@ -178,6 +178,12 @@ impl Store {
         self.apply_noting(space, changes, quarantine, Some(indexed))
     }
 
+    /// Whether this device applied `change` of `space`'s log at `seq` already, so it judged its write rules then: not
+    /// one further in the log than this device, nor one held in quarantine.
+    pub fn heard(&self, space: SpaceId, seq: Seq, change: ChangeId) -> Result<bool, StoreError> {
+        heard(&self.conn, space, seq, change)
+    }
+
     /// Takes back evicted records of private `space` from the opened changes of their months the server sent, as
     /// far as seq `as_of` at least (in log order): each of `wanted` is made again from its ops in them and in the
     /// changes kept for it while it was evicted ([`Store::apply_remote_months`]), with the chunks of its series. As

@@ -333,6 +333,35 @@ async fn old_ride(writer: &Client, reader: &Client, space: SpaceId) -> RecordId 
     old
 }
 
+/// Writers may record a ride but only admins change one: the ride's create, checked again when its month comes back,
+/// is still a create, though the device counts the evicted ride as held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_ride_its_writer_may_only_create_comes_back() {
+    const ACCESS: &str = r#"access = { create = ["admin", "writer"], update = ["admin"], delete = ["admin"] }"#;
+    let schema = SCHEMA.replace("[collections.track]", &format!("{ACCESS}\n[collections.track]"));
+    let schema = format!(
+        "{schema}[collections.place]\nid = 3\n{ACCESS}\nfields = {{ name = {{ tag = 1, type = \"text\" }} }}\n"
+    );
+    let server = common::start(&schema).await;
+    let names = ["ana", "bo"].map(common::subject);
+    let (clients, space) = private_space(&server, &schema, &names).await;
+    let (ana, bo) = (&clients[0], &clients[1]);
+    // One made in the same change as a place, which Ana's device keeps.
+    let with_place = bo
+        .write(space, |w| {
+            w.create("place", [("name", "the lake".into())])?;
+            w.create("ride", [("title", "to the lake".into()), ("started", Value::I64(now_ms() - 200 * DAY))])
+        })
+        .unwrap()
+        .0;
+    let old = old_ride(bo, ana, space).await;
+    for (ride, title) in [(old, "lakeside"), (with_place, "to the lake")] {
+        assert!(ana.read(|s| s.is_evicted(space, "ride", ride)).unwrap());
+        let row = ana.open_record(space, "ride", ride).await.unwrap().unwrap();
+        assert_eq!(row.get("title"), Value::from(title));
+    }
+}
+
 /// The backend removes a member while the only admin is away, so nothing may be sealed and there is no current key:
 /// the old rides, sealed under a later epoch than the first, open with the keys the device holds.
 async fn an_old_ride_opens_while_a_removal_waits(under_a_parent: bool) {

@@ -463,14 +463,23 @@ impl Writers for KindRules<'_> {
 /// opened so far in a run create: a `Create` of one writes over it, an update (design §14.1 Rules).
 pub struct HeldRules<'a> {
     rules: KindRules<'a>,
-    held: &'a dyn Fn(CollectionId, RecordId) -> bool,
+    /// `None`: a run of changes applied before ([`HeldRules::replaying`]).
+    held: Option<&'a dyn Fn(CollectionId, RecordId) -> bool>,
     made: std::sync::Mutex<BTreeSet<(CollectionId, RecordId)>>,
 }
 
 impl<'a> HeldRules<'a> {
     /// The rules of a space kind over the records `held` says are there.
     pub fn new(rules: KindRules<'a>, held: &'a dyn Fn(CollectionId, RecordId) -> bool) -> Self {
-        Self { rules, held, made: std::sync::Mutex::new(BTreeSet::new()) }
+        Self { rules, held: Some(held), made: std::sync::Mutex::new(BTreeSet::new()) }
+    }
+
+    /// The rules for changes this device judged and applied before, opened once more in log order (load by recency,
+    /// design §6.3): what it holds now says nothing of what was there when each came. A `Create` of a record the run
+    /// hasn't created may have been its first or have written over it, so it passes when the role may do either;
+    /// after that it is an update, as ever.
+    pub fn replaying(rules: KindRules<'a>) -> Self {
+        Self { rules, held: None, made: std::sync::Mutex::new(BTreeSet::new()) }
     }
 
     fn made(&self) -> std::sync::MutexGuard<'_, BTreeSet<(CollectionId, RecordId)>> {
@@ -490,7 +499,14 @@ impl Writers for HeldRules<'_> {
     }
     fn permits_all(&self, role: u16, cs: &ChangeSet) -> bool {
         let made = self.made();
-        let there = |c, r| made.contains(&(c, r)) || (self.held)(c, r);
+        // In a replay: whether every `Create` of the record passes as an update; if not, it is judged as the first.
+        let updates = |c: CollectionId, r: RecordId| {
+            cs.ops
+                .iter()
+                .filter(|op| matches!(op, Op::Create { coll, rec, .. } if (*coll, *rec) == (c, r)))
+                .all(|op| self.rules.permits(role, op, true).is_ok())
+        };
+        let there = |c, r| made.contains(&(c, r)) || self.held.map_or_else(|| updates(c, r), |held| held(c, r));
         self.rules.permits_all(role, &cs.ops, &there).is_ok()
     }
     fn per_op(&self) -> bool {
@@ -643,4 +659,69 @@ pub fn franked(env: &Envelope) -> Option<teisync_store::Franked> {
     let f = Franking::from_bytes(s.header.ext.get(&teisync_proto::EXT_FRANKING)?)?;
     let tag = s.stamps.get(&teisync_proto::STAMP_FRANKING_TAG)?.as_slice().try_into().ok()?;
     Some(teisync_store::Franked { record: f.record, commitment: f.commitment, tag })
+}
+
+#[cfg(test)]
+mod tests {
+    use teisync_foundation::FieldTag;
+
+    use super::*;
+
+    const RIDE: CollectionId = CollectionId(1);
+    const NOTE: CollectionId = CollectionId(2);
+    const ADMIN: u16 = 1;
+    const WRITER: u16 = 2;
+
+    fn change(ops: Vec<Op>) -> ChangeSet {
+        ChangeSet {
+            change_id: ChangeId::new_random(),
+            space_id: SpaceId::new_v7(1),
+            device_id: DeviceId::new_random(),
+            device_seq: DeviceSeq(1),
+            base_seq: Seq(0),
+            hlc: Hlc::new(1, 0),
+            schema: 1,
+            mutation: None,
+            ops,
+        }
+    }
+
+    /// A replay of changes applied before doesn't know which records each `Create` found: it passes as the first or
+    /// as an update, until the run created the record. Every other op is judged as ever.
+    #[test]
+    fn a_replay_takes_a_create_as_the_first_or_an_update_until_the_run_made_the_record() {
+        let schema = Schema::from_toml(
+            "version = 1\n[collections.ride]\nid = 1\nfields = { t = { tag = 1, type = \"text\" } }\n\
+             access = { create = [\"writer\"], update = [\"admin\"], delete = [\"admin\"] }\n\
+             [collections.note]\nid = 2\nfields = { t = { tag = 1, type = \"text\" } }\n\
+             access = { create = [\"admin\"], update = [\"writer\"], delete = [\"admin\"] }\n",
+        )
+        .unwrap();
+        let rules = || schema.kind_rules(None);
+        let create = |coll, n: u8| Op::Create {
+            coll,
+            rec: RecordId::from_bytes([n; 16]),
+            fields: vec![(FieldTag(1), Value::from("x"))],
+        };
+        let set = Op::Set { coll: RIDE, rec: RecordId::from_bytes([1; 16]), tag: FieldTag(1), value: Value::from("y") };
+        let first = change(vec![create(RIDE, 1)]);
+
+        // Judged by what the device holds now, the ride's own create is an update.
+        assert!(!HeldRules::new(rules(), &|_, _| true).permits_all(WRITER, &first));
+        let replay = HeldRules::replaying(rules());
+        assert!(replay.permits_all(WRITER, &first), "the ride's create");
+        assert!(replay.permits_all(ADMIN, &first), "an admin's create over it");
+        // One change that creates a ride and writes over a note that was there.
+        assert!(replay.permits_all(WRITER, &change(vec![create(RIDE, 1), create(NOTE, 2)])));
+        assert!(!replay.permits_all(WRITER, &change(vec![create(RIDE, 1), set.clone()])), "an update stays one");
+        assert!(
+            !replay.permits_all(WRITER, &change(vec![create(RIDE, 1), create(RIDE, 1)])),
+            "the second is an update"
+        );
+        // Once the run made the ride, another create of it is an update.
+        replay.opened(&first);
+        assert!(!replay.permits_all(WRITER, &first));
+        assert!(replay.permits_all(ADMIN, &first));
+        assert!(!replay.permits_all(3, &change(vec![create(RIDE, 3)])), "a reader writes nothing");
+    }
 }
