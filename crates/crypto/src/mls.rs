@@ -340,21 +340,21 @@ pub fn apply_commit(
     apply_commit_from(group, log, event, certified, |_| true, anchor)
 }
 
-/// [`apply_commit`], taking the commit only from a committer `committer_ok` accepts: a device takes no commit from
-/// one of its own account's devices it knows revoked, though the log doesn't name it yet (which leaves a commit may
-/// keep still goes by `certified` and the log alone, the same for every member).
+/// [`apply_commit`], taking only a commit `accept` accepts: a device takes no commit from one of its own account's
+/// devices it knows revoked, though the log doesn't name it yet, that takes others of the account's devices out (which
+/// leaves a commit may keep still goes by `certified` and the log alone, the same for every member).
 pub fn apply_commit_from(
     group: &mut dyn MlsGroup,
     log: &Log,
     event: &MlsEvent,
     certified: impl Fn(&Leaf) -> bool,
-    committer_ok: impl Fn(&Leaf) -> bool,
+    accept: impl Fn(&CommitInfo) -> bool,
     anchor: &EpochKey,
 ) -> Result<EpochKey, CryptoError> {
     event.verify()?;
     let info = group.inspect_commit(event.message())?;
-    if !committer_ok(&info.committer) {
-        return Err(CryptoError::Chain("a commit from a device its account revoked"));
+    if !accept(&info) {
+        return Err(CryptoError::Chain("a commit from a device its account revoked takes the account's devices out"));
     }
     check_commit(log, &group.leaves(), event, &info, certified)?;
     group.apply_commit(event.message())?;
@@ -713,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_from_a_device_its_account_revoked_is_refused_before_the_log_says_so() {
+    fn a_revoked_devices_commit_that_takes_its_accounts_devices_out_is_refused_before_the_log_says_so() {
         let mut w = world();
         let anchor = EpochKey::generate(w.space, 1).unwrap();
         let (mut ga, _, _) = switch(&mut w, &anchor);
@@ -726,10 +726,10 @@ mod tests {
         let out = CommitInfo { committer: phone, external: false, adds: vec![], removes: vec![b1] };
         let ev = commit_event(&w, &w.bob, &out, None);
         // Bob's own devices refuse it; others, who can't tell yet, take it.
-        let mine = |l: &Leaf| *l != phone;
+        let mine = |c: &CommitInfo| c.committer != phone || !c.removes.contains(&b1);
         assert_eq!(
             apply_commit_from(&mut ga.clone(), &w.log, &ev, |_| true, mine, &anchor).err(),
-            Some(CryptoError::Chain("a commit from a device its account revoked"))
+            Some(CryptoError::Chain("a commit from a device its account revoked takes the account's devices out"))
         );
         apply_commit_from(&mut ga, &w.log, &ev, |_| true, |_| true, &anchor).unwrap();
         assert!(ga.leaves().contains(&a1));

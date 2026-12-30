@@ -415,12 +415,13 @@ step meanwhile). Now:
   - A device commits only once it holds the previous epoch's key. A `Rotate` can arrive before its commit when a batch is split across pull pages.
   - The admin whose switch lost drops the group it made, so it takes the winner's welcome.
   - An external commit carries a chain link when its author holds the previous epoch's key.
-  - A device out of step posts no external commit while the group still has a leaf the log doesn't keep (a device revoked in a phase-1 epoch): it can't take that leaf out, so every member refused the commit, fell out of step too, and all joined again without end. Any member's device now takes such leaves out with its next commit; the device joins from the group info that comes with it.
+  - A device out of step posts no external commit while the group still has a leaf the log doesn't keep (a device revoked in a phase-1 epoch): it can't take that leaf out, so every member refused the commit, fell out of step too, and all joined again without end. Any member's device now takes such leaves out (an admin's and the group's first at once, others if they are still there later); the device joins from the group info that comes with it.
   - The SDK tells its engine about keys gained when a fetched tree completes a join.
 - **Devices.** `check_commit` and `check_leaves` treat a device the log names revoked as no device of the group: every
   commit after the entry removes it, no add or external commit brings it back, and a welcome into a group that keeps
   it doesn't check out. Key packages of such devices are dropped. A device named there posts no key package and asks
   for no tree. The devices an account revoked that its log doesn't name yet count for what its own devices commit,
   not for checking which leaves others' commits keep, so every member checks those the same way; a commit sent by one of
-  them is still refused by the account's own devices (a revoked phone can't take the account's other devices out
-  before the entry lands).
+  them is still refused by the account's own devices when it takes another of them out (a revoked phone can't do that
+  before the entry lands). Any other commit of it they take, as every member does: refused, they fell out of step and
+  never got the key of what was written in that epoch (simulation seed 675).
