@@ -3413,7 +3413,7 @@ mod tests {
                 a1.ring.rotate_box(&mut a1.store, &[]).unwrap();
                 let rekey = a1.ring.rekey_events(space).unwrap().unwrap();
                 w.post(&mut [&mut a1, &mut b1], rekey);
-                assert!(w.fetch(&mut [&mut a1]).is_empty());
+                assert_eq!(w.fetch(&mut [&mut a1]), Vec::<Vec<u8>>::new());
                 assert_eq!(a1.ring.mls_trees_wanted(), []);
             }
             let commit =

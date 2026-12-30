@@ -90,6 +90,7 @@ fn seeds_converge_without_losing_writes() {
                             t.server_restarts += r.server_restarts;
                             t.lost_key_answers += r.lost_key_answers;
                             t.mls_restarts += r.mls_restarts;
+                            t.mls_joins += r.mls_joins;
                             t.duplicates += r.duplicates;
                             t.settle_ms = t.settle_ms.max(r.settle_ms);
                             t.revoked += r.revoked;
@@ -109,7 +110,7 @@ fn seeds_converge_without_losing_writes() {
     });
     let t = totals.into_inner().unwrap();
     eprintln!(
-        "{} seeds: {} writes ({} private, {} undos, {} to a space synced by rules; {} tasks and {} visible orders held at the end), {} changes logged, {} frames, {} cuts, {} device and {} server restarts ({} devices with key events of the MLS space on their way), {} lost answers to key events, {} duplicate pushes, {} devices revoked, {} partitions, {} stalls, {} clock jumps, {} crashes after a commit, {} restores, {} reads checked, {} strict refs refused (missing_ref), slowest settle {} ms",
+        "{} seeds: {} writes ({} private, {} undos, {} to a space synced by rules; {} tasks and {} visible orders held at the end), {} changes logged, {} frames, {} cuts, {} device and {} server restarts ({} devices with key events of the MLS space on their way), {} external joins of it, {} lost answers to key events, {} duplicate pushes, {} devices revoked, {} partitions, {} stalls, {} clock jumps, {} crashes after a commit, {} restores, {} reads checked, {} strict refs refused (missing_ref), slowest settle {} ms",
         seeds.len(),
         t.writes,
         t.private_writes,
@@ -123,6 +124,7 @@ fn seeds_converge_without_losing_writes() {
         t.device_restarts,
         t.server_restarts,
         t.mls_restarts,
+        t.mls_joins,
         t.lost_key_answers,
         t.duplicates,
         t.revoked,

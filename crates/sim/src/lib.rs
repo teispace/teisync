@@ -292,6 +292,8 @@ pub struct Report {
     pub lost_key_answers: u64,
     /// Device restarts while key events the device posted to the MLS space were on their way back.
     pub mls_restarts: u64,
+    /// External commits the server took: devices that joined the MLS group again by themselves.
+    pub mls_joins: u64,
     /// The MLS space's epoch at the end.
     pub mls_epoch: u64,
     /// Of those, undos of a change in a note's history (#172).
@@ -1485,6 +1487,7 @@ impl Sim {
                             "dev{i} joined from epoch {epoch}'s group, though {newest}'s came after it"
                         ));
                     }
+                    self.report.mls_joins += u64::from(self.mls_committed > newest);
                     self.report.mls_commits += u64::from(posted == Some(true));
                     if posted == Some(false) {
                         let d = &mut self.devs[i];
