@@ -1846,10 +1846,11 @@ mod tests {
         counts
     }
 
-    /// Bob's device out of step with the group of an MLS space (its welcome came with a tree that doesn't fit): his
-    /// keys, Alice's keyring and store, the space, its epoch and that epoch's tree.
+    /// Bob's device welcomed to the group of an MLS space: his keys, Alice's keyring and store, the space, its epoch and
+    /// that epoch's tree. With `lost` it is out of step (its welcome came with a tree that doesn't fit), and has to join
+    /// again.
     #[cfg(feature = "mls")]
-    async fn out_of_step(url: String) -> (Arc<Keys>, Arc<Notify>, StoreKeyring, Store, SpaceId, u32, Vec<u8>) {
+    async fn welcomed(url: String, lost: bool) -> (Arc<Keys>, Arc<Notify>, StoreKeyring, Store, SpaceId, u32, Vec<u8>) {
         let policy =
             || teisync_client::group_keys::GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(1);
         let (keys, changed) = offline_keys();
@@ -1877,8 +1878,10 @@ mod tests {
         let tree = alice.mls_tree_bytes(&store, space, n).unwrap().unwrap();
         alice.mls_tree_uploaded(&mut store, space, n).unwrap();
         assert_eq!(keys.ring.mls_trees_wanted(), [(space, n)], "its welcome's");
-        assert!(keys.ring.mls_tree(&mut keys.store.lock().unwrap(), space, n, Some(b"no tree")).unwrap().is_none());
-        assert_eq!(keys.ring.mls_trees_wanted(), [(space, n)], "to join again");
+        if lost {
+            assert!(keys.ring.mls_tree(&mut keys.store.lock().unwrap(), space, n, Some(b"no tree")).unwrap().is_none());
+            assert_eq!(keys.ring.mls_trees_wanted(), [(space, n)], "to join again");
+        }
         (Arc::new(keys), changed, alice, store, space, n, tree)
     }
 
@@ -1899,7 +1902,7 @@ mod tests {
     async fn an_external_join_that_met_a_conflict_is_tried_again_once_the_log_moved_here() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let (keys, changed, alice, mut store, space, n, tree) = out_of_step(url).await;
+        let (keys, changed, alice, mut store, space, n, tree) = welcomed(url, true).await;
         let counts = tree_server(
             listener,
             Arc::new(Mutex::new(Some(tree))),
@@ -1929,23 +1932,26 @@ mod tests {
         assert_eq!(keys.ring.mls_trees_wanted(), [], "refused for good: not again from that group info");
     }
 
-    /// The tree a device needs to join isn't on the server yet: the pass counts as failed, so the task asks again soon
-    /// (not after [`IDLE`]) and joins once it is there.
+    /// The tree a device needs to join, by its welcome or again by an external commit, isn't on the server yet: the pass
+    /// counts as failed, so the task asks again soon (not after [`IDLE`]) and joins once it is there.
     #[cfg(feature = "mls")]
     #[tokio::test]
     async fn a_tree_that_isnt_uploaded_yet_is_asked_for_again_soon() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let (keys, _, _, _, space, n, bytes) = out_of_step(url).await;
-        let tree = Arc::new(Mutex::new(None));
-        let counts = tree_server(listener, tree.clone(), vec!["200 OK"]);
-        let counts = || (counts.0.load(Ordering::Relaxed), counts.1.load(Ordering::Relaxed));
-        assert!(matches!(keys.mls().await, Err(Error::Server { status: 404, .. })));
-        assert_eq!(keys.ring.mls_trees_wanted(), [(space, n)]);
-        assert_eq!(counts(), (0, 1));
-        *tree.lock().unwrap() = Some(bytes);
-        keys.mls().await.unwrap();
-        assert_eq!(counts(), (1, 2), "it posted its join");
+        for lost in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (keys, _, _, _, space, n, bytes) = welcomed(url, lost).await;
+            let tree = Arc::new(Mutex::new(None));
+            let counts = tree_server(listener, tree.clone(), vec!["200 OK"]);
+            let counts = || (counts.0.load(Ordering::Relaxed), counts.1.load(Ordering::Relaxed));
+            assert!(matches!(keys.mls().await, Err(Error::Server { status: 404, .. })), "lost: {lost}");
+            assert_eq!(keys.ring.mls_trees_wanted(), [(space, n)]);
+            assert_eq!(counts(), (0, 1));
+            *tree.lock().unwrap() = Some(bytes);
+            keys.mls().await.unwrap();
+            assert_eq!(counts(), (u64::from(lost), 2), "it posts a join only when it has no welcome");
+            assert_eq!(keys.ring.current(space).is_some_and(|k| k.epoch == n), !lost);
+        }
     }
 
     #[tokio::test(start_paused = true)]
