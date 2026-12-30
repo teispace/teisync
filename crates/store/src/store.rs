@@ -475,7 +475,7 @@ impl Store {
             let _ = self.clock.observe(cs.hlc, wall);
             let missing = match months {
                 _ if !hears => Vec::new(),
-                Some(_) => recent::note(&tx, &self.schema, space, (seq, false), &contents, months, &mut tags)?,
+                Some(_) => recent::note(&tx, &self.schema, space, seq, &contents, months, &mut tags)?,
                 None if !advance => recent::note_own(&tx, &self.schema, space, seq, &contents, &mut tags)?,
                 None => Vec::new(),
             };
@@ -488,8 +488,7 @@ impl Store {
             if advance && again {
                 tags.merge(crate::restore::another_there(&tx, &self.schema, space, seq, cs.change_id)?);
             }
-            let held = asof::met_ahead(&tx, &self.schema, space, &contents)?;
-            tags.merge(apply_one(&tx, &self.schema, space, seq, cs, (advance, wall), &held)?);
+            tags.merge(apply_one(&tx, &self.schema, space, seq, cs, (advance, wall))?);
             recent::created(&tx, space, &creates, &contents)?;
             tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
         }
@@ -887,7 +886,7 @@ pub(crate) fn advance_seq(conn: &Connection, space: SpaceId, seq: Seq) -> Result
     Ok(())
 }
 
-/// Applies the change the log has at `seq`. `held`: records known to hold it already ([`asof::met_ahead`]).
+/// Applies the change the log has at `seq`.
 pub(crate) fn apply_one(
     conn: &Connection,
     schema: &Schema,
@@ -895,7 +894,6 @@ pub(crate) fn apply_one(
     seq: Seq,
     cs: &ChangeSet,
     (advance, now_ms): (bool, u64),
-    held: &asof::Records,
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
     let met: Option<i64> = conn
@@ -968,7 +966,7 @@ pub(crate) fn apply_one(
     let all: Vec<&Op> = cs.ops.iter().chain(&hidden).collect();
     let cut = if ours { Some(crate::rules::Cut::before(conn, schema, space, seq, all.iter().copied())?) } else { None };
     // Records whose state the server sent with this change in it: ahead of the log here.
-    let mut ahead = held.clone();
+    let mut ahead = asof::Records::new();
     for (idx, op) in all.iter().copied().enumerate() {
         // A record this device let go of for its age: the server holds the change, and a fetch brings it back.
         if recent::skip(conn, schema, space, op, (seq, stamp), &mut tags)? {

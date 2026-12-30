@@ -12,8 +12,6 @@
 //! page drops the entries of those collections that no page named (the key's change lapsed and left the log),
 //! unless the outbox still writes them.
 
-use std::collections::BTreeSet;
-
 use rusqlite::{OptionalExtension, params};
 use teisync_foundation::{CollectionId, FieldTag, RecordId, Seq, SpaceId};
 use teisync_merge::{ChangeSet, Op, Record};
@@ -130,7 +128,7 @@ impl Store {
                 tx.prepare_cached("INSERT OR IGNORE INTO _ts_boot_seen (space, coll, id) VALUES (?1, ?2, ?3)")?;
             for (seq, cs) in kv {
                 let _ = self.clock.observe(cs.hlc, wall);
-                tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, (false, wall), &BTreeSet::new())?);
+                tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, (false, wall))?);
                 tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
                 for op in &cs.ops {
                     if let Op::KvPut { coll, key, .. } | Op::KvDel { coll, key } = op {

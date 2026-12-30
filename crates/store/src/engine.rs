@@ -68,10 +68,6 @@ const ENGINE_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS _ts_stash (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      digest BLOB NOT NULL, seq INTEGER NOT NULL, change BLOB NOT NULL, PRIMARY KEY (space, coll, id, digest)) \
      WITHOUT ROWID",
-    // Private spaces: changes a record was made from that the log has yet to bring, as in `_ts_owed`: they don't apply
-    // to it again then.
-    "CREATE TABLE IF NOT EXISTS _ts_ahead (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
-     change BLOB NOT NULL, PRIMARY KEY (space, coll, id, change)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
     // The heads of each space's log and key log the last account-feed handshakes listed (design §6.3): a space
     // behind them is pulled, after a restart too.
@@ -234,9 +230,6 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     ("_ts_repush", "seq", "INTEGER"),
     ("_ts_repush", "gone", "INTEGER NOT NULL DEFAULT 0"),
     ("_ts_repush", "sent", "INTEGER"),
-    // How many changes past the most `_ts_owed` lists the log brought for the record (NULL: none came): an answer
-    // must hold as many besides.
-    ("_ts_evicted", "more", "INTEGER"),
 ];
 
 /// The columns `table` has.

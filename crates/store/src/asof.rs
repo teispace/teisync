@@ -15,8 +15,8 @@
 //! without it: it applies again when the log brings it. And an answer from before what a record held as it left the
 //! device isn't taken: `_ts_space.own_seq`, [`reached`].)
 //!
-//! A private space's server can't fold changes into a record: there `_ts_owed` says what a record lacks, and
-//! `_ts_ahead` which changes of the answer it was made from the log has yet to bring.
+//! A private space's server can't fold changes into a record: there `_ts_owed` says what a record lacks, and it is made
+//! again only from changes this device applied or keeps, so the log brings the rest.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,7 +28,7 @@ use teisync_schema::Schema;
 use crate::codec::enc;
 use crate::sql::Cached;
 use crate::store::{Missing, apply_missing, kinds, load_base, meta, set_meta};
-use crate::{ChangeTags, Contents, StoreError, recent};
+use crate::{ChangeTags, StoreError, recent};
 
 /// The `_ts_meta` key of the number of the server's log this device reads.
 const LOG: &str = "server_log";
@@ -301,46 +301,4 @@ pub(crate) fn furthest(conn: &Connection, space: &[u8]) -> Result<i64, StoreErro
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok(applied.max(sent).unwrap_or(0))
-}
-
-/// Keeps which of the changes a private space's record was made from the log has yet to bring, by the first bytes of
-/// their digests: [`met_ahead`] tells the record holds each when it does.
-pub(crate) fn note_ahead(
-    conn: &Connection,
-    (space, coll, id): (SpaceId, CollectionId, RecordId),
-    changes: &[[u8; 16]],
-) -> Result<(), StoreError> {
-    for by in changes {
-        conn.exec(
-            "INSERT OR IGNORE INTO _ts_ahead (space, coll, id, change) VALUES (?1, ?2, ?3, ?4)",
-            params![space.as_bytes(), coll.0, id.as_bytes(), by],
-        )?;
-    }
-    Ok(())
-}
-
-/// The records of private `space` that hold `by` already, which the log brings now ([`note_ahead`]).
-pub(crate) fn met_ahead(
-    conn: &Connection,
-    schema: &Schema,
-    space: SpaceId,
-    by: &Contents<'_>,
-) -> Result<Records, StoreError> {
-    let any: bool =
-        conn.row("SELECT EXISTS (SELECT 1 FROM _ts_ahead WHERE space = ?1)", [space.as_bytes()], |r| r.get(0))?;
-    let mut held = Records::new();
-    if !any {
-        return Ok(held);
-    }
-    let digest = recent::short(&by.digest()?);
-    for (coll, id) in by.change().ops.iter().filter_map(|op| recent::target(schema, op)).collect::<Records>() {
-        let n = conn.exec(
-            "DELETE FROM _ts_ahead WHERE space = ?1 AND coll = ?2 AND id = ?3 AND change = ?4",
-            params![space.as_bytes(), coll.0, id.as_bytes(), digest],
-        )?;
-        if n > 0 {
-            held.insert((coll, id));
-        }
-    }
-    Ok(held)
 }

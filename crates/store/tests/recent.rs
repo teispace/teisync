@@ -826,8 +826,8 @@ fn an_own_change_refused_after_a_restore_leaves_a_record_that_came_back_without_
     assert_eq!(title(&s, space, id), Some("ride".into()));
 }
 
-/// The same in a private space, whose answers hold sealed changes: those the log has yet to bring count once, this
-/// device's own among them.
+/// The same in a private space, whose answers hold sealed changes: those the log has yet to bring come by the log, so
+/// each counts once, this device's own among them.
 #[test]
 fn a_private_record_fetched_ahead_of_the_log_counts_each_change_once() {
     let start = 1_600_000_000_000;
@@ -850,15 +850,17 @@ fn a_private_record_fetched_ahead_of_the_log_counts_each_change_once() {
     take_private(&mut s, space, &likes[..20]);
     fetched_changes(&mut s, space, own.0, &answer, &[(RIDE, id)], true).unwrap();
     let all = MANY as i64 + 1;
+    assert_eq!(liked(&s, space, id), 21);
     s.ack(own.1.change_id, own.0).unwrap();
-    assert_eq!(liked(&s, space, id), all);
+    assert_eq!(liked(&s, space, id), 21);
+    let mut read = 20;
     for page in likes[20..].chunks(50) {
         take_private(&mut s, space, page);
-        assert_eq!(liked(&s, space, id), all);
+        read += page.len() as i64;
+        assert_eq!(liked(&s, space, id), read + 1);
     }
     take_private(&mut s, space, std::slice::from_ref(&own));
     assert_eq!((liked(&s, space, id), liked(&s, space, other)), (all, MANY as i64));
-    assert_eq!(rows(&s, "_ts_ahead"), 0, "the log brought them all");
     // One past the answer counts.
     let next = (Seq(own.0.0 + 1), server.change(space, start + 2, vec![add_like(id)]).1);
     take_private(&mut s, space, &[next]);
@@ -2454,6 +2456,26 @@ fn chunks_of_a_second_change_under_one_id_stay_out() {
     assert_eq!(points(&s, space, id), 5);
 }
 
+/// A change kept for an evicted record stands for its id: an answer's other chunks under it, though they come first,
+/// stay out.
+#[test]
+fn chunks_kept_for_an_evicted_record_stand_for_their_change() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let made = server.change(space, start, vec![ride(id, "ride", start)]);
+    let (_, mut other) = server.change(space, start + 1, vec![chunk(id, start + 10_000, 3)]);
+    let kept = server.change(space, start + 2, vec![chunk(id, start, 5)]);
+    other.change_id = kept.1.change_id;
+    take_private(&mut s, space, std::slice::from_ref(&made));
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    apply_months(&mut s, space, &[kept], &[], &[]).unwrap();
+    fetched_changes(&mut s, space, Seq(3), &[made, (Seq(2), other)], &[(RIDE, id)], true).unwrap();
+    assert_eq!(points(&s, space, id), 5);
+}
+
 /// What the server owes is kept only for a record that may be evicted or is, up to a bound; past it the record stays.
 #[test]
 fn what_the_server_owes_for_a_record_is_bounded() {
@@ -2523,8 +2545,8 @@ fn nothing_is_owed_for_a_record_that_came_back_to_stay() {
     assert_eq!((rows(&s, "_ts_owed"), rows(&s, "_ts_stash")), (0, 0));
 }
 
-/// Past the bound an evicted record's changes are only counted, and each makes it due again: an answer brings it back
-/// only with all of them, those listed and the rest.
+/// Past the bound each further change makes an evicted record due again, and an answer must hold all of them: another
+/// change doesn't make up for one it misses.
 #[test]
 fn an_evicted_record_past_the_bound_comes_back_only_whole() {
     let start = 1_600_000_000_000;
@@ -2537,88 +2559,76 @@ fn an_evicted_record_past_the_bound_comes_back_only_whole() {
     s.evict_old().unwrap();
     let away = |s: &Store| s.is_evicted(space, "ride", id).unwrap();
     let due = |s: &Store| !s.due_fetches(10).unwrap().is_empty();
-    for n in 0..1_000 {
+    for n in 0..400 {
         let c = server.change(space, start + n, vec![like(id)]);
-        take_private(&mut s, space, std::slice::from_ref(&c));
+        let named = indexed(&s, std::slice::from_ref(&c));
+        let tags = apply_months(&mut s, space, std::slice::from_ref(&c), &[], &named).unwrap();
         log.push(c);
-        assert_eq!(due(&s), n >= 256, "{n}");
+        assert_eq!((due(&s), !tags.records.is_empty()), (n >= 256, n >= 256), "{n}");
         // Answers that miss the last one, whichever it is: not due again until another change comes.
         fetched_changes(&mut s, space, Seq(server.seq), &log[..log.len() - 1], &[(RIDE, id)], false).unwrap();
         assert!(away(&s) && !due(&s), "{n}");
-        assert!(rows(&s, "_ts_owed") <= 256, "{n}");
     }
-    // One in the middle is missing; of the listed, and of the rest. A change this device holds in quarantine, or one
-    // its log hasn't reached, doesn't make up for it.
     let held = server.change(space, start, vec![like(id)]);
     let body = Quarantined { space, seq: held.0, change_id: held.1.change_id, reason: "key".into(), body: vec![] };
     apply_months(&mut s, space, &[], &[body], &[]).unwrap();
     let ahead = server.change(space, start, vec![like(id)]);
-    for missing in [100, 700] {
+    for missing in [100, 300] {
         let mut answer = log.clone();
         answer.remove(missing);
         answer.extend([held.clone(), ahead.clone()]);
         fetched_changes(&mut s, space, Seq(server.seq), &answer, &[(RIDE, id)], false).unwrap();
         assert!(away(&s), "{missing}");
     }
-    // The held one opens: it counts too.
+    // The held one opens: it must be there too.
     take_private(&mut s, space, std::slice::from_ref(&held));
     fetched_changes(&mut s, space, Seq(server.seq), &log, &[(RIDE, id)], false).unwrap();
     assert!(away(&s));
     log.push(held);
     fetched_changes(&mut s, space, Seq(server.seq), &log, &[(RIDE, id)], false).unwrap();
-    assert_eq!(likes(&s, space, id), Value::I64(1_001));
+    assert_eq!(likes(&s, space, id), Value::I64(401));
     s.evict_old().unwrap();
     assert!(!away(&s) && rows(&s, "_ts_owed") == 0, "it stays, and nothing is asked for any more");
 }
 
-/// This device's own changes past the bound count once the log brings them; until then the record stays due. After a
-/// server restore they count anew as the restored log brings them.
+/// Past the bound too, an answer must hold this device's own change as soon as the server took it; and a change a server
+/// restore lost applies once it is pushed again to the record that came back without it.
 #[test]
-fn own_changes_past_the_bound_and_a_restore_count_as_the_log_brings_them() {
+fn past_the_bound_own_changes_are_owed_and_what_a_restore_lost_applies() {
     let start = 1_600_000_000_000;
-    for restored in [false, true] {
-        let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
-        s.note_backend_epoch([1; 16]).unwrap();
-        let mut server = Server::default();
-        let id = RecordId::new_v7(start);
-        // The one that made it has a like, so its applied id stays.
-        let mut log = vec![server.change(space, start, vec![ride(id, "ride", start), like(id)])];
-        take_private(&mut s, space, &log);
-        wall.0.store(start + 100 * DAY, Ordering::Relaxed);
-        s.evict_old().unwrap();
-        log.extend((0..260).map(|n| server.change(space, start + n, vec![like(id)])));
-        take_private(&mut s, space, &log[1..]);
-        s.write(space, |w| w.add("ride", id, "likes", 1)).unwrap();
-        let own = s.pending(space, 1).unwrap().remove(0);
-        s.ack(own.change_id, Seq(262)).unwrap();
-        let away = |s: &Store| s.is_evicted(space, "ride", id).unwrap();
-        // A server that leaves the acked one out of its answer.
-        fetched_changes(&mut s, space, Seq(262), &log, &[(RIDE, id)], false).unwrap();
-        assert!(away(&s) && !s.due_fetches(10).unwrap().is_empty(), "due until the log is as far");
-        // The log brings it, and some of the others once more.
-        log.push((Seq(262), own));
-        take_private(&mut s, space, &log[260..]);
-        fetched_changes(&mut s, space, Seq(262), &log[..261], &[(RIDE, id)], false).unwrap();
-        assert!(away(&s) && s.due_fetches(10).unwrap().is_empty());
-        if !restored {
-            fetched_changes(&mut s, space, Seq(262), &log, &[(RIDE, id)], false).unwrap();
-            assert_eq!(likes(&s, space, id), Value::I64(262));
-            continue;
-        }
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    take_private(&mut s, space, &log);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    log.extend((0..300).map(|n| server.change(space, start + n, vec![like(id)])));
+    take_private(&mut s, space, &log[1..]);
+    s.write(space, |w| w.add("ride", id, "likes", 1)).unwrap();
+    let own = s.pending(space, 1).unwrap().remove(0);
+    s.ack(own.change_id, Seq(302)).unwrap();
+    let away = |s: &Store| s.is_evicted(space, "ride", id).unwrap();
+    fetched_changes(&mut s, space, Seq(302), &log, &[(RIDE, id)], false).unwrap();
+    assert!(away(&s), "a server that leaves the acked one out of its answer");
 
-        // The restored server lost the last two; what it has must be there once its log brought it, but for one that
-        // names no month any more, which the device keeps.
-        s.note_backend_epoch([2; 16]).unwrap();
-        let mut named = indexed(&s, &log[..260]);
-        named[259].clear();
-        apply_months(&mut s, space, &log[..260], &[], &named).unwrap();
-        let mut short = log[..259].to_vec();
-        short.remove(258);
-        fetched_changes(&mut s, space, Seq(260), &short, &[(RIDE, id)], false).unwrap();
-        assert!(away(&s));
-        fetched_changes(&mut s, space, Seq(260), &log[..259], &[(RIDE, id)], false).unwrap();
-        assert_eq!(likes(&s, space, id), Value::I64(260));
+    // The restored server lost its last like and the own one.
+    s.note_backend_epoch([2; 16]).unwrap();
+    take_private(&mut s, space, &log[..300]);
+    fetched_changes(&mut s, space, Seq(300), &log[..299], &[(RIDE, id)], false).unwrap();
+    assert!(away(&s), "its log brought the one left out");
+    fetched_changes(&mut s, space, Seq(300), &log[..300], &[(RIDE, id)], false).unwrap();
+    assert_eq!(likes(&s, space, id), Value::I64(299));
+    let mut again = vec![log[300].clone(), (Seq(302), own)];
+    take_private(&mut s, space, &again);
+    assert_eq!(likes(&s, space, id), Value::I64(301));
+    // Read once more, nothing counts twice.
+    for c in &mut again {
+        c.0 = Seq(c.0.0 + 2);
     }
+    take_private(&mut s, space, &again);
+    assert_eq!(likes(&s, space, id), Value::I64(301));
 }
 
 /// Chunks a server restore lost apply once pushed again to a record that was here when the server was restored, went

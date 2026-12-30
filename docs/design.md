@@ -675,7 +675,8 @@ since the server opens old values by it.
     the changes as it opens the log's (one that doesn't open is left out, as the log holds it in quarantine until it
     opens and then applies it to the record back here), and merges each record's ops, its series' chunks and deletes
     from scratch, each at the seq the log has it at (`first_wins` fields rank by it) and skipping what every device
-    skips: the record is as one never let go of. The device keeps which changes it applied to the record that named its month (`_ts_owed`, noted as
+    skips: the record is as one never let go of. A change of an answer that the log here has yet to bring isn't merged,
+    as the log brings it to the record then back. The device keeps which changes it applied to the record that named its month (`_ts_owed`, noted as
     each applies, in the same transaction; not those that only hold its series' chunks, which a series delete drops)
     and which one created it: an answer without one of them leaves the record evicted and not due, to be opened again
     later (still due when a change heard since is newer than the answer), and the `snapshot_seq` rule below holds as
@@ -684,10 +685,10 @@ since the server opens old values by it.
     the SHA-256 of the sealed body, the bytes its device signed, as they came, so a device that learns new fields in an
     upgrade still finds the same one; for the device's own changes it is of the bytes it seals. So a change kept on
     the device replaces only itself in an answer. Of changes an answer gives under one id, a record takes those the
-    device knows it by, else the one that comes first, as the log applies it. At most 256 changes are listed as owed for
-    a record (16 KB): one that more wrote isn't let go of. For one evicted by then the rest are counted as the log
-    brings them (`_ts_evicted.more`), each making it due, and an answer must hold as many besides the listed ones, up
-    to where the log here has come; once back, it stays.
+    device knows it by, or, of those that only hold chunks of its series, the one that comes first, as the log applies
+    it. A record owed more than 256 changes (16 KB)
+    isn't let go of; one evicted by then is due with each of the rest, all of them owed too, and stays once it is
+    back.
     An evicted record counts as held when a member judges a change's write rules, except by the change that created
     it: its marker keeps that change's digest, and only a `Create` of that change is judged as a create, in an answer
     as in a log read again after a server restore. Any other `Create` writes over the record: an update. Every record
@@ -774,8 +775,8 @@ since the server opens old values by it.
       it goes again.
     - **A restore before the log caught up.** A record fetched ahead of the log holds changes this device never met,
       which the restored log may bring at any seq: it is let go of and fetched again.
-    - **In a private space** the answer is changes: the device keeps which of them its log has yet to bring
-      (`_ts_ahead`, by digest), and those don't apply to the record again.
+    - **In a private space** the answer is changes, and the device takes only those it applied or keeps for the record
+      (above), so the log brings each of the rest once.
 
     A write on this device to an evicted record goes to the outbox as usual and shows on top once the record is back.
     A change that writes `by` marks the record due: the device fetches due records in the background as changes
@@ -2746,7 +2747,6 @@ export class TeisyncEvents {
   | `_ts_outbox` | change sets waiting for upload |
   | `_ts_cursor` | sync position per space |
   | `_ts_applied` | ids of changes already applied, with their seq and the number of the server's log each was last met in. Pruned once an hour (#385): a row goes when the space's applied seq is at or past it (the log never brings it again) and its change has no counter in it (applying it again after a server restore changes nothing; a counter keeps only its latest changes' ids), unless it is one of the device's own kept to go again after a restore, or in quarantine |
-  | `_ts_ahead` | private spaces: changes a fetched record was made from that the log has yet to bring (§6.3, load by recency) |
   | `_ts_lost_claim` | this device's `first_wins` writes that lost to an earlier one in the server's order (§4.2): change, record, field, the claimed value and the winner's, until the app dismisses them |
   | `_ts_couldnt_sync` | changes the server refused, with the reason |
   | `_ts_left` | spaces the account lost access to, whose data the device dropped |
