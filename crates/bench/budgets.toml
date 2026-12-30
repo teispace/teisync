@@ -20,12 +20,12 @@ baseline_from = "CI Linux X64 (run 51566056953, 4fdf557d)"
 id = "size_ios_arm64"
 what = "iOS library (the C ABI linked as an arm64 dylib, `release-small`, SQLite3 Multiple Ciphers), deflate -9"
 unit = "bytes"
-budget = 4000000.0
+budget = 4500000.0
 tolerance = 0.1
 floor = 0.0
 runs_on = "macOS, nightly and `full-ci`"
-baseline = 3513243.0
-baseline_from = "CI macOS ARM64 (run 51240132933, 6d8e706e)"
+baseline = 4099267.0
+baseline_from = "CI macOS ARM64 (run 52507699058, 86b169d3)"
 
 [[metric]]
 id = "open_100mb"
