@@ -13,7 +13,7 @@ use crate::codec::{dec, enc};
 use crate::rules::sync_of;
 use crate::sql::Cached;
 use crate::store::{CountedIn, apply_base, mark_applied, meta, rebuild, set_meta};
-use crate::{ChangeTags, Store, StoreError};
+use crate::{ChangeTags, Store, StoreError, asof};
 
 /// How long a device keeps a change set the server accepted, to push it again after a server restore: 14 days.
 pub const ACKED_RETAIN_MS: u64 = 14 * 86_400_000;
@@ -55,6 +55,8 @@ impl Store {
         set_meta(&tx, EPOCH, &epoch)?;
         let restored = known.is_some();
         if restored {
+            crate::recent::let_go_unread(&tx, &self.schema, asof::log(&tx)?)?;
+            asof::next_log(&tx)?;
             tx.exec("UPDATE _ts_space SET applied_seq = 0", [])?;
             // The keyring reads private spaces' key logs again ([`Store::key_restore_due`]), even after a crash now.
             set_meta(&tx, KEYS_DUE, &[1])?;
@@ -196,16 +198,28 @@ pub(crate) fn queued(conn: &Connection, change: ChangeId) -> Result<Option<(Spac
     body.map(|b| dec::<ChangeSet>(&b).map(|cs| (cs.space_id, cs))).transpose()
 }
 
+/// The changes of `space` queued to go again after a restore that are in the confirmed state, but last met in a log
+/// before `log`, oldest first: a record the server sent from that log or a later one may lack them.
+pub(crate) fn queued_before(conn: &Connection, space: SpaceId, log: i64) -> Result<Vec<ChangeSet>, StoreError> {
+    let mut st = conn.prepare_cached(
+        "SELECT r.body FROM _ts_repush r JOIN _ts_applied a ON a.change_id = r.change_id \
+         WHERE r.space = ?1 AND a.log < ?2 ORDER BY r.device_seq",
+    )?;
+    let rows = st.query_map(params![space.as_bytes(), log], |r| r.get::<_, Vec<u8>>(0))?;
+    rows.map(|b| dec(&b?)).collect()
+}
+
 /// A change queued to go again after a restore, taken off the queue: its space, the change set, and whether its
-/// effects are in the confirmed state (it is marked applied: no snapshot replaced that state since).
-fn take(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet, bool)>, StoreError> {
+/// effects are in the confirmed state (it is marked applied, with the last log it was met in: no snapshot replaced
+/// that state since; a record that came back without it lacks it, see [`asof`]).
+fn take(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet, Option<i64>)>, StoreError> {
     let body: Option<Vec<u8>> =
         conn.row("SELECT body FROM _ts_repush WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0)).optional()?;
     let Some(body) = body else { return Ok(None) };
     conn.exec("DELETE FROM _ts_repush WHERE change_id = ?1", [change.as_bytes()])?;
     let cs: ChangeSet = dec(&body)?;
-    let applied: bool =
-        conn.row("SELECT EXISTS (SELECT 1 FROM _ts_applied WHERE change_id = ?1)", [change.as_bytes()], |r| r.get(0))?;
+    let applied: Option<i64> =
+        conn.row("SELECT log FROM _ts_applied WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0)).optional()?;
     Ok(Some((cs.space_id, cs, applied)))
 }
 
@@ -234,20 +248,28 @@ pub(crate) fn repush_taken(
     if crate::store::is_discarded(&cs) && ops.is_none() {
         return Ok(ChangeTags::default());
     }
+    let mut tags = ChangeTags::default();
     let mut touched = cs.ops.clone();
-    let apply = match ops {
-        Some(ops) => ops,
-        None if applied => Vec::new(),
-        None => cs.ops,
+    let apply = match (ops, applied) {
+        (Some(ops), _) => ops,
+        (None, Some(met)) => {
+            tags.merge(asof::apply_lacking(conn, schema, space, seq, &cs, met, now_ms)?);
+            Vec::new()
+        }
+        (None, None) => cs.ops,
     };
-    let (stamp, mut counted, mut tags) = (Stamp::new(cs.hlc, cs.device_id), CountedIn::new(), ChangeTags::default());
-    let mut before = (!applied).then(|| crate::history::Before::confirmed(true));
+    let (stamp, mut counted) = (Stamp::new(cs.hlc, cs.device_id), CountedIn::new());
+    let mut before = applied.is_none().then(|| crate::history::Before::confirmed(true));
     let claims = crate::claims::Watch::before(conn, schema, space, &apply)?;
     let cut = crate::rules::Cut::before(conn, schema, space, seq, &apply)?;
     let all: Vec<&Op> = apply.iter().collect();
     for (idx, op) in apply.iter().enumerate() {
         // A record this device let go of for its age (load by recency): a fetch brings it back with the change.
         if crate::recent::skip(conn, schema, space, op, (seq, stamp), &mut tags)? {
+            continue;
+        }
+        // The server sent the record since it took this.
+        if asof::holds(conn, schema, space, op, seq)? {
             continue;
         }
         if let Some(b) = before.as_mut() {
@@ -306,8 +328,9 @@ pub(crate) fn repush_refused(
     )?;
     // Its effects stay in the confirmed state, where the server accepted it once: the whole change stays kept, so
     // another restore (from before this one) takes it back too.
-    if applied {
-        return Ok(ChangeTags::default());
+    // A record that came back without it showed it until now.
+    if applied.is_some() {
+        return rebuild(conn, schema, space, &cs.ops);
     }
     // Undone now, it goes again after another restore only to take its turn.
     conn.exec(

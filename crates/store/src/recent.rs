@@ -37,7 +37,7 @@ use teisync_schema::{Collection, CollectionKind, Privacy, Schema, SyncMode, sqli
 use crate::codec::{dec, enc};
 use crate::sql::Cached;
 use crate::store::{kinds, load_base, meta, pending_of, rebuild_records, save_base, set_meta};
-use crate::{ChangeTags, Contents, Opened, Store, StoreError};
+use crate::{ChangeTags, Contents, Opened, Store, StoreError, asof};
 
 /// How often, at most, eviction runs as changes arrive.
 pub const EVICT_EVERY_MS: u64 = 60 * 60 * 1000;
@@ -251,6 +251,8 @@ impl Store {
             let mut own: BTreeSet<[u8; 16]> = given.iter().map(short).collect();
             let mut all: Vec<(Seq, &ChangeSet)> = kept.iter().map(|(seq, _, cs)| (*seq, cs)).collect();
             let mut touching = Vec::new();
+            // Those of the answer's changes that the log here has yet to bring.
+            let mut ahead = Vec::new();
             let mut settled: BTreeSet<ChangeId> = kept.iter().map(|(_, _, cs)| cs.change_id).collect();
             for (seq, by) in &contents {
                 let cs = by.change();
@@ -271,6 +273,9 @@ impl Store {
                 }
                 if writes_record(&self.schema, cs, (coll, id)) {
                     own.insert(short(&digest));
+                    if !heard(&tx, space, seq, cs.change_id)? {
+                        ahead.push(short(&digest));
+                    }
                 }
                 all.push((seq, cs));
             }
@@ -294,7 +299,7 @@ impl Store {
                 )?;
                 continue;
             }
-            backs.insert((coll, id), Back { stashed: !kept.is_empty(), restored, created, own });
+            backs.insert((coll, id), Back { stashed: !kept.is_empty(), restored, created, own, ahead });
             records.push(rec);
         }
         let (tags, back) = take_back(&tx, &self.schema, space, (as_of, now), &records, &[], &chunks, opened)?;
@@ -319,6 +324,8 @@ struct Back {
     created: Option<Vec<u8>>,
     /// Its own changes it was made from.
     own: BTreeSet<[u8; 16]>,
+    /// Those the log has yet to bring here.
+    ahead: Vec<[u8; 16]>,
 }
 
 /// Moves what the device knows of an evicted record from its marker back to the record.
@@ -326,6 +333,7 @@ fn came_back(conn: &Connection, schema: &Schema, key: Key, back: &Back) -> Resul
     let (space, coll, id) = key;
     let p = params![space.as_bytes(), coll.0, id.as_bytes()];
     conn.exec("DELETE FROM _ts_stash WHERE space = ?1 AND coll = ?2 AND id = ?3", p)?;
+    asof::note_ahead(conn, key, &back.ahead)?;
     // What a server restore may have lost: the record has it, or takes it when the log brings it again.
     for (by, lost) in owed(conn, space, coll, id)? {
         let now = if back.own.contains(&by) { OWED } else { MISSING };
@@ -374,6 +382,7 @@ fn take_back(
     let s = space.as_bytes().as_slice();
     let mut back = Vec::with_capacity(records.len());
     let cover = crate::unknown::SnapshotCover::of(tx, space, as_of)?;
+    let private = is_private(tx, space)?;
     for r in records {
         let skipped: Option<i64> = tx
             .row(
@@ -394,7 +403,11 @@ fn take_back(
             Some(_) => {}
         }
         unmark(tx, space, r.coll, r.id)?;
-        save_base(tx, space, r)?;
+        if private {
+            save_base(tx, space, r)?
+        } else {
+            asof::save(tx, space, r, Some(as_of))?
+        }
         cover.saved(tx, space, (r.coll, r.id), as_of)?;
         if opened {
             tx.exec(
@@ -406,6 +419,10 @@ fn take_back(
         back.push((r.coll, r.id));
     }
     for (c, i) in gone {
+        // Lost to a server restore, maybe, and going again: what the log brings past the answer applies to it then.
+        if !private && asof::log(tx)? > 1 && is_evicted(tx, space, *c, *i)? {
+            asof::save(tx, space, &Record::new(*c, *i), Some(as_of))?;
+        }
         unmark(tx, space, *c, *i)?;
     }
     let parents: BTreeSet<RecordId> = back.iter().map(|(_, i)| *i).collect();
@@ -622,7 +639,7 @@ pub(crate) fn is_private(conn: &Connection, space: SpaceId) -> Result<bool, Stor
 }
 
 /// Whether `space` is private or not listed yet (one joined since the last handshake).
-fn may_be_private(conn: &Connection, space: SpaceId) -> Result<bool, StoreError> {
+pub(crate) fn may_be_private(conn: &Connection, space: SpaceId) -> Result<bool, StoreError> {
     Ok(granted_mode(conn, space)?.is_none_or(|m| m == SpaceMode::Private))
 }
 
@@ -639,7 +656,7 @@ fn has_base(conn: &Connection, space: SpaceId, coll: CollectionId, id: RecordId)
 }
 
 /// What names a change among those the server owes for a record: the first 16 bytes of its contents' digest.
-fn short(digest: &[u8; 32]) -> [u8; 16] {
+pub(crate) fn short(digest: &[u8; 32]) -> [u8; 16] {
     let mut out = [0; 16];
     out.copy_from_slice(&digest[..16]);
     out
@@ -1084,6 +1101,45 @@ fn evictable(conn: &Connection, schema: &Schema, c: &Collection, space: SpaceId)
     }))
 }
 
+/// Whether the server sends records of `coll` whole in `space` to a device that let go of them for their age.
+pub(crate) fn sent_whole(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    coll: CollectionId,
+) -> Result<bool, StoreError> {
+    let Some(c) = schema.by_id(coll) else { return Ok(false) };
+    Ok(evictable(conn, schema, c, space)? == Some(false))
+}
+
+/// The server was restored, before the log `log` it had was read here as far as some answers' `as_of`: which changes of
+/// that log the records they brought back hold isn't known, so those records go once more, due back from the restored
+/// server. A record a subscription holds stays: its bucket is read again from the start.
+pub(crate) fn let_go_unread(conn: &Connection, schema: &Schema, log: i64) -> Result<(), StoreError> {
+    let unread: Vec<(Vec<u8>, u32, Vec<u8>)> = {
+        let mut st = conn.prepare_cached(
+            "SELECT b.space, b.coll, b.id FROM _ts_base b JOIN _ts_space s ON s.space = b.space \
+             WHERE b.as_log = ?1 AND b.as_seq > s.applied_seq AND NOT EXISTS \
+             (SELECT 1 FROM _ts_held h WHERE h.space = b.space AND h.coll = b.coll AND h.id = b.id)",
+        )?;
+        st.query_map([log], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
+    };
+    for (s, coll, i) in unread {
+        let (Some(space), Some(id)) = (SpaceId::from_slice(&s), RecordId::from_slice(&i)) else { continue };
+        let Some(c) = schema.by_id(CollectionId(coll)) else { continue };
+        let (Some((_, by)), Some(rec)) = (c.load.recent(), load_base(conn, space, c.id, id)?) else { continue };
+        let Some(Value::I64(at)) = rec.get(by) else { continue };
+        if sent_whole(conn, schema, space, c.id)? {
+            let_go(conn, schema, c, (space, id), (by, at), rec.is_deleted())?;
+            conn.exec(
+                "UPDATE _ts_evicted SET due = 1 WHERE space = ?1 AND coll = ?2 AND id = ?3",
+                params![s, coll, i],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether `record`, from a bootstrap snapshot of `space`, is old enough to store as evicted rather than whole (and
 /// the device doesn't hold it already: the next pass decides then). Returns its `by` field's tag and value then.
 pub(crate) fn too_old(
@@ -1230,12 +1286,6 @@ fn evict_old(
                 out
             }
         };
-        let children: Vec<u32> = schema
-            .collections
-            .values()
-            .filter(|s| s.parent.as_ref().is_some_and(|p| p.collection == c.name))
-            .map(|s| s.id.0)
-            .collect();
         for (s, i, by, deleted) in old {
             let (Some(space), Some(id)) = (SpaceId::from_slice(&s), RecordId::from_slice(&i)) else { continue };
             let private = match eligible.get(&(space, c.id.0)) {
@@ -1254,29 +1304,41 @@ fn evict_old(
             if waits.contains(&id) {
                 continue;
             }
-            let stamps = load_base(conn, space, c.id, id)?.map_or((None, None), |r| stamps_of(&r, f.tag));
-            conn.exec(&format!("DELETE FROM {table} WHERE _space = ?1 AND id = ?2"), params![s, i])?;
-            let by_change: Option<Vec<u8>> = conn
-                .row(
-                    "SELECT created_by FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3",
-                    params![s, c.id.0, i],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            conn.exec("DELETE FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3", params![s, c.id.0, i])?;
-            for child in &children {
-                conn.exec(
-                    "DELETE FROM _ts_series WHERE space = ?1 AND coll = ?2 AND parent = ?3",
-                    params![s, child, i],
-                )?;
-            }
-            mark(conn, space, c.id, id, (f.tag.0, by), deleted, stamps)?;
-            carry_bucketing(conn, space, c.id, id, by_change.as_deref())?;
+            let_go(conn, schema, c, (space, id), (f.tag, by), deleted)?;
             tags.record(space, c.id, id);
         }
     }
     Ok(tags)
+}
+
+/// Lets go of record `id` of `c`: its row, its merge state and its series' chunks. Its marker stays, with `by`'s field
+/// and value and whether it is in Trash.
+fn let_go(
+    conn: &Connection,
+    schema: &Schema,
+    c: &Collection,
+    (space, id): (SpaceId, RecordId),
+    (tag, by): (FieldTag, i64),
+    deleted: bool,
+) -> Result<(), StoreError> {
+    let (s, i) = (space.as_bytes().as_slice(), id.as_bytes().as_slice());
+    let stamps = load_base(conn, space, c.id, id)?.map_or((None, None), |r| stamps_of(&r, tag));
+    let table = sqlite::table_name(c);
+    conn.exec(&format!("DELETE FROM {table} WHERE _space = ?1 AND id = ?2"), params![s, i])?;
+    let by_change: Option<Vec<u8>> = conn
+        .row("SELECT created_by FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3", params![s, c.id.0, i], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .flatten();
+    for t in ["_ts_base", "_ts_ahead"] {
+        conn.exec(&format!("DELETE FROM {t} WHERE space = ?1 AND coll = ?2 AND id = ?3"), params![s, c.id.0, i])?;
+    }
+    for child in schema.collections.values().filter(|s| s.parent.as_ref().is_some_and(|p| p.collection == c.name)) {
+        conn.exec("DELETE FROM _ts_series WHERE space = ?1 AND coll = ?2 AND parent = ?3", params![s, child.id.0, i])?;
+    }
+    mark(conn, space, c.id, id, (tag.0, by), deleted, stamps)?;
+    carry_bucketing(conn, space, c.id, id, by_change.as_deref())
 }
 
 /// Moves a record's bucketing to its eviction marker: evicted says what `_ts_bucketed` said (a change without its

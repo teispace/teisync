@@ -56,6 +56,26 @@ pub enum ApplyError {
 pub struct Counted(BTreeMap<(FieldTag, Option<String>), bool>);
 
 impl Counted {
+    /// For a change that `rec` may hold already: it doesn't count again in a counter that may have folded it (one that
+    /// still knows its latest changes tells by itself).
+    #[must_use]
+    pub fn maybe_in(rec: &Record, change: ChangeId) -> Self {
+        let mut out = BTreeMap::new();
+        for (tag, state) in &rec.fields {
+            match state {
+                FieldState::Counter(t) if t.may_have_folded(change) => {
+                    out.insert((*tag, None), false);
+                }
+                FieldState::MapCounter(m) => {
+                    let folded = m.iter().filter(|(_, t)| t.may_have_folded(change));
+                    out.extend(folded.map(|(k, _)| ((*tag, Some(k.clone())), false)));
+                }
+                _ => {}
+            }
+        }
+        Self(out)
+    }
+
     /// Counts `delta` from `change` in `t` (the counter field `tag`, or its key `key` in a `map<counter>`), the
     /// first contribution of the change or a later one.
     fn count(&mut self, t: &mut Tally, (tag, key): (FieldTag, Option<&str>), change: ChangeId, delta: i64) {

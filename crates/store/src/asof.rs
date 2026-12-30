@@ -1,0 +1,242 @@
+//! Which changes a record's confirmed state holds, when that state came from the server (design §6.3, §6.5).
+//!
+//! `_ts_applied` says which changes this device applied. It doesn't say which are in a record whose state the server
+//! sent since (a fetch, a snapshot, a window, a bucket): that state replaces what this device had merged.
+//!
+//! - It may hold changes the log here has yet to bring (a fetch reads the server's head): applied again they would
+//!   count twice in a counter, which remembers only the ids of its latest changes.
+//! - It may lack changes this device applied before a server restore lost them, whose authors push them again.
+//!
+//! So `_ts_base` keeps where such a state is from: the log (`as_log`) and the seq in it that it holds every change up
+//! to (`as_seq`; NULL: the server didn't say). Seqs start over at a restore, so logs are numbered: 1, and one more
+//! after each restore this device noticed. `_ts_applied` keeps the last log it met each change in (`log`). [`stand`]
+//! compares the two. Every change of the server's log from `as_log` on that this device met is in the record: up to
+//! `as_seq` the server put it there, past it this device did.
+//!
+//! A private space's server can't fold changes into a record: there `_ts_owed` says what a record lacks, and
+//! `_ts_ahead` which changes of the answer it was made from the log has yet to bring.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use teisync_foundation::{CollectionId, RecordId, Seq, SpaceId, Stamp};
+use teisync_merge::{ChangeSet, Counted, Op, Record};
+use teisync_schema::Schema;
+
+use crate::codec::enc;
+use crate::sql::Cached;
+use crate::store::{Missing, apply_missing, load_base, meta, set_meta};
+use crate::{ChangeTags, Contents, StoreError, recent};
+
+/// The `_ts_meta` key of the number of the server's log this device reads.
+const LOG: &str = "server_log";
+
+/// Records, by collection and id.
+pub(crate) type Records = BTreeSet<(CollectionId, RecordId)>;
+
+/// The number of the server's log this device reads.
+pub(crate) fn log(conn: &Connection) -> Result<i64, StoreError> {
+    Ok(meta(conn, LOG)?.and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok()).map_or(1, i64::from_be_bytes))
+}
+
+/// The server was restored: from here on this device reads another log.
+pub(crate) fn next_log(conn: &Connection) -> Result<(), StoreError> {
+    set_meta(conn, LOG, &log(conn)?.saturating_add(1).to_be_bytes())
+}
+
+/// Saves `rec` as the server sent it, holding every change of its log up to `seq` (`None`: it didn't say).
+pub(crate) fn save(conn: &Connection, space: SpaceId, rec: &Record, seq: Option<Seq>) -> Result<(), StoreError> {
+    conn.exec(
+        "INSERT INTO _ts_base (space, coll, id, state, as_log, as_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT (space, coll, id) DO UPDATE SET state = excluded.state, as_log = excluded.as_log, \
+         as_seq = excluded.as_seq",
+        params![space.as_bytes(), rec.coll.0, rec.id.as_bytes(), enc(rec)?, log(conn)?, seq.map(sql)],
+    )?;
+    if rec.holds_unknown() { crate::unknown::note_record(conn, space, rec) } else { Ok(()) }
+}
+
+fn sql(seq: Seq) -> i64 {
+    i64::try_from(seq.0).unwrap_or(i64::MAX)
+}
+
+/// Whether a record's confirmed state holds a change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Stand {
+    /// It does, or the record isn't here to hold it.
+    Holds,
+    /// It doesn't.
+    Lacks,
+    /// Not known: applying it again changes nothing if it does, except in a counter that may have folded it.
+    Unsure,
+}
+
+/// How a record held here stands to the change the log has at `seq`. `met`: the last log this device met that change
+/// in, `None` for one it never applied (0: before it kept that).
+pub(crate) fn stand(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    (coll, id): (CollectionId, RecordId),
+    seq: Seq,
+    met: Option<i64>,
+) -> Result<Stand, StoreError> {
+    let from: Option<(Option<i64>, Option<i64>)> = conn
+        .row(
+            "SELECT as_log, as_seq FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3",
+            params![space.as_bytes(), coll.0, id.as_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match (from, met) {
+        // Not here: whoever creates it applies.
+        (None, None) | (Some((None, _)), None) => Stand::Lacks,
+        (None, Some(_)) => Stand::Holds,
+        // Made here from the log. One this device fetched before it kept where from may lack what it met before then.
+        (Some((None, _)), Some(met)) => {
+            if met == 0 && recent::sent_whole(conn, schema, space, coll)? {
+                Stand::Unsure
+            } else {
+                Stand::Holds
+            }
+        }
+        (Some((Some(from), upto)), met) => {
+            let now = log(conn)?;
+            if from == now && upto.is_some_and(|u| sql(seq) <= u) {
+                return Ok(Stand::Holds);
+            }
+            match met {
+                None => Stand::Lacks,
+                Some(met) if met >= from => Stand::Holds,
+                Some(met) if upto.is_none() || (met == 0 && from < now) => Stand::Unsure,
+                Some(_) => Stand::Lacks,
+            }
+        }
+    })
+}
+
+/// The record op `op` writes; `None` for the others (a kv entry, a series' chunks: applied again they change nothing).
+pub(crate) fn record_of(op: &Op) -> Option<(CollectionId, RecordId)> {
+    op.record().filter(|_| op.series_chunk().is_none() && !op.is_unknown()).map(|id| (op.collection(), id))
+}
+
+/// Whether the record `op` writes holds its change already, which the log has at `seq` and this device never applied:
+/// the server sent the record's state from past it.
+pub(crate) fn holds(conn: &Connection, schema: &Schema, space: SpaceId, op: &Op, seq: Seq) -> Result<bool, StoreError> {
+    Ok(match record_of(op) {
+        Some(rec) => stand(conn, schema, space, rec, seq, None)? == Stand::Holds,
+        None => false,
+    })
+}
+
+/// Applies the change the log has at `seq`, which this device last met in log `met`, to the records here that lack it
+/// (and to no other it touches): the server sent their state since, from a log that lost it.
+pub(crate) fn apply_lacking(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    seq: Seq,
+    cs: &ChangeSet,
+    met: i64,
+    now_ms: u64,
+) -> Result<ChangeTags, StoreError> {
+    let mut tags = ChangeTags::default();
+    let touched: Records = cs.ops.iter().filter_map(|op| recent::target(schema, op)).collect();
+    for (coll, id) in touched {
+        let stand = stand(conn, schema, space, (coll, id), seq, Some(met))?;
+        if stand == Stand::Holds {
+            continue;
+        }
+        let ops = || cs.ops.iter().filter(|op| recent::target(schema, op) == Some((coll, id)));
+        let mut counted = Counted::default();
+        if stand == Stand::Unsure
+            && let Some(rec) = load_base(conn, space, coll, id)?
+        {
+            counted = Counted::maybe_in(&rec, cs.change_id);
+        }
+        let mut before = crate::history::Before::confirmed(false);
+        for op in ops() {
+            before.note(conn, schema, space, op)?;
+        }
+        let claims = crate::claims::Watch::before(conn, schema, space, ops())?;
+        let missing = Missing { coll, id, whole: true, counted };
+        apply_missing(conn, schema, space, seq, cs, missing, &mut tags)?;
+        before.record(conn, schema, space, cs.change_id, Stamp::new(cs.hlc, cs.device_id), now_ms)?;
+        claims.after(conn, space, cs, (mine(conn, cs)?, false), now_ms, &mut tags)?;
+    }
+    Ok(tags)
+}
+
+/// Whether this device wrote `cs`.
+fn mine(conn: &Connection, cs: &ChangeSet) -> Result<bool, StoreError> {
+    Ok(meta(conn, "device_id")?.is_some_and(|d| d == cs.device_id.as_bytes()))
+}
+
+/// This device's changes going again after a server restore that a record as it is here lacks: they show on top of it
+/// until the server takes them, like those a snapshot replaced ([`crate::store::pending_of`] has these).
+#[derive(Default)]
+pub(crate) struct Queued(BTreeMap<i64, Vec<ChangeSet>>);
+
+impl Queued {
+    /// Those that record `id` of `coll` lacks, oldest first.
+    pub(crate) fn of(
+        &mut self,
+        conn: &Connection,
+        space: SpaceId,
+        (coll, id): (CollectionId, RecordId),
+    ) -> Result<&[ChangeSet], StoreError> {
+        let from: Option<i64> = conn
+            .row(
+                "SELECT as_log FROM _ts_base WHERE space = ?1 AND coll = ?2 AND id = ?3 AND as_log > 1",
+                params![space.as_bytes(), coll.0, id.as_bytes()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(from) = from else { return Ok(&[]) };
+        if let std::collections::btree_map::Entry::Vacant(e) = self.0.entry(from) {
+            e.insert(crate::restore::queued_before(conn, space, from)?);
+        }
+        Ok(self.0.get(&from).map_or(&[], Vec::as_slice))
+    }
+}
+
+/// Keeps which of the changes a private space's record was made from the log has yet to bring, by the first bytes of
+/// their digests: [`met_ahead`] tells the record holds each when it does.
+pub(crate) fn note_ahead(
+    conn: &Connection,
+    (space, coll, id): (SpaceId, CollectionId, RecordId),
+    changes: &[[u8; 16]],
+) -> Result<(), StoreError> {
+    for by in changes {
+        conn.exec(
+            "INSERT OR IGNORE INTO _ts_ahead (space, coll, id, change) VALUES (?1, ?2, ?3, ?4)",
+            params![space.as_bytes(), coll.0, id.as_bytes(), by],
+        )?;
+    }
+    Ok(())
+}
+
+/// The records of private `space` that hold `by` already, which the log brings now ([`note_ahead`]).
+pub(crate) fn met_ahead(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    by: &Contents<'_>,
+) -> Result<Records, StoreError> {
+    let any: bool =
+        conn.row("SELECT EXISTS (SELECT 1 FROM _ts_ahead WHERE space = ?1)", [space.as_bytes()], |r| r.get(0))?;
+    let mut held = Records::new();
+    if !any {
+        return Ok(held);
+    }
+    let digest = recent::short(&by.digest()?);
+    for (coll, id) in by.change().ops.iter().filter_map(|op| recent::target(schema, op)).collect::<Records>() {
+        let n = conn.exec(
+            "DELETE FROM _ts_ahead WHERE space = ?1 AND coll = ?2 AND id = ?3 AND change = ?4",
+            params![space.as_bytes(), coll.0, id.as_bytes(), digest],
+        )?;
+        if n > 0 {
+            held.insert((coll, id));
+        }
+    }
+    Ok(held)
+}

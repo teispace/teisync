@@ -67,6 +67,10 @@ const ENGINE_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS _ts_stash (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      digest BLOB NOT NULL, seq INTEGER NOT NULL, change BLOB NOT NULL, PRIMARY KEY (space, coll, id, digest)) \
      WITHOUT ROWID",
+    // Private spaces: changes a record was made from that the log has yet to bring, as in `_ts_owed`: they don't apply
+    // to it again then.
+    "CREATE TABLE IF NOT EXISTS _ts_ahead (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     change BLOB NOT NULL, PRIMARY KEY (space, coll, id, change)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS _ts_meta (k TEXT PRIMARY KEY NOT NULL, v BLOB) WITHOUT ROWID",
     // The heads of each space's log and key log the last account-feed handshakes listed (design §6.3): a space
     // behind them is pulled, after a restart too.
@@ -217,6 +221,12 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     ("_ts_evicted", "created_by", "BLOB"),
     // The server was restored since the record went: the answer that brings it back may lack chunks of its series.
     ("_ts_evicted", "restored", "INTEGER NOT NULL DEFAULT 0"),
+    // Where a record's confirmed state is from when the server sent it (see `asof`): the number of the server's log,
+    // and the seq in it up to which the state holds every change (NULL: the server didn't say). Both NULL: made here
+    // from the log (or from before this was kept). And the last such log each change was met in (0: from before).
+    ("_ts_base", "as_log", "INTEGER"),
+    ("_ts_base", "as_seq", "INTEGER"),
+    ("_ts_applied", "log", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// The columns `table` has.

@@ -124,6 +124,7 @@ pub(crate) fn drop_left(
         "_ts_bucketed",
         "_ts_owed",
         "_ts_stash",
+        "_ts_ahead",
         "_ts_acked",
         "_ts_repush",
         "_ts_restored",

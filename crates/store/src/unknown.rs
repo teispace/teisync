@@ -81,6 +81,13 @@ pub(crate) fn note_op(
     Ok(())
 }
 
+/// The log read again after a server restore brings `change` at `seq`: the ops noted of it came at a seq of the old
+/// log, which says nothing of what a record the restored server sends holds.
+pub(crate) fn met_again(conn: &Connection, change: ChangeId, seq: Seq) -> Result<(), StoreError> {
+    conn.exec("UPDATE _ts_unknown SET seq = ?2 WHERE change_id = ?1", params![change.as_bytes(), seq.0 as i64])?;
+    Ok(())
+}
+
 /// Notes that `rec`'s confirmed state holds a field state this build doesn't know.
 pub(crate) fn note_record(conn: &Connection, space: SpaceId, rec: &Record) -> Result<(), StoreError> {
     conn.exec(
