@@ -822,7 +822,9 @@ impl Client {
             recent::fetch(&http, self.ring.as_deref(), &Arc::downgrade(&self.store), space, &[(c, id)], true).await?;
         }
         if self.read(|s| s.is_evicted(space, coll, id))? {
-            return Err(Error::Network("the record kept changing while it was fetched; try again".into()));
+            return Err(Error::Network(
+                "the server's answer lacks changes this device has seen of the record; try again".into(),
+            ));
         }
         self.read(|s| s.get(space, coll, id))
     }

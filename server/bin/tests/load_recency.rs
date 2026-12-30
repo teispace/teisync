@@ -651,7 +651,8 @@ async fn a_create_its_writer_signed_again_is_left_out_of_an_answer() {
     fields.iter_mut().find(|(t, _)| t.0 == 1).unwrap().1 = Value::from("another");
     let Envelope::Sealed(again) = seal(again, &ring, &parsed).unwrap() else { panic!("sealed") };
     serve(&postcard::to_allocvec(&again).unwrap());
-    assert!(cy.open_record(space, "ride", old).await.is_err(), "the answer lacks its create");
+    let refused = cy.open_record(space, "ride", old).await.unwrap_err().to_string();
+    assert!(refused.contains("lacks changes this device has seen"), "the answer lacks its create: {refused}");
     assert!(cy.read(|s| s.is_evicted(space, "ride", old)).unwrap());
 
     serve(&real);
