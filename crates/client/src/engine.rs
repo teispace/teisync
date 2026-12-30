@@ -1,5 +1,6 @@
 //! The state machine.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -163,7 +164,9 @@ pub struct SyncEngine {
     status: SyncStatus,
     spaces: BTreeSet<SpaceId>,
     in_flight: BTreeMap<SpaceId, usize>,
-    pulling: BTreeSet<SpaceId>,
+    /// Spaces whose log this device asked for and has yet to get, with the snapshot page it asked for last when they
+    /// come that way: a change that arrives meanwhile starts no second read.
+    pulling: BTreeMap<SpaceId, Option<(Seq, SnapshotPos)>>,
     /// Spaces whose snapshot this device asked for on this connection, though their log is there: a schema update
     /// lifted a visibility restriction ([`Store::due_snapshots`]).
     resnapshot: BTreeSet<SpaceId>,
@@ -216,7 +219,7 @@ impl SyncEngine {
             status: SyncStatus::Stopped,
             spaces: BTreeSet::new(),
             in_flight: BTreeMap::new(),
-            pulling: BTreeSet::new(),
+            pulling: BTreeMap::new(),
             resnapshot: BTreeSet::new(),
             key_pulls: BTreeSet::new(),
             key_wanted: BTreeMap::new(),
@@ -763,7 +766,11 @@ impl SyncEngine {
         };
         let (a, n) = (after.encode(), next.encode());
         match store.apply_snapshot_page(space, upto, after.is_start(), &a, &n, records, &opened, &held, more)? {
-            SnapshotTook::More => out.push(Action::Send(Outgoing::PullSnapshot { space, upto, after: next })),
+            SnapshotTook::More => {
+                // The handshake's snapshot too, which this device didn't ask for: from its first page on it is read.
+                self.pulling.insert(space, Some((upto, next)));
+                out.push(Action::Send(Outgoing::PullSnapshot { space, upto, after: next }));
+            }
             SnapshotTook::Done => {
                 let held = self.resnapshot.remove(&space);
                 self.pulling.remove(&space);
@@ -779,7 +786,12 @@ impl SyncEngine {
                 if self.resnapshot.contains(&space) {
                     return Ok(());
                 }
-                // A page from another run: ask again from what is applied, which starts the snapshot over.
+                // A page of a run another one took the place of: that one goes on, so the two don't keep restarting
+                // each other.
+                if self.pulling.get(&space).is_some_and(|asked| *asked != Some((upto, after))) {
+                    return Ok(());
+                }
+                // The page asked for doesn't follow on: ask again from what is applied, which starts the snapshot over.
                 self.pulling.remove(&space);
                 let have = store.applied_seq(space)?;
                 self.pull(space, have, out);
@@ -914,8 +926,8 @@ impl SyncEngine {
                 continue;
             }
             self.resnapshot.insert(space);
-            self.pulling.insert(space);
             let upto = store.applied_seq(space)?;
+            self.pulling.insert(space, Some((upto, SnapshotPos::START)));
             out.push(Action::Send(Outgoing::PullSnapshot { space, upto, after: SnapshotPos::START }));
         }
         for sub in store.subscriptions()? {
@@ -1252,7 +1264,8 @@ impl SyncEngine {
     }
 
     fn pull(&mut self, space: SpaceId, after: Seq, out: &mut Vec<Action>) {
-        if self.pulling.insert(space) {
+        if let Entry::Vacant(e) = self.pulling.entry(space) {
+            e.insert(None);
             out.push(Action::Send(Outgoing::Pull { space, after }));
         }
     }
