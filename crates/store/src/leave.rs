@@ -234,11 +234,11 @@ impl Store {
         self.mark_moved(from, to, records)
     }
 
-    /// The first half of a move: one change in `to` that creates `records` there with their values in `from` (or
-    /// brings `to`'s copy up to them). Records no longer live in `from` are skipped. Returns how many it wrote.
-    /// Past [`teisync_merge::MAX_CHANGE_OPS`] ops, or more bytes than a server takes in a change by default (1 MiB), it
-    /// writes several changes, each record after those its strict refs point at. A record too large for a change goes in
-    /// one of its own: a server that refuses it (`too_large` in [`Store::couldnt_sync`]) leaves the others alone.
+    /// The first half of a move: one change in `to` that creates `records` there with their values in `from` (or brings
+    /// `to`'s copy up to them). Records no longer live in `from` are skipped. Returns how many it wrote. Past
+    /// [`teisync_merge::MAX_CHANGE_OPS`] ops, or more bytes than a server takes in a change by default (1 MiB), it
+    /// writes several changes, each record after those its strict refs point at. A record too large for a change goes
+    /// in one of its own: a server that refuses it (`too_large` in [`Store::couldnt_sync`]) leaves the others alone.
     ///
     /// A strict ref to a record that is neither among `records` nor live in `to` is left out. Copying in the chunks
     /// [`Store::move_chunks`] makes leaves out only those to records that stay behind. Fails with
@@ -381,9 +381,9 @@ fn strict_refs(c: &Collection) -> Vec<FieldTag> {
     c.live_fields().into_iter().filter(|f| f.strict).map(|f| f.tag).collect()
 }
 
-/// Sets of the strict refs `mine` has and its copy was made without: null since the copy's create, though `mine` pointed
-/// at a record before that. Someone who cleared the ref since wrote a later null. Only where a set does what the create
-/// would have done.
+/// Sets of the strict refs `mine` has and its copy was made without: null since the copy's create, though `mine`
+/// pointed at a record before that. Someone who cleared the ref since wrote a later null. Only where a set does what
+/// the create would have done.
 fn lost_refs(c: &Collection, mine: &Record, theirs: &Record) -> Vec<Op> {
     let lost = |tag: &FieldTag| {
         let Some(FieldState::Register { value: Value::Null, stamp }) = theirs.fields.get(tag) else { return None };

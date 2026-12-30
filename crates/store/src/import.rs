@@ -3,10 +3,10 @@
 //! Each record merges by id and stamp: a record the target lacks is created; one it has takes only the fields this
 //! device wrote later than the target's (registers and map keys by stamp; set elements and counters it lacks). The
 //! writes go up as ordinary changes named `space.import@1`, at most [`IMPORT_BATCH`] records and 1 MiB each (more only
-//! for one record, or when that many point strict refs at each other), and series chunks one per change (they go alone). A record goes after
-//! those its strict refs point at. Importing again writes nothing new: the target already has every value,
-//! with a newer stamp. Records the target holds under another id with the same values come back as likely
-//! duplicates, for the app to merge or keep.
+//! for one record, or when that many point strict refs at each other), and series chunks one per change (they go
+//! alone). A record goes after those its strict refs point at. Importing again writes nothing new: the target already
+//! has every value, with a newer stamp. Records the target holds under another id with the same values come back as
+//! likely duplicates, for the app to merge or keep.
 
 use std::collections::{BTreeMap, HashMap};
 
