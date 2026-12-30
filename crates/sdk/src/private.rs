@@ -1179,6 +1179,14 @@ impl Keys {
                                 }
                             }
                         }
+                    } else if tree.is_none() && self.ring.mls_trees_wanted().contains(&(space, epoch)) {
+                        // Its committer hasn't uploaded it yet: the task asks again soon, as after a failure.
+                        return Err(Error::Server {
+                            status: 404,
+                            message: "the MLS tree isn't on the server yet".into(),
+                            kind: None,
+                            retry_after_ms: None,
+                        });
                     }
                     Ok(())
                 }
@@ -1919,6 +1927,25 @@ mod tests {
             assert_eq!(posts(), tries, "{answer}");
         }
         assert_eq!(keys.ring.mls_trees_wanted(), [], "refused for good: not again from that group info");
+    }
+
+    /// The tree a device needs to join isn't on the server yet: the pass counts as failed, so the task asks again soon
+    /// (not after [`IDLE`]) and joins once it is there.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_tree_that_isnt_uploaded_yet_is_asked_for_again_soon() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (keys, _, _, _, space, n, bytes) = out_of_step(url).await;
+        let tree = Arc::new(Mutex::new(None));
+        let counts = tree_server(listener, tree.clone(), vec!["200 OK"]);
+        let counts = || (counts.0.load(Ordering::Relaxed), counts.1.load(Ordering::Relaxed));
+        assert!(matches!(keys.mls().await, Err(Error::Server { status: 404, .. })));
+        assert_eq!(keys.ring.mls_trees_wanted(), [(space, n)]);
+        assert_eq!(counts(), (0, 1));
+        *tree.lock().unwrap() = Some(bytes);
+        keys.mls().await.unwrap();
+        assert_eq!(counts(), (1, 2), "it posted its join");
     }
 
     #[tokio::test(start_paused = true)]

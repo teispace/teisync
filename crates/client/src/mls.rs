@@ -76,7 +76,7 @@ pub(crate) const MAX_ADDS: usize = 100;
 const PACKAGE_WAIT: u32 = 16;
 
 /// How long a device waits for its welcome's tree (the committer uploads it after its commit) before it joins by an
-/// external commit instead.
+/// external commit instead, and for a group info's tree before it waits for the next group info.
 const WELCOME_WAIT_MS: u64 = 10 * 60 * 1000;
 
 fn now_ms() -> u64 {
@@ -254,6 +254,8 @@ struct SpaceMls {
     turn: Option<(u32, u64)>,
     /// Key packages a commit couldn't add (they fail MLS's checks), to delete from the store.
     dropped: Vec<PackageKey>,
+    /// The group info (its epoch) whose tree the server didn't have, and since when (Unix ms).
+    info_missing: Option<(u32, u64)>,
 }
 
 /// The MLS side of a keyring.
@@ -1254,9 +1256,20 @@ impl StoreKeyring {
         {
             return Ok(None);
         }
+        if tree.is_none() {
+            // Not uploaded yet, as for a welcome: ask again later, for a while.
+            let now = now_ms();
+            let (_, since) = *sp.info_missing.insert(match sp.info_missing {
+                Some((e, since)) if e == info_epoch => (e, since),
+                _ => (info_epoch, now),
+            });
+            if now.saturating_sub(since) < WELCOME_WAIT_MS {
+                return Ok(None);
+            }
+        }
         let joined = tree.map(|t| device.join_external(&info, t));
         let Some(Ok((group, commit))) = joined else {
-            // No tree for that group info, or it doesn't join: not again until a newer group info comes.
+            // Its tree never came, or it doesn't join: not again until a newer group info comes.
             sp.meta.tried = Some(info_epoch);
             Self::save_meta(store, space, &sp.meta)?;
             return Ok(None);
@@ -3162,5 +3175,35 @@ mod tests {
             assert!(take_next(&w, &mut a1, 1), "blocked: {blocked}");
             assert_eq!(a1.ring.mls_trees_wanted().len(), 1);
         }
+    }
+
+    /// The committer uploads its epoch's tree after its commit: a device out of step that asks for it earlier asks
+    /// again, for as long as a welcome would wait for it.
+    #[test]
+    fn a_device_out_of_step_waits_for_the_tree_to_be_uploaded() {
+        let [alice, bob] = [(); 2].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+        let (mut w, [mut a1, _, mut b1, _]) = switched(&alice, &bob);
+        let space = w.space;
+        out_of_step(&b1, space);
+        let commit = rotate(&a1, space, false);
+        w.post(&mut [&mut a1, &mut b1], commit);
+        let n = a1.ring.log(space).unwrap().epoch();
+        assert!(b1.ring.mls_tree(&mut b1.store, space, n, None).unwrap().is_none());
+        assert_eq!(b1.ring.mls_trees_wanted(), [(space, n)], "not there yet");
+        let join = w.fetch(&mut [&mut b1]);
+        w.post(&mut [&mut a1, &mut b1], join);
+        assert!(key(&b1, space, n + 1).is_some() && key(&b1, space, n + 1) == key(&a1, space, n + 1));
+
+        // One that never comes (its committer is gone): the device stops asking, until the next group info.
+        out_of_step(&b1, space);
+        let commit = rotate(&a1, space, false);
+        w.post(&mut [&mut a1, &mut b1], commit);
+        assert!(b1.ring.mls_tree(&mut b1.store, space, n + 2, None).unwrap().is_none());
+        b1.ring.mls.lock().spaces.get_mut(&space).unwrap().info_missing = Some((n + 2, 0));
+        assert!(b1.ring.mls_tree(&mut b1.store, space, n + 2, None).unwrap().is_none());
+        assert_eq!(b1.ring.mls_trees_wanted(), []);
+        let commit = rotate(&a1, space, false);
+        w.post(&mut [&mut a1, &mut b1], commit);
+        assert_eq!(b1.ring.mls_trees_wanted(), [(space, n + 3)]);
     }
 }
