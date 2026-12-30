@@ -389,7 +389,9 @@ the roughly 4x of a mid-range phone.
   others for that epoch, so tries whose outcome isn't known pile up only while it doesn't answer: the SDK posts another
   only when it does, and a device keeps at most eight, the first always. The simulation does both. A commit goes once
   the log has another entry in its place. A device takes its own back by the checks every member makes, and stores the
-  group with the epoch's key in one transaction, for others' commits too.
+  group with the epoch's key in one transaction, for others' commits too; a join by a welcome is stored with the
+  commits that came after it. When a write fails, the device drops what it holds of the space's group and reads it from
+  the store again, so what comes again finds what it found the first time.
 - Tree uploads are whole trees; incremental uploads, and serving commits from a cache or CDN (spike §3.2), remain.
 - iOS builds need `bindgen-cli` (aws-lc-sys has no pre-generated bindings there with `all-bindings`); CI installs it.
 
