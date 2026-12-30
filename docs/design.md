@@ -557,6 +557,10 @@ The server merges and delivers records without opening sealed values, so these a
 - **A mutation's arguments are dropped** from a change that writes to a collection with encrypted fields, or with
   visibility (§6.3.2): they repeat field values in a shape only the app knows. The handler gets them; the log and other devices get the name and
   version with null arguments. The ops are the truth (§4.3).
+- **A refusal is remembered as its code only** when an app's mutation handler or access policy worded it, as those
+  words may quote a value. The server keeps a refused change's code and message, to answer a push that comes again
+  the same way, until the space is deleted or its history pruned. With a schema that has no `server_encrypt` field
+  the app's words are kept too, in the clear, so they shouldn't quote what mustn't stay.
 - Refused with `invalid`: an encrypted `subject_key` field on a record with no subject yet, a subject that isn't an
   id, another subject for a record that has one, and an op that doesn't fit an encrypted field (merging would skip
   it, but the log would keep its value).
@@ -1178,13 +1182,14 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   changes stamped before `history_days` (90), at most `max_changes_per_space` (10 000) per pass, and raises the
   floor (`first_seq_since` finds the cut from the floor up, so a pass reads only what it drops). A device that pulls
   from below the floor gets `SnapshotPage`s on the whole-space scope instead of `Changes`: one page a request
-  (`pull_rows` records and `pull_bytes` at most, empty collections skipped, tombstones included), each naming the
-  snapshot's seq and the next position, which the device sends back in `Fetch.page_token` (`'S'`, seq, position) for
-  the next. The device takes each page as its confirmed base with its outbox on top, so offline writes stay and are
-  pushed again; a page
-  that doesn't follow on is refused and the snapshot starts over. After the last page it drops the records no page
-  named (Trash the server emptied) unless its outbox still changes them, sets its applied seq to the snapshot's and
-  pulls the log after it. A brand-new device bootstraps the same way, and so does a device whose schema lifted a
+  (`pull_rows` records and `pull_bytes` at most, or 8 MiB while there is room for that (§8.4), empty collections
+  skipped, tombstones included), each naming the snapshot's seq and the next position, which the device sends back in
+  `Fetch.page_token` (`'S'`, seq, position) for the next. The device takes each page as its confirmed base with its
+  outbox on top, so offline writes stay and are pushed again; a page that doesn't follow on is refused and the snapshot
+  starts over, unless it is of a run that a later one took the place of, which goes on. Changes that arrive meanwhile
+  start no other run. After the last page it drops the records no page named (Trash the server emptied) unless its
+  outbox still changes them, sets its applied seq to the snapshot's and pulls the log after it. A brand-new device
+  bootstraps the same way, and so does a device whose schema lifted a
   visibility restriction (§6.3.2), which asks for the snapshot itself. kv collections with `log = "latest"` (§5)
   take their turn in collection order as the change each key keeps (`SnapshotPage.kv_changes`, field 11, by key
   digest; a prune leaves those changes below the floor, §8.2), plain in readable and server spaces and sealed in

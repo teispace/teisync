@@ -1,0 +1,2 @@
+change: §5.1: the server keeps a refused change's message with its code, so a push that comes again after a lost answer is refused with the same reason; with a schema that has `server_encrypt` fields, a refusal worded by an app's mutation handler or access policy is remembered as its code only
+why: the second answer said only `invalid`, which an app can't explain to anybody, and an app's words may quote a value the schema seals (#444)

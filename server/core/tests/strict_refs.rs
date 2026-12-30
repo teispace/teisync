@@ -7,12 +7,13 @@ use std::sync::Arc;
 
 use teisync_client::{Envelope, Incoming, Outgoing, PushOutcome};
 use teisync_foundation::{
-    AccountId, Clock, CollectionId, ErrorKind, FieldTag, RecordId, SpaceId, SystemClock, TenantId, Value,
+    AccountId, ChangeId, Clock, CollectionId, DeviceSeq, ErrorKind, FieldTag, RecordId, SpaceId, SystemClock, TenantId,
+    Value,
 };
 use teisync_merge::Op;
 use teisync_schema::Schema;
 use teisync_server_core::{CoreError, Pushed, ROLE_WRITER, Server, Session};
-use teisync_storage::{Member, MemberState, NewSpace, SpaceMode, SyncStore};
+use teisync_storage::{Member, MemberState, NewSpace, SpaceMode, SpaceStatus, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 use teisync_store::Store;
 
@@ -324,4 +325,60 @@ async fn pushes_grouped_together_each_exempt_only_their_own_changes() {
     }
     assert!(grouped > 0, "some pushes shared a commit");
     remove_db(&path);
+}
+
+/// A push sent again because its answer was lost gets the first answer's words, not the error code alone (#444), also
+/// when the space takes no writes any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_pushed_again_keeps_its_reason() {
+    let path = std::env::temp_dir().join(format!("teisync-strict-refs-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let server = Server::new(Arc::new(store), Some(schema.clone()), Arc::new(SystemClock));
+    let (tenant, account) = (TenantId::new_random(), AccountId::new_random());
+    let ns = NewSpace {
+        account: None,
+        capped: false,
+        id: SpaceId::new_v7(1),
+        kind: "events".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members: vec![Member { account, role: ROLE_WRITER, state: MemberState::Active }],
+    };
+    let space = ns.id;
+    server.store().create_space(tenant, ns).await.unwrap();
+    let mut dev = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+    let hello = Outgoing::Hello { device: dev.device_id(), schema: 1, cursors: vec![], account: None };
+    let (session, _) = server.hello(tenant, account, &hello).await.unwrap();
+
+    // Refused by three rules, around a change that is taken.
+    let nowhere = Value::Uuid(*RecordId::new_v7(1).as_bytes());
+    dev.write(space, |w| w.create("rsvp", [("event", nowhere)])).unwrap();
+    dev.write(space, |w| w.create("event", [("name", Value::from("party"))])).unwrap();
+    let mut sent: Vec<Envelope> = dev.pending(space, 100).unwrap().into_iter().map(Envelope::Plain).collect();
+    for (n, coll) in [(3, 77), (4, 1)] {
+        let Envelope::Plain(mut cs) = sent[1].clone() else { panic!() };
+        (cs.change_id, cs.device_seq) = (ChangeId::new_random(), DeviceSeq(n));
+        let tag = FieldTag(if coll == 1 { 99 } else { 1 });
+        cs.ops =
+            vec![Op::Create { coll: CollectionId(coll), rec: RecordId::new_v7(n), fields: vec![(tag, "x".into())] }];
+        sent.push(Envelope::Plain(cs));
+    }
+    let first = outcomes(&server.push(&session, space, sent.clone()).await.unwrap());
+    assert!(missing_ref(&first[0]) && matches!(first[1], PushOutcome::Accepted(_)), "{first:?}");
+    assert!(first[2..].iter().all(|o| matches!(o, PushOutcome::Rejected { retryable: false, .. })), "{first:?}");
+
+    let again = outcomes(&server.push(&session, space, sent.clone()).await.unwrap());
+    assert_eq!((&again[0], &again[2..]), (&first[0], &first[2..]));
+    assert!(matches!(again[1], PushOutcome::Duplicate(_)), "{again:?}");
+
+    server.store().set_space_status(tenant, space, SpaceStatus::Archived).await.unwrap();
+    let closed = outcomes(&server.push(&session, space, sent).await.unwrap());
+    assert_eq!((&closed[0], &closed[2..]), (&first[0], &first[2..]));
+
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
 }
