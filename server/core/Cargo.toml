@@ -20,6 +20,7 @@ teisync-fieldkeys.workspace = true
 teisync-foundation.workspace = true
 teisync-merge.workspace = true
 teisync-proto.workspace = true
+teisync-wire.workspace = true
 teisync-schema.workspace = true
 teisync-storage.workspace = true
 thiserror.workspace = true
@@ -34,7 +35,6 @@ teisync-schema = { workspace = true, features = ["conformance"] }
 teisync-crypto.workspace = true
 teisync-storage-sqlite.workspace = true
 teisync-store.workspace = true
-teisync-wire.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
 [lints]

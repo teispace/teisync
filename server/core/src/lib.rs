@@ -118,11 +118,12 @@ use teisync_foundation::{
     AccountId, BucketId, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, ErrorKind, Hlc, Seq, SeriesKey,
     SpaceGrant, SpaceId, TenantId, Value, within_drift,
 };
-use teisync_merge::{ChangeSet, Op, SeriesIndex};
+use teisync_merge::{ChangeSet, Op, Record, SeriesIndex};
 use teisync_schema::{DEFAULT_WRITE_ROLES, Schema};
 use teisync_storage::{
     AccountHold, BatchEntry, CommitBatch, KnownOutcome, KvKey, KvLatest, Limit, Member, MemberState, NewChange,
-    NewSpace, RecordKey, Rejection, SpaceAuthor, SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite, StoreError, SyncStore,
+    NewSpace, PAGE_BYTES, RecordKey, RecordSlot, Rejection, SpaceAuthor, SpaceInfo, SpaceLimits, SpaceMode, SpaceWrite,
+    StoreError, StoredChange, SyncStore,
 };
 
 /// Limits, sizes and per-account defaults.
@@ -157,6 +158,35 @@ pub struct Config {
     /// Group commit (design §4.5): pushes to one space that wait for its write lock at the same time on this node
     /// share one transaction, up to [`max_push_changes`](Self::max_push_changes) changes. On by default.
     pub group_commit: bool,
+}
+
+/// What a device holds of a window once it has the answer to its subscription, for sending the next one.
+#[derive(Clone, Debug, Default)]
+pub struct WindowHeld {
+    /// The space the window is of, whose later publishes answer the subscription again; also when the window is refused
+    /// as too large. `None` when there is no window.
+    pub space: Option<SpaceId>,
+    /// The fingerprints of its records on the device (of a refused window: those found so far).
+    pub listed: Vec<u64>,
+}
+
+/// Stored bytes of records or changes that surely fit a frame. A value may take more bytes there than stored: four
+/// times, for a list of nulls.
+const SURELY_FITS: usize = teisync_proto::MAX_FRAME_BYTES / 8;
+
+/// How many records or changes of `reply`, in order, a device takes in one frame; `None` when it takes them all. They are
+/// `stored` bytes as stored: the frame's own size is asked only when it can matter.
+fn fitting(reply: &Incoming, stored: usize) -> Result<Option<usize>, CoreError> {
+    if stored <= SURELY_FITS {
+        return Ok(None);
+    }
+    teisync_wire::fitting(reply).map_err(|_| CoreError::Encode)
+}
+
+/// The rows to read again of a page of `rows` when only its first `fit` go in a frame: fewer than it had, and one at
+/// least.
+fn shorter(rows: usize, fit: usize) -> u32 {
+    u32::try_from(fit.min(rows.saturating_sub(1))).unwrap_or(u32::MAX).max(1)
 }
 
 /// The kind and mode of the personal spaces a server creates.
@@ -735,7 +765,8 @@ impl<S: SyncStore> Server<S> {
     /// Answers a subscription with its window: the `key` parameter's window, else the account's, else everyone's,
     /// else the window provider's when one ranks the stream. Records the device holds in that exact version ([`Have`]) are named but not sent. The window carries the
     /// sum of every listed record's fingerprint, so a device that was wrongly skipped (a filter's false positive)
-    /// notices. Also returns those fingerprints: what the device holds once it takes the window.
+    /// notices. Also returns what the device holds once it takes the answer. A window that is larger than a frame is
+    /// refused ([`ErrorKind::TooLarge`]).
     pub async fn subscribe(
         &self,
         session: &Session,
@@ -743,7 +774,7 @@ impl<S: SyncStore> Server<S> {
         stream: &str,
         params: &BTreeMap<String, Value>,
         have: &Have,
-    ) -> Result<(Incoming, Vec<u64>), CoreError> {
+    ) -> Result<(Incoming, WindowHeld), CoreError> {
         if let Some(published) = self.published_window(session, id, stream, params, have).await? {
             return Ok(published);
         }
@@ -751,7 +782,7 @@ impl<S: SyncStore> Server<S> {
             return self.provided_window(p, session, id, stream, params, have).await;
         }
         let missing = Incoming::StreamError { id, kind: ErrorKind::NotFound, message: format!("no stream {stream}") };
-        Ok((missing, Vec::new()))
+        Ok((missing, WindowHeld::default()))
     }
 
     /// Whether the window provider ranks `stream`: subscribing to it may wait for the app's backend.
@@ -769,7 +800,7 @@ impl<S: SyncStore> Server<S> {
         stream: &str,
         params: &BTreeMap<String, Value>,
         have: &Have,
-    ) -> Result<Option<(Incoming, Vec<u64>)>, CoreError> {
+    ) -> Result<Option<(Incoming, WindowHeld)>, CoreError> {
         let mut keys = Vec::with_capacity(3);
         if let Some(Value::Text(k)) = params.get("key") {
             keys.push(k.clone());
@@ -786,7 +817,9 @@ impl<S: SyncStore> Server<S> {
         let Some(w) = found else { return Ok(None) };
         let (listed_ids, next_cursor) = match window_page(&w.ids, w.version, params) {
             Ok(page) => page,
-            Err((kind, message)) => return Ok(Some((Incoming::StreamError { id, kind, message }, Vec::new()))),
+            Err((kind, message)) => {
+                return Ok(Some((Incoming::StreamError { id, kind, message }, WindowHeld::default())));
+            }
         };
         self.window_reply(session, id, w.space, w.version, listed_ids, next_cursor, have).await.map(Some)
     }
@@ -801,8 +834,8 @@ impl<S: SyncStore> Server<S> {
         stream: &str,
         params: &BTreeMap<String, Value>,
         have: &Have,
-    ) -> Result<(Incoming, Vec<u64>), CoreError> {
-        let refuse = |kind, message: String| Ok((Incoming::StreamError { id, kind, message }, Vec::new()));
+    ) -> Result<(Incoming, WindowHeld), CoreError> {
+        let refuse = |kind, message: String| Ok((Incoming::StreamError { id, kind, message }, WindowHeld::default()));
         let max = teisync_client::MAX_PAGE;
         let limit = match params.get(teisync_client::LIMIT_PARAM) {
             None => None,
@@ -853,8 +886,7 @@ impl<S: SyncStore> Server<S> {
         listed_ids: &[RecordKey],
         next_cursor: Vec<u8>,
         have: &Have,
-    ) -> Result<(Incoming, Vec<u64>), CoreError> {
-        let rows = self.store.records(session.tenant, space, listed_ids).await?;
+    ) -> Result<(Incoming, WindowHeld), CoreError> {
         // Records of restricted collections (design §6.3.2) are listed only to members who see them, cut to the
         // fields they see; the window grants nothing past that.
         let restricted =
@@ -868,72 +900,129 @@ impl<S: SyncStore> Server<S> {
         } else {
             None
         };
-        let mut records = Vec::with_capacity(rows.len());
-        let mut listed = Vec::with_capacity(rows.len());
-        let mut ids = Vec::with_capacity(rows.len());
-        for (key, row) in listed_ids.iter().zip(rows) {
-            let Some(row) = row else {
-                ids.push((key.coll, key.rec));
-                continue;
-            };
-            let cut = restricted(key);
-            let (fp, rec) = if cut.is_none() && !self.may_hold_sealed(&row.body) {
-                match crate::materialise::reread_record(&row.body).ok_or(CoreError::Corrupt(row.seq))? {
-                    // A state an earlier build stored as unknown, read again: devices hold (and fingerprint) the
-                    // record as this build reads it.
-                    (rec, true) => {
-                        let body = postcard::to_allocvec(&rec).map_err(|_| CoreError::Encode)?;
-                        (teisync_foundation::fingerprint(&body), rec)
+        // What each listed record is to the device: its fingerprint, and the record itself unless the device holds that
+        // version. Read a few MiB at a time, so only what is sent stays in memory.
+        let mut seen_as: HashMap<RecordKey, Option<(u64, Option<Record>)>> = HashMap::with_capacity(listed_ids.len());
+        // Refused, with the fingerprints of the records the device has.
+        let too_large = |held: Vec<u64>| {
+            let message = "this window's records are too large to send".to_owned();
+            let held = WindowHeld { space: Some(space), listed: held };
+            (Incoming::StreamError { id, kind: ErrorKind::TooLarge, message }, held)
+        };
+        let mut left: Vec<RecordKey> = listed_ids.to_vec();
+        left.sort_unstable();
+        left.dedup();
+        let mut sending = 0;
+        while !left.is_empty() {
+            let asked = std::mem::take(&mut left);
+            let slots = self.store.records_within(session.tenant, space, &asked, PAGE_BYTES).await?;
+            for (key, slot) in asked.iter().zip(slots) {
+                let row = match slot {
+                    RecordSlot::Read(row) => row,
+                    RecordSlot::Missing => {
+                        seen_as.insert(*key, None);
+                        continue;
                     }
-                    // Sent as it is stored.
-                    (rec, false) => (teisync_foundation::fingerprint(&row.body), rec),
-                }
-            } else {
-                let mut rec = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
-                self.open_records(session.tenant, space, std::slice::from_mut(&mut rec)).await?;
-                let seen = match cut {
-                    Some(c) => reader.and_then(|r| c.view(r, rec)),
-                    None => Some(rec),
+                    RecordSlot::Left => {
+                        left.push(*key);
+                        continue;
+                    }
                 };
-                let Some(seen) = seen else { continue };
-                let body = postcard::to_allocvec(&seen).map_err(|_| CoreError::Encode)?;
-                (teisync_foundation::fingerprint(&body), seen)
-            };
+                let cut = restricted(key);
+                let (fp, size, rec) = if cut.is_none() && !self.may_hold_sealed(&row.body) {
+                    match crate::materialise::reread_record(&row.body).ok_or(CoreError::Corrupt(row.seq))? {
+                        // A state an earlier build stored as unknown, read again: devices hold (and fingerprint) the
+                        // record as this build reads it.
+                        (rec, true) => {
+                            let body = postcard::to_allocvec(&rec).map_err(|_| CoreError::Encode)?;
+                            (teisync_foundation::fingerprint(&body), body.len(), rec)
+                        }
+                        // Sent as it is stored.
+                        (rec, false) => (teisync_foundation::fingerprint(&row.body), row.body.len(), rec),
+                    }
+                } else {
+                    let mut rec = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
+                    self.open_records(session.tenant, space, std::slice::from_mut(&mut rec)).await?;
+                    let seen = match cut {
+                        Some(c) => reader.and_then(|r| c.view(r, rec)),
+                        None => Some(rec),
+                    };
+                    let Some(seen) = seen else { continue };
+                    let body = postcard::to_allocvec(&seen).map_err(|_| CoreError::Encode)?;
+                    (teisync_foundation::fingerprint(&body), body.len(), seen)
+                };
+                // The device holds this exact version already: the window only names it.
+                let send = !have.holds(fp);
+                sending += if send { size } else { 0 };
+                seen_as.insert(*key, Some((fp, send.then_some(rec))));
+            }
+            // Stored, it is more than a frame carries already: it stops here rather than read on.
+            if sending > teisync_proto::MAX_FRAME_BYTES {
+                break;
+            }
+        }
+        let held = seen_as.values().flatten().filter(|(_, rec)| rec.is_none()).map(|(fp, _)| *fp).collect();
+        if sending > teisync_proto::MAX_FRAME_BYTES {
+            return Ok(too_large(held));
+        }
+        let mut records = Vec::new();
+        let mut listed = Vec::with_capacity(listed_ids.len());
+        let mut ids = Vec::with_capacity(listed_ids.len());
+        for key in listed_ids {
+            // One the reader may not see isn't named.
+            let Some(seen) = seen_as.get_mut(key) else { continue };
             ids.push((key.coll, key.rec));
-            listed.push(fp);
-            // The device holds this exact version already: the window only names it.
-            if !have.holds(fp) {
-                records.push(rec);
+            if let Some((fp, rec)) = seen {
+                listed.push(*fp);
+                records.extend(rec.take());
             }
         }
         let checksum = teisync_foundation::fingerprint_sum(listed.iter().copied());
-        Ok((Incoming::Window { id, space, list_version: version, ids, records, checksum, next_cursor }, listed))
+        let reply = Incoming::Window { id, space, list_version: version, ids, records, checksum, next_cursor };
+        if fitting(&reply, sending)?.is_some() {
+            return Ok(too_large(held));
+        }
+        Ok((reply, WindowHeld { space: Some(space), listed }))
     }
 
     /// The changes after `after`, one page. A partial page is followed by a `Poke` with the head, so the device
     /// pulls again.
     pub async fn pull(&self, session: &Session, space: SpaceId, after: Seq) -> Result<Vec<Incoming>, CoreError> {
         let info = self.readable_log(session, space).await?;
-        let limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
-        let page = match self.store.changes_after(session.tenant, space, after, limit).await {
-            // Behind the floor: the space's records instead, then the log after them (§6.5).
-            Err(StoreError::Pruned { .. }) if self.keeps_records(&info) => {
-                return self.snapshot(session.tenant, &info, None, SnapshotPos::START).await;
+        let mut limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
+        loop {
+            let page = match self.store.changes_after(session.tenant, space, after, limit).await {
+                // Behind the floor: the space's records instead, then the log after them (§6.5).
+                Err(StoreError::Pruned { .. }) if self.keeps_records(&info) => {
+                    return self.snapshot(session.tenant, &info, None, SnapshotPos::START).await;
+                }
+                r => r?,
+            };
+            let stored = page.changes.iter().map(StoredChange::size).sum();
+            let mut changes = page
+                .changes
+                .iter()
+                .map(|c| {
+                    Ok((c.seq, self.for_devices(decode_body(info.mode, &c.body).ok_or(CoreError::Corrupt(c.seq))?)))
+                })
+                .collect::<Result<Vec<_>, CoreError>>()?;
+            self.open_changes(session.tenant, space, &mut changes).await?;
+            let last = changes.last().map_or(after, |(s, _)| *s);
+            let reply = Incoming::Changes { space, after, changes };
+            // Larger in a frame than a device takes: read again as far as it takes them.
+            let rows = page.changes.len();
+            if rows > 1
+                && let Some(fit) = fitting(&reply, stored)?
+            {
+                limit.rows = shorter(rows, fit);
+                continue;
             }
-            r => r?,
-        };
-        let mut changes = page
-            .changes
-            .iter()
-            .map(|c| Ok((c.seq, self.for_devices(decode_body(info.mode, &c.body).ok_or(CoreError::Corrupt(c.seq))?))))
-            .collect::<Result<Vec<_>, CoreError>>()?;
-        self.open_changes(session.tenant, space, &mut changes).await?;
-        let last = changes.last().map_or(after, |(s, _)| *s);
-        let mut out = vec![Incoming::Changes { space, after, changes }];
-        if page.has_more || page.head > last {
-            out.push(Incoming::Poke { space, seq: page.head });
+            let mut out = vec![reply];
+            if page.has_more || page.head > last {
+                out.push(Incoming::Poke { space, seq: page.head });
+            }
+            return Ok(out);
         }
-        Ok(out)
     }
 
     /// A change as devices are sent it: without its ops on restricted collections (design §6.3.2), whose records

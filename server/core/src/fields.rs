@@ -28,7 +28,7 @@ use teisync_foundation::{
 };
 use teisync_merge::{ChangeSet, FieldState, Op, Record};
 use teisync_schema::{Collection, Schema, ServerEncrypt};
-use teisync_storage::{RecordKey, SpaceInfo, SpaceMode, SpaceWrite, SyncStore};
+use teisync_storage::{PAGE_BYTES, RecordKey, RecordSlot, SpaceInfo, SpaceMode, SpaceWrite, SyncStore};
 
 use crate::{CoreError, Server, Verdict, materialise};
 
@@ -644,14 +644,25 @@ impl<S: SyncStore> Server<S> {
         let mut wanted = subject_keys(schema, changes);
         wanted.sort_unstable();
         wanted.dedup();
-        let rows = if wanted.is_empty() { Vec::new() } else { self.store.records(tenant, space, &wanted).await? };
         let mut subjects = HashMap::new();
-        for (key, row) in wanted.into_iter().zip(rows) {
-            let (Some(row), Some(coll)) = (row, schema.by_id(key.coll)) else { continue };
-            // One that doesn't decode is the push's to report.
-            let Some(mut rec) = crate::materialise::stored_record(&row.body) else { continue };
-            if let Some(id) = stored_subject(coll, tenant, &mut rec) {
-                subjects.insert(key, id);
+        while !wanted.is_empty() {
+            let asked = std::mem::take(&mut wanted);
+            let slots = self.store.records_within(tenant, space, &asked, PAGE_BYTES).await?;
+            for (key, slot) in asked.into_iter().zip(slots) {
+                let row = match slot {
+                    RecordSlot::Read(row) => row,
+                    RecordSlot::Missing => continue,
+                    RecordSlot::Left => {
+                        wanted.push(key);
+                        continue;
+                    }
+                };
+                let Some(coll) = schema.by_id(key.coll) else { continue };
+                // One that doesn't decode is the push's to report.
+                let Some(mut rec) = crate::materialise::stored_record(&row.body) else { continue };
+                if let Some(id) = stored_subject(coll, tenant, &mut rec) {
+                    subjects.insert(key, id);
+                }
             }
         }
         let mut seal = Sealer { tenant, space, schema, fetched: &found, subjects, missing: BTreeSet::new() };

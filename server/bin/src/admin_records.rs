@@ -77,7 +77,8 @@ pub(crate) struct SearchIn {
     tenant: String,
     /// What to search for: records holding every word (the last one as a prefix unless `q` ends with a space).
     q: String,
-    /// The most hits (20 by default, at most 1000).
+    /// The most hits (20 by default, at most 1000). The best ones that hold 8 MiB of records come, so there may be fewer
+    /// though more match.
     limit: Option<u32>,
     /// Search on behalf of the account that signs in with this subject.
     subject: Option<String>,
@@ -90,7 +91,8 @@ pub(crate) struct SearchIn {
 /// `GET /v1/admin/spaces/{space}/search/{collection}`: the records of `collection` holding every word of `q` in its
 /// `fts` fields, as written or by its key (so Nepali and Hindi find Devanagari and romanised forms), best first, as
 /// the backend or (with `subject`) on behalf of an account, which then finds only what its access rules let through.
-/// Never a private space. Every search answered goes to the audit log (`records.search`), without its text.
+/// Never a private space. Every search answered goes to the audit log (`records.search`), without its text. The list
+/// may be shorter than `limit` though more records match: it stops at 8 MiB of records, best first.
 #[utoipa::path(
     get,
     path = "/v1/admin/spaces/{space}/search/{collection}",
@@ -165,7 +167,7 @@ struct SearchPageOut {
     collection: String,
     /// The space's head when it was searched: a record may be newer (its `seq` says so).
     as_of: u64,
-    /// The hits, best first.
+    /// The hits, best first: at most `limit`, and at most 8 MiB of records (the best always comes).
     hits: Vec<SearchHitOut>,
 }
 
