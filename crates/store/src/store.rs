@@ -16,7 +16,7 @@ use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::unknown::Place;
 use crate::write::Writer;
-use crate::{StoreError, StoreKey, cipher, engine, local, recent, series};
+use crate::{Contents, StoreError, StoreKey, cipher, engine, local, recent, series};
 
 type Listener = Box<dyn Fn(&ChangeTags) + Send>;
 
@@ -447,7 +447,7 @@ impl Store {
         space: SpaceId,
         changes: &[(Seq, ChangeSet)],
         quarantine: &[Quarantined],
-        indexed: Option<&BTreeMap<ChangeId, BTreeSet<u32>>>,
+        indexed: Option<&[BTreeSet<u32>]>,
     ) -> Result<ChangeTags, StoreError> {
         self.apply_with(space, changes, quarantine, (true, indexed))
     }
@@ -460,24 +460,27 @@ impl Store {
         space: SpaceId,
         changes: &[(Seq, ChangeSet)],
         quarantine: &[Quarantined],
-        (advance, indexed): (bool, Option<&BTreeMap<ChangeId, BTreeSet<u32>>>),
+        (advance, indexed): (bool, Option<&[BTreeSet<u32>]>),
     ) -> Result<ChangeTags, StoreError> {
         let wall = self.wall.now_ms();
         let tx = self.conn.transaction()?;
         let mut tags = ChangeTags::default();
         let recency = self.schema.collections.values().any(|c| c.load.recent().is_some());
-        for (seq, cs) in changes {
+        for (n, (seq, cs)) in changes.iter().enumerate() {
             // The server already checked drift; a far-ahead stamp just doesn't move our clock.
             let _ = self.clock.observe(cs.hlc, wall);
+            let contents = Contents::of(cs);
             match indexed {
-                Some(months) if recency => recent::note(&tx, &self.schema, space, *seq, cs, months.get(&cs.change_id))?,
-                None if !advance => recent::note_own(&tx, &self.schema, space, *seq, cs)?,
+                Some(months) if recency => {
+                    recent::note(&tx, &self.schema, space, *seq, &contents, months.get(n))?;
+                }
+                None if !advance => recent::note_own(&tx, &self.schema, space, *seq, &contents)?,
                 _ => {}
             }
             // Members' devices judge writes in a private space, by which change created each record.
             let creates = recent::creates(&tx, space, &cs.ops)?;
             tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance, wall)?);
-            recent::created(&tx, space, &creates, cs)?;
+            recent::created(&tx, space, &creates, &contents)?;
             tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
         }
         if advance && !changes.is_empty() {

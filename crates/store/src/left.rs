@@ -122,6 +122,7 @@ pub(crate) fn drop_left(
         "_ts_pin",
         "_ts_evicted",
         "_ts_bucketed",
+        "_ts_owed",
         "_ts_stash",
         "_ts_acked",
         "_ts_repush",

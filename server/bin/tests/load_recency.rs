@@ -542,6 +542,61 @@ async fn forged_create(same_id: bool) {
     assert_eq!(row.get("title"), Value::from("lakeside"));
 }
 
+/// A change is known by its contents: a create with the id, clock reading and device of the one that created the ride
+/// but another title is judged as an update, which its writer may not make. The ride stays away until an answer holds
+/// the change that created it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_create_its_writer_signed_again_is_left_out_of_an_answer() {
+    use teisync_client::{Envelope, StoreKeyring, open, seal};
+    use teisync_crypto::sealed::SealedChange;
+    use teisync_merge::Op;
+    let schema = create_only();
+    let server = common::start_with(&schema, &common::Options { sqlite: true, ..common::Options::default() }).await;
+    let names = ["ana", "bo", "cy"].map(common::subject);
+    let (mut clients, accounts, space) = private_space(&server, &schema, &names).await;
+    let cy = clients.pop().unwrap();
+    let fields = [("title", "lakeside".into()), ("started", Value::I64(now_ms() - 180 * DAY))];
+    let (old, made_by) = clients[1].write(space, |w| w.create("ride", fields)).unwrap();
+    eventually("cy lets go of bo's old ride", || cy.read(|s| s.is_evicted(space, "ride", old)).unwrap()).await;
+
+    drop(clients.pop());
+    let parsed = Arc::new(Schema::from_toml(&schema).unwrap());
+    let path = server.dir.join(format!("{}.db", names[1]));
+    let mut store = teisync::Store::open(path, parsed.clone(), Arc::new(teisync_foundation::SystemClock)).unwrap();
+    let ring = StoreKeyring::open(&mut store, accounts[1].clone()).unwrap();
+    let db = rusqlite::Connection::open(server.dir.join("data.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let (s, id) = (space.as_bytes().as_slice(), made_by.unwrap());
+    let real: Vec<u8> = db
+        .query_row(
+            "SELECT body FROM changes WHERE space_id = ?1 AND change_id = ?2",
+            rusqlite::params![s, id.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let serve = |body: &[u8]| {
+        let n = db
+            .execute(
+                "UPDATE changes SET body = ?1 WHERE space_id = ?2 AND change_id = ?3",
+                rusqlite::params![body, s, id.as_bytes().as_slice()],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    };
+    let sealed: SealedChange = postcard::from_bytes(&real).unwrap();
+    let mut again = open(space, &Envelope::Sealed(sealed), &ring, &[1, 2]).unwrap();
+    let Some(Op::Create { fields, .. }) = again.ops.first_mut() else { panic!("a create") };
+    fields.iter_mut().find(|(t, _)| t.0 == 1).unwrap().1 = Value::from("another");
+    let Envelope::Sealed(again) = seal(again, &ring, &parsed).unwrap() else { panic!("sealed") };
+    serve(&postcard::to_allocvec(&again).unwrap());
+    assert!(cy.open_record(space, "ride", old).await.is_err(), "the answer lacks its create");
+    assert!(cy.read(|s| s.is_evicted(space, "ride", old)).unwrap());
+
+    serve(&real);
+    let row = cy.open_record(space, "ride", old).await.unwrap().unwrap();
+    assert_eq!(row.get("title"), Value::from("lakeside"));
+}
+
 /// The backend removes a member while the only admin is away, so nothing may be sealed and there is no current key:
 /// the old rides, sealed under a later epoch than the first, open with the keys the device holds.
 async fn an_old_ride_opens_while_a_removal_waits(under_a_parent: bool) {

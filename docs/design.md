@@ -673,28 +673,32 @@ since the server opens old values by it.
     epoch it holds a key of (at most 100 buckets a request, the lowest `snapshot_seq` of the requests counting), opens
     the changes as it opens the log's (one that doesn't open is left out, as the log holds it in quarantine until it
     opens and then applies it to the record back here), and merges each record's ops, its series' chunks and deletes
-    from scratch; an answer without the record's create, or with fewer of its own changes (not its series' chunks,
-    which a series delete drops) than this device applied naming its month (counted per record as each change
-    applies, in the same transaction, once per change), leaves it evicted and not due, to be opened again later
-    (still due when a change heard since is newer than the answer), and the `snapshot_seq` rule below holds as for
-    readable spaces. A record back keeps the count of what its answer held. An evicted record counts as held when a
-    member judges a change's write rules, except by the change that created it: its marker keeps that change's id and
-    stamp (clock reading and device, which signed both; no other device can sign as it), as this device applied it,
-    and only a `Create` of that change is judged as a create, in an answer as in a log read again after a server
-    restore. Any other `Create` writes over the record: an update, also one with only the same stamp or only the same
-    id. The seq the server gives a change says nothing here. Every record held in a private space keeps the change
-    that created it and is judged the same way, whether its collection loads by recency or not; for one held from
-    before devices kept it, or from a snapshot, every `Create` is an update. A server restore resets the counts (the
-    restored log may hold fewer) and keeps what was kept for evicted records, as a device keeps what it applied to
-    the records it holds. The server never prunes a private space's log (§6.5), so a record's changes stay; and at
-    start and every hour it indexes the changes a node took without indexing them (a node without this build in a
-    rolling deploy, or devices updated before the servers), reading only what each space's log gained since (§8.2): a
-    record whose answer was short comes back once opened after. A record goes only once every change this device applied
-    to it since its create named its month (`_ts_bucketed`): one written by a device whose schema didn't load the
-    collection by recency yet, or one without a UUIDv7 id, stays whole. A change without its month for a record already
-    evicted is kept on the device (`_ts_stash`) and merged in when the record is back, which then stays whole. A private
-    space's snapshot never stores a record as evicted nor drops a marker. A new device still reads the whole log once.
-    Upgrading servers before the apps avoids short answers until the back-fill runs.
+    from scratch. The device keeps which changes it applied to the record that named its month (`_ts_owed`, noted as
+    each applies, in the same transaction; not those that only hold its series' chunks, which a series delete drops)
+    and which one created it: an answer without one of them leaves the record evicted and not due, to be opened again
+    later (still due when a change heard since is newer than the answer), and the `snapshot_seq` rule below holds as
+    for readable spaces. More changes, or as many others, don't make up for a missing one. A change is known by a
+    digest of its contents (SHA-256 of the encoded change set, which its device signed) in all of this, never by its
+    id, stamp or seq: those don't say what it holds. So a change kept on the device replaces only itself in an answer.
+    An evicted record counts as held when a member judges a change's write rules, except by the change that created
+    it: its marker keeps that change's digest, and only a `Create` of that change is judged as a create, in an answer
+    as in a log read again after a server restore. Any other `Create` writes over the record: an update. Every record
+    held in a private space keeps the change that created it and is judged the same way, whether its collection loads
+    by recency or not; for one held from before devices kept it, or from a snapshot, every `Create` is an update.
+    Changes are judged a run at a time, in log order (a page of the log, an answer, or a space's quarantined changes
+    that open together): a `Create` of a record that an earlier change of the run creates is an update. After a server
+    restore an answer may lack what the restored log does: each change is asked for again once the log read again
+    brings it, except the one that created the record, which always is. What was kept for evicted records stays, as a
+    device keeps what it applied to the records it holds. The server never prunes a private space's log (§6.5), so a
+    record's changes stay; and at start and every hour it indexes the changes a node took without indexing them (a
+    node without this build in a rolling deploy, or devices updated before the servers), reading only what each
+    space's log gained since (§8.2): a record whose answer was short comes back once opened after. A record goes only
+    once every change this device applied to it since its create named its month (`_ts_bucketed`): one written by a
+    device whose schema didn't load the collection by recency yet, or one without a UUIDv7 id, stays whole. A change
+    without its month for a record already evicted is kept on the device (`_ts_stash`) and merged in when the record
+    is back, which then stays whole. A private space's snapshot never stores a record as evicted nor drops a marker. A
+    new device still reads the whole log once. Upgrading servers before the apps avoids short answers until the
+    back-fill runs.
   - **What the server learns** from the months index, listed in the privacy manifest as the collection's `exposed:
     blinded_created_month`. Within an epoch it can group the changes that touch records made in the same month, and
     count them. A bucket doesn't say which month it is, and without the epoch's key nobody can compute it. But **the

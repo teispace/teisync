@@ -12,7 +12,7 @@ use teisync_foundation::{
 };
 use teisync_merge::{ChangeSet, DeletePolicy, MergeKind, Op, Record, SeriesChunk};
 use teisync_schema::Schema;
-use teisync_store::{SeriesRange, Store};
+use teisync_store::{Contents, SeriesRange, Store};
 
 const SCHEMA: &str = r#"
 version = 1
@@ -164,8 +164,8 @@ fn five_years_in(schema: &str, mode: SpaceMode) -> (Store, SpaceId, Vec<i64>, Ve
 }
 
 /// The months index each of `changes` carries when sealed by a device with this store's schema.
-fn indexed(s: &Store, changes: &[(Seq, ChangeSet)]) -> BTreeMap<ChangeId, BTreeSet<u32>> {
-    changes.iter().map(|(_, c)| (c.change_id, teisync_store::recent_months(s.schema(), &c.ops))).collect()
+fn indexed(s: &Store, changes: &[(Seq, ChangeSet)]) -> Vec<BTreeSet<u32>> {
+    changes.iter().map(|(_, c)| teisync_store::recent_months(s.schema(), &c.ops)).collect()
 }
 
 /// The changes of `log` a server hands back for `months` (by their months index): those touching a record made in
@@ -560,14 +560,15 @@ fn a_private_space_evicts_only_what_its_server_can_hand_back_and_keeps_changes_w
     let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
     let mut server = Server::default();
     let mut log: Vec<(Seq, ChangeSet)> = Vec::new();
-    let mut sent: BTreeMap<ChangeId, BTreeSet<u32>> = BTreeMap::new();
+    let mut sent: BTreeSet<ChangeId> = BTreeSet::new();
     // Applies changes as the engine does: `with_months` says whether they carried a months index.
     let mut take =
         |s: &mut Store, changes: Vec<(Seq, ChangeSet)>, with_months: bool, log: &mut Vec<(Seq, ChangeSet)>| {
+            let months = if with_months { indexed(s, &changes) } else { Vec::new() };
             if with_months {
-                sent.extend(indexed(s, &changes));
+                sent.extend(changes.iter().map(|(_, c)| c.change_id));
             }
-            s.apply_remote_months(space, &changes, &[], &sent).unwrap();
+            s.apply_remote_months(space, &changes, &[], &months).unwrap();
             log.extend(changes);
         };
     let (old, unmarked, derived) =
@@ -607,7 +608,7 @@ fn a_private_space_evicts_only_what_its_server_can_hand_back_and_keeps_changes_w
     let month = old.created_month().unwrap();
     let answer: Vec<(Seq, ChangeSet)> = log
         .iter()
-        .filter(|(_, c)| sent.contains_key(&c.change_id) && c.created_months().contains(&month))
+        .filter(|(_, c)| sent.contains(&c.change_id) && c.created_months().contains(&month))
         .cloned()
         .collect();
     assert_eq!(answer.len(), 4, "its create, its chunk and two likes; the derived ride has no month");
@@ -653,7 +654,7 @@ fn a_series_delete_kept_while_a_private_record_was_away_still_deletes_its_track(
     assert!(s.is_evicted(space, "ride", old).unwrap());
     // An older device (no months index) deletes the track while the ride is away: kept here, and applied in order.
     let gone = vec![server.change(space, start, vec![Op::DeleteSeries { coll: TRACK, parent: old }])];
-    s.apply_remote_months(space, &gone, &[], &BTreeMap::new()).unwrap();
+    s.apply_remote_months(space, &gone, &[], &[]).unwrap();
     let head = Seq(server.seq);
     s.fetched_changes(space, head, &made, &[(RIDE, old)], true).unwrap();
     assert!(title(&s, space, old).is_some());
@@ -729,12 +730,16 @@ fn a_change_kept_for_an_evicted_private_record_outlives_a_server_restore() {
         start + 1,
         vec![Op::Set { coll: RIDE, rec: ride_id, tag: FieldTag(1), value: Value::from("renamed") }],
     )];
-    s.apply_remote_months(space, &rename, &[], &BTreeMap::new()).unwrap();
+    s.apply_remote_months(space, &rename, &[], &[]).unwrap();
     // The server is restored from a backup: what this device applied stays, as for the records it holds.
     s.note_backend_epoch([1; 16]).unwrap();
     s.note_backend_epoch([2; 16]).unwrap();
     s.fetched_changes(space, Seq(server.seq), &made, &[(RIDE, ride_id)], true).unwrap();
     assert_eq!(title(&s, space, ride_id), Some(Value::from("renamed")));
+}
+
+fn was_there(s: &Store, space: SpaceId, coll: CollectionId, rec: RecordId, cs: &ChangeSet, made: bool) -> bool {
+    s.was_there(space, coll, rec, &Contents::of(cs), made).unwrap()
 }
 
 /// `id` with its version bits cleared: one in 64 derived ids happens to read as a UUIDv7.
@@ -784,7 +789,7 @@ fn a_private_record_fetched_ahead_of_the_log_and_a_held_change_opening_late_coun
         body: Vec::new(),
     };
     s.apply_remote_quarantining(space, &[], &[held]).unwrap();
-    s.apply_remote_months(space, &rename, &[], &BTreeMap::new()).unwrap();
+    s.apply_remote_months(space, &rename, &[], &[]).unwrap();
     assert_eq!(title(&s, space, ride_id), Some(Value::from("renamed")));
     wall.0.store(start + 400 * DAY, Ordering::Relaxed);
     s.evict_old().unwrap();
@@ -843,7 +848,7 @@ fn a_held_change_that_opens_in_a_fetch_first_counts_once() {
     let (seq, cs) = like[0].clone();
     let held =
         teisync_store::Quarantined { space, seq, change_id: cs.change_id, reason: "not yet".into(), body: Vec::new() };
-    s.apply_remote_months(space, &[], &[held], &BTreeMap::new()).unwrap();
+    s.apply_remote_months(space, &[], &[held], &[]).unwrap();
     // The updated app opens the ride before the held change is tried again: it opens in the answer.
     let answer: Vec<(Seq, ChangeSet)> = made.iter().chain(&like).cloned().collect();
     s.fetched_changes(space, seq, &answer, &[(RIDE, ride_id)], true).unwrap();
@@ -879,7 +884,7 @@ fn an_evicted_record_remembers_the_change_that_created_it() {
     let same_id = ChangeSet { device_id: DeviceId::from_bytes([8; 16]), ..first.clone() };
     // Its author signs one with its id, to write over what came since.
     let later = ChangeSet { hlc: Hlc::new(start + 1, 0), ..first.clone() };
-    let there = |s: &Store, cs: &ChangeSet| s.was_there(space, RIDE, ride_id, cs, false).unwrap();
+    let there = |s: &Store, cs: &ChangeSet| was_there(s, space, RIDE, ride_id, cs, false);
     assert!(!there(&s, &first), "nothing here yet");
     take_private(&mut s, space, &made);
     let check = |s: &Store, when: &str| {
@@ -932,18 +937,18 @@ fn every_private_record_remembers_the_change_that_created_it() {
     let all = [track, both.clone(), single.clone(), over.clone(), edit];
     take_private(&mut s, space, &all);
     let check = |s: &Store| {
-        let there = |coll, rec, cs| s.was_there(space, coll, rec, cs, false).unwrap();
+        let there = |coll, rec, cs| was_there(s, space, coll, rec, cs, false);
         for (coll, rec, by) in [(RIDE, ride_id, &both.1), (note, with_ride, &both.1), (note, alone, &single.1)] {
             assert!(!there(coll, rec, by));
             // Also when another's `Create` of it came just before, in the same run.
-            assert!(!s.was_there(space, coll, rec, by, true).unwrap());
+            assert!(!was_there(s, space, coll, rec, by, true));
             assert!(there(coll, rec, &over.1));
             let same_stamp = ChangeSet { change_id: ChangeId::new_random(), ..by.clone() };
-            assert!(s.was_there(space, coll, rec, &same_stamp, false).unwrap());
+            assert!(was_there(s, space, coll, rec, &same_stamp, false));
         }
         let new = RecordId::new_v7(start);
         assert!(!there(note, new, &over.1));
-        assert!(s.was_there(space, note, new, &over.1, true).unwrap(), "made earlier in the run");
+        assert!(was_there(s, space, note, new, &over.1, true), "made earlier in the run");
     };
     check(&s);
     // A restored server's log is read again from the start.
@@ -966,13 +971,13 @@ fn a_record_that_came_before_its_space_was_listed_remembers_the_change_that_crea
     let note = RecordId::new_v7(start);
     let made = server.change(joined, start, vec![Op::Create { coll: CollectionId(3), rec: note, fields: vec![] }]);
     take_private(&mut s, joined, std::slice::from_ref(&made));
-    assert!(!s.was_there(joined, CollectionId(3), note, &made.1, false).unwrap());
+    assert!(!was_there(&s, joined, CollectionId(3), note, &made.1, false));
     let own = RecordId::new_v7(start + 1);
     s.write(joined, |w| w.create_with_id("note", own, [("at", Value::I64(1))])).unwrap();
     let cs = s.pending(joined, 10).unwrap().pop().unwrap();
     s.ack(cs.change_id, Seq(2)).unwrap();
-    assert!(!s.was_there(joined, CollectionId(3), own, &cs, false).unwrap());
-    assert!(s.was_there(joined, CollectionId(3), own, &made.1, false).unwrap());
+    assert!(!was_there(&s, joined, CollectionId(3), own, &cs, false));
+    assert!(was_there(&s, joined, CollectionId(3), own, &made.1, false));
 }
 
 /// After a restore a snapshot that lacks this device's record comes before the server takes its create again: the
@@ -988,10 +993,10 @@ fn a_record_whose_create_goes_again_after_a_restore_remembers_it() {
     s.ack(cs.change_id, Seq(1)).unwrap();
     s.note_backend_epoch([2; 16]).unwrap();
     s.apply_snapshot(space, Seq(0), true, b"", b"end", &[], false).unwrap();
-    assert!(!s.was_there(space, note, id, &cs, false).unwrap());
+    assert!(!was_there(&s, space, note, id, &cs, false));
     s.ack(cs.change_id, Seq(1)).unwrap();
     assert_eq!(s.repush_count().unwrap(), 0);
-    assert!(!s.was_there(space, note, id, &cs, false).unwrap());
+    assert!(!was_there(&s, space, note, id, &cs, false));
 }
 
 /// An answer that gives one change at two seqs, in the place of one it leaves out, is short all the same.
@@ -1012,4 +1017,161 @@ fn a_change_an_answer_gives_twice_counts_once() {
     assert!(s.is_evicted(space, "ride", id).unwrap(), "the edit is missing");
     s.fetched_changes(space, Seq(2), &made, &[(RIDE, id)], true).unwrap();
     assert_eq!(s.get(space, "ride", id).unwrap().unwrap().get("title"), Value::from("edited"));
+}
+
+/// A record's create is known by all its device signed: one with the same id, clock reading and device but other
+/// contents isn't it, whether the record is held, evicted or back.
+#[test]
+fn a_create_signed_again_with_other_contents_isnt_the_records_create() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let made = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    let first = made[0].1.clone();
+    let others = [
+        ChangeSet { ops: vec![ride(id, "another", start)], ..first.clone() },
+        ChangeSet { ops: vec![first.ops[0].clone(), chunk(id, start, 5)], ..first.clone() },
+        ChangeSet { device_seq: DeviceSeq(99), ..first.clone() },
+    ];
+    take_private(&mut s, space, &made);
+    let check = |s: &Store, when: &str| {
+        assert!(!was_there(s, space, RIDE, id, &first, false), "{when}: its create");
+        for (i, other) in others.iter().enumerate() {
+            assert!(was_there(s, space, RIDE, id, other, false), "{when}: {i} isn't its create");
+        }
+    };
+    check(&s, "held");
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", id).unwrap());
+    check(&s, "evicted");
+    s.fetched_changes(space, Seq(1), &made, &[(RIDE, id)], true).unwrap();
+    assert!(!s.is_evicted(space, "ride", id).unwrap());
+    check(&s, "back");
+}
+
+/// A change kept for an evicted record stands for the same change of an answer only: one that shares its id (another
+/// device's, or the same device's with other contents) doesn't take the place of the record's create.
+#[test]
+fn a_change_kept_for_an_evicted_record_replaces_only_itself_in_an_answer() {
+    let start = 1_600_000_000_000;
+    for device in [8, 9] {
+        let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+        let mut server = Server::default();
+        let id = RecordId::new_v7(start);
+        let made = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+        take_private(&mut s, space, &made);
+        wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        // The next run prunes the applied ids; then a change with the create's id comes, naming no month.
+        let other = server.change(space, start, vec![ride(RecordId::new_v7(start), "other", start)]);
+        take_private(&mut s, space, &[other]);
+        let title = Op::Set { coll: RIDE, rec: id, tag: FieldTag(1), value: Value::from("renamed") };
+        let (seq, cs) = server.change(space, start + 1, vec![title]);
+        let device_id = DeviceId::from_bytes([device; 16]);
+        let kept = vec![(seq, ChangeSet { change_id: made[0].1.change_id, device_id, ..cs })];
+        s.apply_remote_months(space, &kept, &[], &[]).unwrap();
+        // The answer holds the kept change too: it merges once.
+        let answer = vec![made[0].clone(), kept[0].clone()];
+        for answer in [&answer, &made] {
+            s.fetched_changes(space, seq, answer, &[(RIDE, id)], true).unwrap();
+            assert!(!s.is_evicted(space, "ride", id).unwrap(), "device {device}: its create is in the answer");
+            assert_eq!(title_of(&s, space, id), "renamed");
+        }
+    }
+}
+
+fn title_of(s: &Store, space: SpaceId, id: RecordId) -> String {
+    match title(s, space, id) {
+        Some(Value::Text(t)) => t,
+        t => panic!("{t:?}"),
+    }
+}
+
+/// An answer is whole when it holds each change this device applied to the record, not as many: neither another
+/// change with the missing one's id nor one with an id of its own stands in for it.
+#[test]
+fn another_change_doesnt_stand_in_for_one_an_answer_misses() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let set = |v: &str| Op::Set { coll: RIDE, rec: id, tag: FieldTag(1), value: Value::from(v) };
+    let made = vec![
+        server.change(space, start, vec![ride(id, "ride", start)]),
+        server.change(space, start + 1, vec![set("edited")]),
+    ];
+    take_private(&mut s, space, &made);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    let edit = &made[1].1;
+    let other_device = ChangeSet { device_id: DeviceId::from_bytes([8; 16]), ops: vec![set("ride")], ..edit.clone() };
+    let other_id = ChangeSet { change_id: ChangeId::new_random(), ..other_device.clone() };
+    let other_contents = ChangeSet { ops: vec![set("ride")], ..edit.clone() };
+    for (what, other) in [("device", other_device), ("id", other_id), ("contents", other_contents)] {
+        let short = vec![made[0].clone(), (Seq(2), other)];
+        s.fetched_changes(space, Seq(2), &short, &[(RIDE, id)], true).unwrap();
+        assert!(s.is_evicted(space, "ride", id).unwrap(), "the edit is missing, another {what} is there");
+    }
+    s.fetched_changes(space, Seq(2), &made, &[(RIDE, id)], true).unwrap();
+    assert_eq!(title_of(&s, space, id), "edited");
+}
+
+/// After a server restore an answer may lack what the restored log does; once the log read again brings a change, the
+/// server owes it as before.
+#[test]
+fn a_change_a_restored_log_brings_again_is_asked_for_again() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let set = |v: &str| Op::Set { coll: RIDE, rec: id, tag: FieldTag(1), value: Value::from(v) };
+    let made = vec![
+        server.change(space, start, vec![ride(id, "ride", start)]),
+        server.change(space, start + 1, vec![set("edited")]),
+        server.change(space, start + 2, vec![set("lost")]),
+    ];
+    take_private(&mut s, space, &made);
+    let away = |s: &mut Store, days: u64| {
+        wall.0.store(start + days * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        assert!(s.is_evicted(space, "ride", id).unwrap());
+    };
+    away(&mut s, 100);
+    // Restored from a backup without the last change; its log isn't read again yet.
+    s.note_backend_epoch([2; 16]).unwrap();
+    s.fetched_changes(space, Seq(2), &made[..1], &[(RIDE, id)], true).unwrap();
+    assert_eq!(title_of(&s, space, id), "ride", "nothing else is asked for");
+    take_private(&mut s, space, &made[..2]);
+    away(&mut s, 200);
+    s.fetched_changes(space, Seq(2), &made[..1], &[(RIDE, id)], true).unwrap();
+    assert!(s.is_evicted(space, "ride", id).unwrap(), "the log brought the edit");
+    s.fetched_changes(space, Seq(2), &made[..2], &[(RIDE, id)], true).unwrap();
+    assert_eq!(title_of(&s, space, id), "edited", "the lost one isn't asked for");
+}
+
+/// A create that wrote over a record while it was away is one of its changes like any other: an answer without it is
+/// short.
+#[test]
+fn a_create_over_an_evicted_record_is_asked_for() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let made = vec![
+        server.change(space, start, vec![ride(id, "ride", start)]),
+        server.change(space, start + 1, vec![ride(id, "over it", start)]),
+    ];
+    take_private(&mut s, space, &made[..1]);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    take_private(&mut s, space, &made[1..]);
+    for short in [&made[..1], &made[1..]] {
+        s.fetched_changes(space, Seq(2), short, &[(RIDE, id)], true).unwrap();
+        assert!(s.is_evicted(space, "ride", id).unwrap(), "one of its creates is missing");
+    }
+    s.fetched_changes(space, Seq(2), &made, &[(RIDE, id)], true).unwrap();
+    assert_eq!(title_of(&s, space, id), "over it");
 }

@@ -18,7 +18,7 @@ use teisync_merge::{ChangeSet, Op, SeriesIndex};
 use teisync_proto::ProtoError;
 use teisync_proto::pb::{self, change_envelope::Body};
 use teisync_schema::{KindRules, Schema};
-use teisync_store::{Store, StoreError};
+use teisync_store::{Contents, Store, StoreError};
 
 /// A change set as it travels.
 #[derive(Clone, PartialEq, Debug)]
@@ -462,11 +462,11 @@ impl Writers for KindRules<'_> {
 
 /// What says whether a record was there before that change came ([`Store::was_there`]); the last argument: whether a
 /// change opened earlier in the run created it.
-type WasThere<'a> = &'a dyn Fn(CollectionId, RecordId, &ChangeSet, bool) -> bool;
+type WasThere<'a> = &'a dyn Fn(CollectionId, RecordId, &Contents<'_>, bool) -> bool;
 
 /// A space kind's rules over the records that were there before each change (`there`: those the device has applied,
 /// unless this change created them), and those the changes opened so far in a run create: a
-/// `Create` of one writes over it, an update (design §14.1 Rules).
+/// `Create` of one writes over it, an update (design §14.1 Rules). One of these judges a whole run, in log order.
 pub struct HeldRules<'a> {
     rules: KindRules<'a>,
     there: WasThere<'a>,
@@ -495,8 +495,8 @@ impl Writers for HeldRules<'_> {
         self.rules.writes(role)
     }
     fn permits_all(&self, role: u16, cs: &ChangeSet) -> bool {
-        let made = self.made();
-        let there = |c, r| (self.there)(c, r, cs, made.contains(&(c, r)));
+        let (made, by) = (self.made(), Contents::of(cs));
+        let there = |c, r| (self.there)(c, r, &by, made.contains(&(c, r)));
         self.rules.permits_all(role, &cs.ops, &there).is_ok()
     }
     fn per_op(&self) -> bool {

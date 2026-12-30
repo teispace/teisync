@@ -10,7 +10,7 @@ use teisync_schema::DEFAULT_WRITE_ROLES;
 use crate::left::{drop_left, pending_in};
 use crate::sql::Cached;
 use crate::store::{meta, set_meta};
-use crate::{ChangeTags, Store, StoreError};
+use crate::{ChangeTags, Contents, Store, StoreError};
 
 impl Store {
     /// Replaces the account and its spaces with what the server granted at the handshake (the account's whole list,
@@ -141,7 +141,8 @@ impl Store {
             return Ok(None);
         }
         let role = role.unwrap_or_else(|| u16::try_from(listed).unwrap_or(u16::MAX));
-        let held = |coll, rec| self.was_there(space, coll, rec, cs, made.contains(&(coll, rec))).unwrap_or(true);
+        let by = Contents::of(cs);
+        let held = |coll, rec| self.was_there(space, coll, rec, &by, made.contains(&(coll, rec))).unwrap_or(true);
         let refused = self.schema.kind_rules(Some(&kind)).permits_all(role, &cs.ops, &held).err();
         if refused.is_none() {
             made.extend(cs.ops.iter().filter_map(|op| match op {
@@ -168,22 +169,22 @@ impl Store {
         Ok(row.is_some())
     }
 
-    /// Whether record `rec` of `coll` was in `space` before `cs` came, as far as this device knows: it holds the
-    /// record ([`Store::holds_synced`]) and can't tell that `cs` created it, or doesn't hold it and `made` says that
-    /// a change before `cs` in the same run creates it. The change that created it is judged as a create each time it
-    /// is met (design §6.3): this device's own back from the server, in the log read again after a server restore, in
-    /// the answer that brings an evicted record back. It is known by its id and its stamp (clock reading and device),
-    /// which its device signed. Neither will do alone: its author can sign another change with that stamp, or one
-    /// with that id and a later stamp, and any member can sign one with that id.
+    /// Whether record `rec` of `coll` was in `space` before change `by` came, as far as this device knows: it holds
+    /// the record ([`Store::holds_synced`]) and can't tell that `by` created it, or doesn't hold it and `made` says
+    /// that a change before `by` in the same run creates it. The change that created it is judged as a create each
+    /// time it is met (design §6.3): this device's own back from the server, in the log read again after a server
+    /// restore, in the answer that brings an evicted record back. It is known by its whole contents, which its device
+    /// signed, not by its id and stamp. For a record kept without them (from before, or from a snapshot), every
+    /// `Create` is an update.
     pub fn was_there(
         &self,
         space: SpaceId,
         coll: CollectionId,
         rec: RecordId,
-        cs: &ChangeSet,
+        by: &Contents<'_>,
         made: bool,
     ) -> Result<bool, StoreError> {
-        crate::recent::was_there(&self.conn, space, coll, rec, cs, made)
+        crate::recent::was_there(&self.conn, space, coll, rec, by, made)
     }
 
     /// The member roles that may write `space`: its kind's `write_roles` in the schema (design §7.3), by the kind
