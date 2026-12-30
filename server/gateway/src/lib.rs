@@ -1569,6 +1569,13 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return conn.send(vec![Incoming::StreamError { id: *id, kind: ErrorKind::Quota, message }]).await;
         }
         let Outgoing::Subscribe { id, stream, params, have, have_filter, positions } = msg else { return true };
+        let other = |s: &String, p: &BTreeMap<String, Value>| (s, p) != (&stream, &params);
+        if subs.rules.0.get(&id).is_some_and(|live| other(&live.stream, &live.params))
+            || subs.windows.0.get(&id).is_some_and(|(s, p, ..)| other(s, p))
+        {
+            // The id stands for something else from now on.
+            subs.forget(id);
+        }
         {
             let before = subs.rules.0.get(&id).map(|live| live.positions.clone()).unwrap_or_default();
             let mut pages = RulePages::new(conn, self.server.reads(), reads_as(session), false, before);

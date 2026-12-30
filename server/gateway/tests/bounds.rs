@@ -1082,6 +1082,43 @@ async fn a_subscription_that_ends_leaves_no_read_to_try_again() {
     }
 }
 
+/// An id asked for another stream or parameters stands for those from then on, live updates and tries again included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_id_stands_for_what_it_was_last_asked_for() {
+    let f = fixture_of("team", Bounds::default(), teisync_server_core::Config::default()).await;
+    let member = Member { account: account_id(f.tenant, ISS, "rider-1"), role: ROLE_ADMIN, state: MemberState::Active };
+    let second = SpaceId::new_v7(2);
+    let ns = NewSpace {
+        account: None,
+        capped: false,
+        id: second,
+        kind: "team".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members: vec![member],
+    };
+    f.gw.server.store().create_space(f.tenant, ns).await.unwrap();
+    let (mut ws, mut codec) = raw(&f).await;
+    let one = BTreeMap::from([("space".to_owned(), teisync::Value::from(f.space.to_string()))]);
+    for (params, spaces) in [(one, 1), (BTreeMap::new(), 2)] {
+        let (stream, have, have_filter, positions) = ("all".into(), Vec::new(), Vec::new(), Vec::new());
+        send(&mut ws, &mut codec, Outgoing::Subscribe { id: 1, stream, params, have, have_filter, positions }).await;
+        loop {
+            if let Incoming::StreamStatus { buckets, .. } = next(&mut ws, &mut codec).await.unwrap() {
+                assert_eq!(buckets.len(), spaces);
+                break;
+            }
+        }
+    }
+    let op = Op::Create { coll: CollectionId(1), rec: RecordId::new_v7(1), fields: vec![] };
+    let pushed = f.gw.server.write_as_server(f.tenant, second, vec![op]).await.unwrap();
+    f.gw.publish(f.tenant, pushed).await;
+    while !matches!(next(&mut ws, &mut codec).await.unwrap(), Incoming::Rows { space, records, .. }
+        if space == second && records.len() == 1)
+    {}
+}
+
 /// An ask of many buckets that runs out of memory again and again goes on after the pages it sent each time: no row
 /// comes twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
