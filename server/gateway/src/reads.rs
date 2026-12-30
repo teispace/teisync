@@ -22,7 +22,7 @@ use teisync_server_core::{
 use teisync_telemetry::metrics;
 
 use crate::lifecycle::SendBy;
-use crate::{Conn, Peer};
+use crate::{Conn, Ended, Peer};
 
 /// Counts what reads hold and wait for in the process's metrics.
 #[derive(Debug)]
@@ -205,8 +205,8 @@ pub(crate) struct RulePages<'a> {
     pub(crate) sent: Vec<SentTo>,
     /// Whether the last page says that more of its bucket follow.
     pub(crate) more: bool,
-    /// The device is gone, or too slow: the connection ends.
-    pub(crate) gone: bool,
+    /// Why the connection ends, if it does.
+    pub(crate) ended: Option<Ended>,
 }
 
 impl<'a> RulePages<'a> {
@@ -217,7 +217,15 @@ impl<'a> RulePages<'a> {
         news_only: bool,
         before: Vec<(SpaceId, BucketId, BucketPos)>,
     ) -> Self {
-        Self { conn, reads, by, news_only, before, room: None, sent: Vec::new(), more: false, gone: false }
+        Self { conn, reads, by, news_only, before, room: None, sent: Vec::new(), more: false, ended: None }
+    }
+}
+
+impl RulePages<'_> {
+    /// Ends the read with its connection.
+    fn ends(&mut self, why: Ended) -> CoreError {
+        self.ended = Some(why);
+        CoreError::Refused(ErrorKind::Retry, "the connection ends".into())
     }
 }
 
@@ -225,7 +233,10 @@ impl PageSink for RulePages<'_> {
     async fn room(&mut self, bytes: u64) -> Result<(), CoreError> {
         // The room of a page that wasn't sent goes back first: a read holds none while it waits.
         self.room = None;
-        self.room = Some(self.reads.reserve(self.by, bytes).await?);
+        match self.conn.room(self.reads, self.by, bytes).await {
+            Ok(room) => self.room = Some(room?),
+            Err(ended) => return Err(self.ends(ended)),
+        }
         Ok(())
     }
 
@@ -244,8 +255,7 @@ impl PageSink for RulePages<'_> {
         };
         self.more = more;
         if (news || !self.news_only) && !self.conn.send_held(vec![page], self.room.take()).await {
-            self.gone = true;
-            return Err(CoreError::Refused(ErrorKind::Retry, "the device is gone".into()));
+            return Err(self.ends(Ended::Gone));
         }
         let go = if reset { GoOn::Answer } else { go };
         match self.sent.iter_mut().find(|had| of(&had.at)) {

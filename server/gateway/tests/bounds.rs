@@ -466,6 +466,81 @@ async fn a_catch_up_that_waits_ends_when_the_server_shuts_down() {
     assert!(matches!(next, Some(Incoming::Error { kind: ErrorKind::Retry, .. })), "{next:?}");
 }
 
+/// An ask of all notes on a connection that caught up, made with its account's memory all taken by the room returned.
+async fn stream_waiting(f: &Fixture, device: DeviceId) -> (Raw, ClientCodec, teisync_server_core::ReadRoom) {
+    notes(f, 1..3, 10).await;
+    let (mut ws, mut codec) = raw_as(f, device).await;
+    send(&mut ws, &mut codec, Outgoing::Ping).await;
+    while !matches!(next(&mut ws, &mut codec).await.unwrap(), Incoming::Pong { .. }) {}
+    let account = ReadBy::Account(f.tenant, account_id(f.tenant, ISS, "rider-1"));
+    let taken = f.gw.server.reads().reserve(account, u64::MAX).await.unwrap();
+    let ask = Outgoing::Subscribe {
+        id: 1,
+        stream: "all".into(),
+        params: BTreeMap::new(),
+        have: Vec::new(),
+        have_filter: Vec::new(),
+        positions: Vec::new(),
+    };
+    send(&mut ws, &mut codec, ask).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    (ws, codec, taken)
+}
+
+/// A device removed while a stream it asked for waits gets nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_removed_while_a_stream_waits_gets_none_of_it() {
+    let f = fixture_of("team", Bounds::default(), teisync_server_core::Config::default()).await;
+    let device = DeviceId::new_random();
+    let account = account_id(f.tenant, ISS, "rider-1");
+    let store = f.gw.server.store();
+    store.device_register(f.tenant, account, [1; 32], device, [2; 32], Vec::new(), 1, Vec::new()).await.unwrap();
+    let (mut ws, mut codec, taken) = stream_waiting(&f, device).await;
+    store.device_revoke(f.tenant, account, device, 2, Vec::new()).await.unwrap();
+    drop(taken);
+    let next = next(&mut ws, &mut codec).await;
+    assert!(matches!(next, Some(Incoming::DeviceRevoked { .. })), "{next:?}");
+}
+
+/// So does an account removed from the space: the stream is read again without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_removed_while_a_stream_waits_gets_none_of_it() {
+    let f = fixture_of("team", Bounds::default(), teisync_server_core::Config::default()).await;
+    let (mut ws, mut codec, taken) = stream_waiting(&f, DeviceId::new_random()).await;
+    let left = Member { account: account_id(f.tenant, ISS, "rider-1"), role: ROLE_ADMIN, state: MemberState::Removed };
+    let update = SpaceUpdate { members: vec![left], ..SpaceUpdate::default() };
+    f.gw.server.store().update_space(f.tenant, f.space, update).await.unwrap();
+    drop(taken);
+    let next = next(&mut ws, &mut codec).await;
+    assert!(matches!(&next, Some(Incoming::StreamStatus { buckets, .. }) if buckets.is_empty()), "{next:?}");
+}
+
+/// A stream that waits ends with its connection: when the server shuts down, and when the token expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_that_waits_ends_with_its_connection() {
+    let f = fixture_of("team", Bounds::default(), teisync_server_core::Config::default()).await;
+    let (mut ws, mut codec, _taken) = stream_waiting(&f, DeviceId::new_random()).await;
+    f.gw.drain.start();
+    let last = next(&mut ws, &mut codec).await;
+    assert!(matches!(last, Some(Incoming::Error { kind: ErrorKind::Retry, .. })), "{last:?}");
+
+    let mut f = fixture_of("team", Bounds::default(), teisync_server_core::Config::default()).await;
+    f.token = token("rider-1", SystemClock.now_ms() / 1000 + 4);
+    let (mut ws, mut codec, _taken) = stream_waiting(&f, DeviceId::new_random()).await;
+    let last = next(&mut ws, &mut codec).await;
+    assert!(matches!(last, Some(Incoming::Error { kind: ErrorKind::Unauthorized, .. })), "{last:?}");
+}
+
+/// So does a catch-up when the token expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_catch_up_that_waits_ends_when_the_token_expires() {
+    let mut f = fixture(Bounds::default()).await;
+    f.token = token("rider-1", SystemClock.now_ms() / 1000 + 3);
+    let (mut ws, mut codec, _taken) = waiting(&f, DeviceId::new_random()).await;
+    let next = next(&mut ws, &mut codec).await;
+    assert!(matches!(next, Some(Incoming::Error { kind: ErrorKind::Unauthorized, .. })), "{next:?}");
+}
+
 /// A page of the catch-up that can't be read ends the connection with a time to come back: the device has its `Welcome`
 /// already, so its own waits start from the shortest each time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

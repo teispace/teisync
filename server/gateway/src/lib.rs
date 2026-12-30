@@ -92,8 +92,8 @@ use teisync_foundation::{
     AccountId, BucketId, BucketPos, Clock, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceStatus, TenantId, Value,
 };
 use teisync_server_core::{
-    CatchUp, ConnBuckets, CoreError, GoOn, Greeting, KeyPosted, Limited, Pushed, Ranked, ReadBy, ReadRoom, ReadsFull,
-    RuleAnswer, Server, Session, SpaceErased, WINDOW_ROOM, Who, WindowHeld, retry_after_ms,
+    CatchUp, ConnBuckets, CoreError, GoOn, Greeting, KeyPosted, Limited, Pushed, Ranked, ReadBudget, ReadBy, ReadRoom,
+    ReadsFull, RuleAnswer, Server, Session, SpaceErased, WINDOW_ROOM, Who, WindowHeld, retry_after_ms,
 };
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
@@ -451,12 +451,44 @@ struct Conn {
     quiet: bool,
     /// When the connection opened (the server's wall clock, Unix milliseconds).
     since_ms: u64,
+    /// Whether the server shuts down. Held for the connection's life: the drain counts it.
+    stop: tokio::sync::watch::Receiver<bool>,
+    /// When the token expires, once signed in.
+    expires: Option<Instant>,
+}
+
+/// What ends a connection while it reads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Ended {
+    /// The device is gone, or too slow.
+    Gone,
+    /// The server shuts down.
+    Stopping,
+    /// The token expired.
+    Expired,
 }
 
 /// Close reasons that end a connection in the normal course (the device reconnects), not refusals.
 const ROUTINE_CLOSES: [&str; 5] = ["idle", "expired", "renew", "reauth", "devices"];
 
 impl Conn {
+    /// Room for a read of at most `bytes`, unless the connection ends while it waits.
+    async fn room(&mut self, reads: &ReadBudget, by: ReadBy, bytes: u64) -> Result<Result<ReadRoom, ReadsFull>, Ended> {
+        let expires = self.expires;
+        let over = async {
+            match expires {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            Ok(_) = self.stop.wait_for(|stop| *stop) => Err(Ended::Stopping),
+            () = over => Err(Ended::Expired),
+            room = reads.reserve(by, bytes) => Ok(room),
+        }
+    }
+
     /// Sends messages; `false` when the device is gone.
     async fn send(&mut self, msgs: Vec<Incoming>) -> bool {
         self.send_held(msgs, None).await
@@ -616,6 +648,14 @@ impl Conn {
             }),
             _ => {}
         }
+    }
+
+    /// Ends the session of a device that isn't registered any more ([`Server::still_registered`]); `false`.
+    async fn session_over(&mut self, e: &CoreError) -> bool {
+        if matches!(e, CoreError::DeviceRevoked) {
+            return self.revoked().await;
+        }
+        self.close("erased", e.kind(), e.to_string()).await
     }
 
     /// Ends the session of a device removed from its account, telling it so (design §8b): an `unauthorized` error
@@ -806,8 +846,6 @@ struct CatchingUp {
     covered: Covered,
     /// When the device was last known to be one of its account's.
     checked: Instant,
-    /// Whether the server shuts down.
-    stop: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Covered {
@@ -862,10 +900,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             op: "hello",
             quiet: false,
             since_ms: self.clock.now_ms(),
+            stop: self.drain.watch(),
+            expires: None,
         };
-
-        // Held for the connection's life: shutdown reaches it, and the drain counts it.
-        let mut stop = self.drain.watch();
 
         // 1. Hello.
         let first = tokio::select! {
@@ -877,7 +914,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 Ok(None) | Err(_) => return,
             },
             // Shutting down: not signed in yet, so the close code says it all.
-            Ok(_) = stop.wait_for(|d| *d) => return,
+            Ok(_) = conn.stop.wait_for(|d| *d) => return,
         };
         let start = Instant::now();
         let Ok(Some(ClientFrame::Hello { msg, auth_token, .. })) = first else {
@@ -892,6 +929,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             }
         };
         conn.read_only = principal.read_only;
+        let expires = tokio::time::Instant::now()
+            + Duration::from_millis(principal.expires_at_ms.saturating_sub(self.clock.now_ms()));
+        conn.expires = Some(expires);
         // The device's connects (its address's were counted at the upgrade), before the catch-up is read: the device
         // its token is bound to, else the one it names (counted within its account, so naming another account's
         // device drains nothing of theirs).
@@ -958,7 +998,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return;
         }
         // The catch-up, a page at a time: each is read once the one before is queued.
-        let mut catching = CatchingUp { covered: Covered::default(), checked: Instant::now(), stop: stop.clone() };
+        let mut catching = CatchingUp { covered: Covered::default(), checked: Instant::now() };
         for step in catch_up {
             if !self.catch_up(&mut conn, &session, step, &mut catching).await {
                 return;
@@ -984,8 +1024,6 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             ephemeral::Ephemerals::new(self.bus.clone(), session.tenant, session.device, session.account, conn.epoch);
 
         // 3–5.
-        let expires = tokio::time::Instant::now()
-            + Duration::from_millis(principal.expires_at_ms.saturating_sub(self.clock.now_ms()));
         let renew = principal
             .renew_at_ms
             .map(|at| tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(self.clock.now_ms())));
@@ -1011,7 +1049,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         // What the connection watches is refreshed, and the watcher counts of channels it speaks on are checked.
         let mut refresh = tokio::time::interval(ephemeral::REFRESH);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        if *stop.borrow_and_update() {
+        if *conn.stop.borrow_and_update() {
             return self.go_elsewhere(&mut conn).await;
         }
         loop {
@@ -1179,7 +1217,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     }
                 }
                 () = tokio::time::sleep_until(expires) => {
-                    conn.close("expired", ErrorKind::Unauthorized, "the token expired").await;
+                    self.ended(&mut conn, Ended::Expired).await;
                     return;
                 }
                 () = tokio::time::sleep_until(renew.unwrap_or(expires)), if renew.is_some() => {
@@ -1190,8 +1228,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     conn.close("idle", ErrorKind::Retry, "nothing heard from the device").await;
                     return;
                 }
-                Ok(()) = stop.changed() => {
-                    if *stop.borrow_and_update() {
+                Ok(()) = conn.stop.changed() => {
+                    if *conn.stop.borrow_and_update() {
                         return self.go_elsewhere(&mut conn).await;
                     }
                 }
@@ -1202,36 +1240,30 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// Sends one step of the handshake's catch-up; `false` ends the connection (the device comes back, from where these
     /// pages brought it).
     async fn catch_up(&self, conn: &mut Conn, session: &Session, step: CatchUp, at: &mut CatchingUp) -> bool {
-        if *at.stop.borrow_and_update() {
-            self.go_elsewhere(conn).await;
-            return false;
+        if *conn.stop.borrow() {
+            return self.ended(conn, Ended::Stopping).await;
         }
         let (msgs, room) = match step {
             CatchUp::Say(msg) => (vec![msg], None),
             CatchUp::Pull { space, after } => {
-                let room = tokio::select! {
-                    biased;
-                    Ok(_) = at.stop.wait_for(|stop| *stop) => None,
-                    room = self.server.reads().reserve(reads_as(session), self.server.pull_room()) => Some(room),
-                };
+                let room = conn.room(self.server.reads(), reads_as(session), self.server.pull_room()).await;
                 let mut room = match room {
-                    Some(Ok(room)) => room,
-                    Some(Err(full)) => {
+                    Ok(Ok(room)) => room,
+                    Ok(Err(full)) => {
                         conn.reason = "reads";
                         conn.reads_full(&full, None).await;
                         return false;
                     }
-                    None => {
-                        self.go_elsewhere(conn).await;
-                        return false;
-                    }
+                    Err(ended) => return self.ended(conn, ended).await,
                 };
                 // The account's own topic is read once the catch-up is sent: storage says meanwhile whether the
                 // device is still one of the account's.
                 if at.checked.elapsed() >= DEVICE_CHECK_EVERY {
                     at.checked = Instant::now();
-                    if !self.still_registered(conn, session).await {
-                        return false;
+                    match self.server.still_registered(session).await {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::Unauthorized => return conn.session_over(&e).await,
+                        Err(e) => return self.catch_up_failed(conn, &e).await,
                     }
                 }
                 match self.server.pull_in(session, space, after, Some(&mut room)).await {
@@ -1254,16 +1286,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         false
     }
 
-    /// Whether the session's device is still registered as it was at the handshake; ends its connection otherwise.
-    async fn still_registered(&self, conn: &mut Conn, session: &Session) -> bool {
-        match self.server.store().device(session.tenant, session.account, session.device).await {
-            Ok(Some(d)) if d.revoked_ms.is_some() => conn.revoked().await,
-            // Erasing the account removes its devices.
-            Ok(None) if session.sign_key.is_some() => {
-                conn.close("erased", ErrorKind::Unauthorized, "this account was erased").await
+    /// Ends a connection, telling the device why where it can; `false`.
+    async fn ended(&self, conn: &mut Conn, why: Ended) -> bool {
+        match why {
+            Ended::Gone => false,
+            Ended::Stopping => {
+                self.go_elsewhere(conn).await;
+                false
             }
-            Ok(_) => true,
-            Err(e) => self.catch_up_failed(conn, &e.into()).await,
+            Ended::Expired => conn.close("expired", ErrorKind::Unauthorized, "the token expired").await,
         }
     }
 
@@ -1542,9 +1573,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             let before = subs.rules.0.get(&id).map(|live| live.positions.clone()).unwrap_or_default();
             let mut pages = RulePages::new(conn, self.server.reads(), reads_as(session), false, before);
             let ruled = self.server.read_rules(session, id, &stream, &params, &positions, None, &mut pages).await;
-            let (gone, sent) = (pages.gone, pages.sent);
-            if gone {
-                return false;
+            let (ended, sent) = (pages.ended, pages.sent);
+            if let Some(why) = ended {
+                return self.ended(conn, why).await;
             }
             if matches!(ruled, Ok(Some(_))) {
                 subs.windows.1.forget(id);
@@ -1558,6 +1589,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     return self.took_rules(conn, session, subs.rules, subs.rule_tx, id, answer, true).await;
                 }
                 Ok(None) => {}
+                Err(e) if e.kind() == ErrorKind::Unauthorized => return conn.session_over(&e).await,
                 Err(e) => {
                     metrics().request(op, false, start.elapsed());
                     log_failure(op, &e);
@@ -1905,9 +1937,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let before = if only.is_some() { Vec::new() } else { live.positions.clone() };
         let mut pages = RulePages::new(conn, self.server.reads(), reads_as(session), only.is_some(), before);
         let read = self.server.read_rules(session, id, &stream, &params, &positions, only, &mut pages).await;
-        let (gone, more, sent) = (pages.gone, pages.more, pages.sent);
-        if gone {
-            return false;
+        let (ended, more, sent) = (pages.ended, pages.more, pages.sent);
+        if let Some(why) = ended {
+            return self.ended(conn, why).await;
         }
         rules.at(id, &sent);
         if read.is_ok() {
@@ -1923,6 +1955,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             }
             // The stream is gone (a new schema): the device asks again when it reconnects.
             Ok(None) => true,
+            Err(e) if e.kind() == ErrorKind::Unauthorized => conn.session_over(&e).await,
             Err(e) => {
                 log_failure("subscribe", &e);
                 if let Some(live) = rules.0.get_mut(&id).filter(|_| only.is_none()) {

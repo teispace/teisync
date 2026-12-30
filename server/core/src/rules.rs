@@ -22,11 +22,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::ready;
+use std::time::Duration;
 
 use teisync_client::Incoming;
 use teisync_foundation::{BucketId, BucketPos, RecordId, Seq, SpaceId, TenantId, Value};
 use teisync_schema::{Reader, Stream, SyncMode, Visibility};
 use teisync_storage::{BucketRead, BucketUpsert, Limit, Member, SpaceInfo, SpaceMode, StoreError, SyncStore};
+
+use tokio::time::Instant;
 
 use crate::{CoreError, ROOM_PAGES, Server, Session, materialise};
 
@@ -35,6 +38,9 @@ pub const MAX_RULE_SPACES: usize = 64;
 /// Pages of a bucket one answer holds, before the device (or the gateway, for a live update) asks again from where it got
 /// to.
 const PAGES_PER_BUCKET: usize = 4;
+/// How long a read goes on, waits for room included, before storage is asked again whether the subscriber may still read.
+/// Most end sooner.
+const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// Records per page of the startup build.
 const BUILD_PAGE: u32 = 500;
 /// The parameter that names one space.
@@ -180,7 +186,9 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// [`Server::subscribe_rules`] with each page given to `sink` as it is read; the answer's `msgs` hold only what
-    /// comes after them (the stream status, or a stream error).
+    /// comes after them (the stream status, or a stream error). A read that goes on for a second asks storage, once a
+    /// second at most, whether the device and the account's place in the space are still what they were: it ends with
+    /// [`Server::still_registered`]'s error, or with `retry` for the caller to read again as things are now.
     #[allow(clippy::too_many_arguments)]
     pub async fn read_rules(
         &self,
@@ -228,6 +236,7 @@ impl<S: SyncStore> Server<S> {
         };
         let mut msgs = Vec::new();
         let mut out = Vec::with_capacity(spaces.len());
+        let mut checked = Instant::now();
         for (info, member) in &spaces {
             let reader = member.as_ref().map(|m| Reader { role: m.role, account: session.account });
             // The stream and bucket this subscriber reads in this space, if it may read the collection here.
@@ -251,8 +260,9 @@ impl<S: SyncStore> Server<S> {
                 // it reads this one from the start and drops what that one gave it.
                 None => (BucketPos::START, held.count() > 0),
             };
-            let read = Read { stream, bucket, reader: reader.unwrap_or(Reader { role: 0, account: session.account }) };
-            let at = self.read_bucket(session.tenant, info.id, &read, from, reset, id, sink).await?;
+            let reader = reader.unwrap_or(Reader { role: 0, account: session.account });
+            let read = Read { stream, bucket, reader, space: info, member: member.as_ref() };
+            let at = self.read_bucket(session, &read, from, reset, id, sink, &mut checked).await?;
             out.push((info.id, bucket, at));
         }
         if only.is_none() {
@@ -309,15 +319,16 @@ impl<S: SyncStore> Server<S> {
     #[allow(clippy::too_many_arguments)]
     async fn read_bucket(
         &self,
-        t: TenantId,
-        space: SpaceId,
+        session: &Session,
         read: &Read<'_>,
         from: BucketPos,
         reset: bool,
         id: u64,
         sink: &mut impl PageSink,
+        checked: &mut Instant,
     ) -> Result<BucketPos, CoreError> {
-        let Read { stream, bucket, reader } = *read;
+        let Read { stream, bucket, reader, .. } = *read;
+        let (t, space, subscriber) = (session.tenant, read.space.id, read);
         let horizon = stream.since.map(|s| s.horizon(self.clock.now_ms()));
         let mut limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
         // A restricted collection's rows are cut to what the reader sees.
@@ -328,6 +339,10 @@ impl<S: SyncStore> Server<S> {
             // From the start there is nothing to drop: only what is in, and in the time window.
             let fresh = pos.is_start();
             sink.room(ROOM_PAGES * u64::from(limit.bytes)).await?;
+            if checked.elapsed() >= CHECK_EVERY {
+                *checked = Instant::now();
+                self.still_reads(session, subscriber).await?;
+            }
             let read =
                 BucketRead { after: pos, present_only: fresh, min_sort: if fresh { horizon } else { None }, limit };
             let page = self.store.bucket_page(t, space, bucket, read).await?;
@@ -397,6 +412,19 @@ impl<S: SyncStore> Server<S> {
             }
         }
         Ok(pos)
+    }
+
+    /// Whether the subscriber may read on: its device is still registered, and its place in the space is what it was.
+    async fn still_reads(&self, session: &Session, read: &Read<'_>) -> Result<(), CoreError> {
+        self.still_registered(session).await?;
+        let now = self.store.membership(session.tenant, read.space.id, session.account).await?;
+        if self.access.can_subscribe(read.space, now.as_ref(), read.stream.who)
+            && now.as_ref().map(|m| m.role) == read.member.map(|m| m.role)
+        {
+            return Ok(());
+        }
+        let why = "the account's place in the space changed while it was read";
+        Err(CoreError::Refused(teisync_foundation::ErrorKind::Retry, why.into()))
     }
 
     /// Builds the buckets of every stream not built yet (one added since the last start) from the records already
@@ -475,6 +503,9 @@ struct Read<'a> {
     stream: &'a Stream,
     bucket: BucketId,
     reader: Reader,
+    space: &'a SpaceInfo,
+    /// The subscriber's membership when the read began.
+    member: Option<&'a Member>,
 }
 
 /// Whether a member with `role` may read a collection whose records are visible as `v` through a declared stream:

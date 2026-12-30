@@ -2558,8 +2558,9 @@ given up. So what a node holds for answers follows neither how many are asked fo
   read, for want of room or for another reason, is tried again after 1, 2, 4 and 8 s, from the last page sent; then its
   connection closes, so nothing is missed silently. The same goes for a device's ask for a stream or a window. A window
   waits for its room beside the connection, one of a connection at a time, so what else the device sends is answered
-  meanwhile. A catch-up that goes on for longer than a second asks storage, once
-  a second at most, whether the device is still its account's, and ends when it isn't or the server shuts down.
+  meanwhile. A catch-up or a stream that goes on for longer than a second asks storage, once a second at most, whether
+  the device is still its account's (and a stream, whether the account's place in the space is what it was), and ends
+  when it isn't, the token expires or the server shuts down.
 - A fetch by id whose first record's series don't fit an answer sends them in parts of one message, after its length:
   an answer cut short is an error to the device, never a record without the rest of its series.
 - A single record larger than a page counts in full once it is read, and other reads wait for it. Background work

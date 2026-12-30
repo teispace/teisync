@@ -710,6 +710,18 @@ impl<S: SyncStore> Server<S> {
         })
     }
 
+    /// Whether the session's device is still registered as it was at the handshake, asked of storage:
+    /// [`CoreError::DeviceRevoked`], or `unauthorized` when the account was erased (its devices go with it), otherwise.
+    pub async fn still_registered(&self, session: &Session) -> Result<(), CoreError> {
+        match self.store.device(session.tenant, session.account, session.device).await? {
+            Some(d) if d.revoked_ms.is_some() => Err(CoreError::DeviceRevoked),
+            None if session.sign_key.is_some() => {
+                Err(CoreError::Refused(ErrorKind::Unauthorized, "this account was erased".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Answers one client message (not `Hello`). An error here is for this request only; send it as
     /// `Incoming::Error` and keep the connection.
     pub async fn handle(&self, session: &Session, msg: Outgoing) -> Result<(Vec<Incoming>, Option<Pushed>), CoreError> {
