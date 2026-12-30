@@ -354,6 +354,9 @@ storage.
   least-connections balancing where the load balancer offers it.
 - **Health checks.** Point the load balancer's health check at `/readyz`. Allow WebSocket upgrades on `/v1/sync`,
   with an idle timeout above 30 s (devices ping every 30 s).
+- **HTTP/1.1 to the node.** Leave the proxy's connections to the server, health checks included, on HTTP/1.1, the
+  default of Caddy, nginx and most load balancers: the listener without `[tls]` closes HTTP/2 connections, and the one
+  with `[tls]` offers HTTP/1.1 only. What the proxy speaks to its clients is its own matter.
 
 ### Deploys
 

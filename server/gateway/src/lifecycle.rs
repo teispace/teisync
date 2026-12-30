@@ -7,7 +7,8 @@
 //! - `connection_idle`: a TCP connection with no bytes either way this long is closed ([`IdleListener`]), which
 //!   ends idle keep-alives and clients that never finish their headers;
 //! - the answer of a read has a time to be gone in, however steadily its client takes it
-//!   ([`send_deadline`](crate::send_deadline)).
+//!   ([`send_deadline`](crate::send_deadline)). That time is the connection's, so [`IdleListener`] closes the ones that
+//!   speak HTTP/2, where answers share a connection.
 //!
 //! **Shutdown** ([`Drain`]): on a signal the server stops reporting ready, optionally waits for load balancers to
 //! notice, stops accepting, tells every sync connection to reconnect elsewhere (an `Error { kind: retry,
@@ -157,7 +158,7 @@ impl Drop for SendBy {
 }
 
 /// A listener whose connections close after `idle` with no bytes read or written, or when an answer isn't gone in its
-/// time ([`Sending`]).
+/// time ([`Sending`]), and at once when they start with HTTP/2's preface.
 #[derive(Debug)]
 pub struct IdleListener<L> {
     inner: L,
@@ -185,11 +186,16 @@ impl<L: Listener> Listener for IdleListener<L> {
     }
 }
 
+/// What a client that speaks HTTP/2 without asking first starts with (RFC 9113 §3.4).
+const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
 /// A stream that fails with `TimedOut` once it has moved no bytes for its idle time, or when an answer it sends isn't
-/// gone in its time.
+/// gone in its time, and with `Unsupported` when it starts with HTTP/2's preface.
 #[derive(Debug)]
 pub struct IdleIo<T> {
     inner: T,
+    /// How much of [`HTTP2_PREFACE`] the stream started with, until it differs.
+    preface: Option<usize>,
     idle: Duration,
     deadline: Pin<Box<Sleep>>,
     sending: Sending,
@@ -200,7 +206,23 @@ pub struct IdleIo<T> {
 impl<T> IdleIo<T> {
     fn new(inner: T, idle: Duration) -> Self {
         let deadline = Box::pin(tokio::time::sleep(idle));
-        Self { inner, idle, deadline, sending: Sending::default(), send_by: None }
+        Self { inner, preface: Some(0), idle, deadline, sending: Sending::default(), send_by: None }
+    }
+
+    /// `Err` once the stream has started with the whole of HTTP/2's preface; `read` is what came next.
+    fn http1(&mut self, read: &[u8]) -> io::Result<()> {
+        let Some(seen) = self.preface else { return Ok(()) };
+        let rest = &HTTP2_PREFACE[seen..];
+        let n = read.len().min(rest.len());
+        if read[..n] != rest[..n] {
+            self.preface = None;
+        } else if n == rest.len() {
+            tracing::debug!("closed a connection that speaks HTTP/2: this listener serves HTTP/1.1");
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "HTTP/2 isn't served here"));
+        } else {
+            self.preface = Some(seen + n);
+        }
+        Ok(())
     }
 
     /// When the answers this connection sends have to be gone.
@@ -243,7 +265,11 @@ impl<T> IdleIo<T> {
 
 impl<T: AsyncRead + Unpin> AsyncRead for IdleIo<T> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let before = buf.filled().len();
+        let r = match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) => Poll::Ready(self.http1(&buf.filled()[before..])),
+            r => r,
+        };
         self.after(cx, r)
     }
 }
