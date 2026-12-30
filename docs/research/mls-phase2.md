@@ -313,7 +313,8 @@ the body. Members and invitees read it with `GET`. A
 welcome whose tree isn't there yet waits (a 404 means "not yet", for up to 10 minutes and until the server would have
 pruned it); one whose tree
 doesn't fit, or a group that fell out of step, is replaced by an external commit from the newest group info no commit
-superseded (a phase-1 epoch may have come after it) and its tree, tried once per group info. The external joiner posts
+superseded (a phase-1 epoch may have come after it) and its tree, until the server refuses that join for good
+(after a conflict it is built again once the log synced: a phase-1 rotation leaves the group info the newest). The external joiner posts
 the new epoch's group info and uploads its tree like any committer. A device keeps the tree of each epoch it committed
 in its key store until the upload went through (it survives a restart), and uploads it right after the commit's post.
 A device takes only a welcome that names its own key package, and only the first.

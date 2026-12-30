@@ -1166,12 +1166,19 @@ impl Keys {
                     if tree.is_some() {
                         let _ = self.cmds.send(Cmd::KeysChanged);
                     }
-                    // An external commit the server refuses is dropped here, not tried again from the same group info.
-                    if let Some(events) = events
-                        && !posted(self.post(space, events).await)?
-                    {
-                        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                        self.ring.mls_external_failed(&mut store, space, epoch)?;
+                    if let Some(events) = events {
+                        match self.post(space, events).await {
+                            // The log moved on first (a phase-1 rotation, say, which leaves the group as it was): what
+                            // came wakes the next pass, which builds it again if the group info is still the newest.
+                            Err(Error::Server { status: 409, .. }) => {}
+                            // Refused for good: dropped here, not tried again from the same group info.
+                            r => {
+                                if !posted(r)? {
+                                    let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                                    self.ring.mls_external_failed(&mut store, space, epoch)?;
+                                }
+                            }
+                        }
                     }
                     Ok(())
                 }
@@ -1799,6 +1806,119 @@ mod tests {
             let n = keys.ring.log(space).unwrap().epoch();
             assert_eq!(keys.ring.current(space).is_some_and(|k| k.epoch == n), taken, "{status}");
         }
+    }
+
+    /// A server with one tree of an MLS space, which answers every post with the next of `answers` (then 503); the
+    /// posts' and the tree requests' counts.
+    #[cfg(feature = "mls")]
+    fn tree_server(
+        listener: tokio::net::TcpListener,
+        tree: Arc<Mutex<Option<Vec<u8>>>>,
+        answers: Vec<&'static str>,
+    ) -> Arc<(AtomicU64, AtomicU64)> {
+        use tokio::io::AsyncWriteExt;
+        let counts = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+        let seen = counts.clone();
+        tokio::spawn(async move {
+            let mut answers = answers.into_iter();
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let (status, body) = if request_body(&mut s).await.is_empty() {
+                    seen.1.fetch_add(1, Ordering::Relaxed);
+                    let tree = tree.lock().unwrap().clone();
+                    tree.map_or(("404 Not Found", b"{}".to_vec()), |t| ("200 OK", t))
+                } else {
+                    seen.0.fetch_add(1, Ordering::Relaxed);
+                    (answers.next().unwrap_or("503 Service Unavailable"), b"{}".to_vec())
+                };
+                let head = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len());
+                let _ = s.write_all(&[head.as_bytes(), &body].concat()).await;
+            }
+        });
+        counts
+    }
+
+    /// Bob's device out of step with the group of an MLS space (its welcome came with a tree that doesn't fit): his
+    /// keys, Alice's keyring and store, the space, its epoch and that epoch's tree.
+    #[cfg(feature = "mls")]
+    async fn out_of_step(url: String) -> (Arc<Keys>, Arc<Notify>, StoreKeyring, Store, SpaceId, u32, Vec<u8>) {
+        let policy =
+            || teisync_client::group_keys::GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(1);
+        let (keys, changed) = offline_keys();
+        let mut keys = Arc::into_inner(keys).unwrap();
+        keys.url = url;
+        *keys.registered.lock().await = true;
+        keys.ring.set_group_keys_policy(policy());
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+        let alice = StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        alice.set_group_keys_policy(policy());
+        let space = SpaceId::new_v7(1);
+        let mut both = |events: Vec<Vec<u8>>| {
+            take(&alice, &mut store, space, &events);
+            take(&keys.ring, &mut keys.store.lock().unwrap(), space, &events);
+        };
+        both(alice.create_events(space, 1).unwrap());
+        both(alice.add_events(space, &keys.ring.card().unwrap(), 2).unwrap());
+        both(vec![keys.ring.device_event(1).unwrap()]);
+        let package = keys.ring.mls_key_package_events(&mut keys.store.lock().unwrap()).unwrap().remove(0).1;
+        keys.ring.mls_key_package_posted(&mut keys.store.lock().unwrap(), space).unwrap();
+        both(vec![package]);
+        both(alice.switch_events(space).unwrap().unwrap());
+        let n = alice.log(space).unwrap().epoch();
+        let tree = alice.mls_tree_bytes(&store, space, n).unwrap().unwrap();
+        alice.mls_tree_uploaded(&mut store, space, n).unwrap();
+        assert_eq!(keys.ring.mls_trees_wanted(), [(space, n)], "its welcome's");
+        assert!(keys.ring.mls_tree(&mut keys.store.lock().unwrap(), space, n, Some(b"no tree")).unwrap().is_none());
+        assert_eq!(keys.ring.mls_trees_wanted(), [(space, n)], "to join again");
+        (Arc::new(keys), changed, alice, store, space, n, tree)
+    }
+
+    /// Gives a keyring the next events of `space`'s key log.
+    #[cfg(feature = "mls")]
+    fn take(ring: &StoreKeyring, store: &mut Store, space: SpaceId, events: &[Vec<u8>]) {
+        let at = ring.key_cursor(space).map_or(0, |s| s.0);
+        for (i, e) in events.iter().enumerate() {
+            ring.receive(store, space, Seq(at + i as u64 + 1), e).unwrap();
+        }
+    }
+
+    /// A phase-1 rotation takes the epoch of a device's external join, which gets a conflict: the group info it was
+    /// built from is still the newest, so the device tries again once the rotation is here, and not before. Refused for
+    /// good, it doesn't.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn an_external_join_that_met_a_conflict_is_tried_again_once_the_log_moved_here() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (keys, changed, alice, mut store, space, n, tree) = out_of_step(url).await;
+        let counts = tree_server(
+            listener,
+            Arc::new(Mutex::new(Some(tree))),
+            vec!["409 Conflict", "409 Conflict", "403 Forbidden"],
+        );
+        let posts = || counts.0.load(Ordering::Relaxed);
+        let (_status_tx, status) = watch::channel(SyncStatus::Live);
+        // (Not `set_on`, which wakes the task once more.)
+        keys.on.store(true, Ordering::Relaxed);
+        tokio::spawn(Keys::run(Arc::downgrade(&keys), changed.clone(), status));
+        let quiet = || tokio::time::sleep(Duration::from_millis(500));
+        quiet().await;
+        assert_eq!((posts(), keys.passes.load(Ordering::Relaxed)), (1, 1), "one try, no loop while the log stays");
+        assert_eq!(keys.ring.mls_trees_wanted(), [(space, n)]);
+
+        // Each phase-1 rotation that came first: one more try, on the log with it.
+        for (tries, answer) in [(2, "409"), (3, "403")] {
+            // (Its timer starts when the last one is first seen.)
+            assert!(alice.pq_rotation_events(&mut store, space, 1).unwrap().is_none());
+            let rotation = alice.pq_rotation_events(&mut store, space, u64::MAX).unwrap().unwrap();
+            take(&alice, &mut store, space, &rotation);
+            take(&keys.ring, &mut keys.store.lock().unwrap(), space, &rotation);
+            changed.notify_one();
+            quiet().await;
+            assert_eq!(posts(), tries, "{answer}");
+        }
+        assert_eq!(keys.ring.mls_trees_wanted(), [], "refused for good: not again from that group info");
     }
 
     #[tokio::test(start_paused = true)]

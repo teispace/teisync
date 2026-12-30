@@ -1299,7 +1299,8 @@ impl StoreKeyring {
     }
 
     /// The external commit this device built for `space` from the group info of `epoch` ([`Self::mls_trees_wanted`])
-    /// wasn't posted (the server refused it): not tried again from that group info.
+    /// was refused by the server for good: not tried again from that group info. Not for a conflict: after a phase-1
+    /// rotation that came first, the group info is still the newest.
     pub fn mls_external_failed(&self, store: &mut Store, space: SpaceId, epoch: u32) -> Result<(), StoreError> {
         let mut inner = self.mls.lock();
         let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(()) };
