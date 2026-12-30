@@ -254,6 +254,10 @@ pub(crate) struct Keys {
     box_retry: Mutex<(std::time::Instant, Duration)>,
     /// Passes the background task made (for tests: an idle client makes none).
     passes: AtomicU64,
+    /// The time (Unix milliseconds) the last pass looked at the MLS groups with: a turn of this device that came while
+    /// the pass ran still counts as ahead ([`Keys::box_wait`]).
+    #[cfg(feature = "mls")]
+    mls_looked: AtomicU64,
     /// Counts key events this device received (see [`Keys::caught_up`]).
     received: Arc<watch::Sender<u64>>,
     /// The account moved to another root key here: this client does no more key work (open it again with the new
@@ -311,6 +315,8 @@ impl Keys {
             rekeying: tokio::sync::Mutex::new(()),
             box_retry: Mutex::new((std::time::Instant::now(), BOX_RETRY)),
             passes: AtomicU64::new(0),
+            #[cfg(feature = "mls")]
+            mls_looked: AtomicU64::new(0),
             received: p.received,
             retired: AtomicBool::new(false),
             start_refused: Mutex::new(HashSet::new()),
@@ -854,14 +860,19 @@ impl Keys {
         }
     }
 
-    /// How long to sleep after a pass that went well: until a box key this device waits for is due, else
-    /// [`IDLE`].
+    /// How long to sleep after a pass that went well: until a box key this device waits for is due, or its turn to take
+    /// a revoked device out of an MLS group, else [`IDLE`].
     fn box_wait(&self) -> Duration {
+        #[cfg(feature = "mls")]
+        let turn = self.ring.mls_turn_in(self.mls_looked.load(Ordering::Relaxed)).map(Duration::from_millis);
+        #[cfg(not(feature = "mls"))]
+        let turn: Option<Duration> = None;
+        let idle = turn.map_or(IDLE, |t| t.clamp(Duration::from_millis(100), IDLE));
         if !self.ring.wants_box() {
-            return IDLE;
+            return idle;
         }
         let at = self.box_retry.lock().unwrap_or_else(PoisonError::into_inner).0;
-        at.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(100), IDLE)
+        at.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(100), idle)
     }
 
     async fn announce(&self) -> Result<(), Error> {
@@ -1168,6 +1179,7 @@ impl Keys {
             );
         }
         let now = self.clock.now_ms();
+        self.mls_looked.store(now, Ordering::Relaxed);
         for space in self.ring.admin_spaces() {
             keep(
                 async {
@@ -1190,7 +1202,7 @@ impl Keys {
         for space in self.ring.mls_spaces() {
             keep(
                 async {
-                    if let Some(events) = self.ring.mls_commit_events(space).map_err(Error::Keys)? {
+                    if let Some(events) = self.ring.mls_commit_events(space, now).map_err(Error::Keys)? {
                         posted(self.post(space, events).await)?;
                     }
                     Ok(())

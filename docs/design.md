@@ -1681,8 +1681,8 @@ spaces use the same envelope without encryption, still signed.
   can still sign in (or a member relaying an entry signed with a stolen root key) can't put the account's active
   devices out. Checks of others' commits use only what the log says;
   what an account's devices know of their own revocations before the entry lands decides what they commit and
-  which committers they take (a commit sent by such a device they refuse), not which leaves others' commits may
-  keep, so they don't fall out of step meanwhile. *Threat model:* this closes the revoked device's own id. One that can
+  which commits they take (one sent by such a device they refuse if it takes out another of the account's devices),
+  not which leaves others' commits may keep, so they don't fall out of step meanwhile. *Threat model:* this closes the revoked device's own id. One that can
   still sign in as the account (or a colluding server) can still certify a new device id and post its key package,
   as in phase 1 (limit (a) of "Revoking a device"), and post an external commit that every device refuses but
   that still takes the epoch it names until the devices join again (availability); only a new ARK removes the AIK.

@@ -81,6 +81,30 @@ pub enum KeysError {
     NotMember,
 }
 
+/// The epoch that `invite`'s author started right after it (its binding aside), by the entries `after` it: the
+/// invitation was one without history, whose account gets that epoch's key and no earlier one. (One with history whose
+/// author rotates next looks the same.)
+fn epoch_with_invite(invite: &Entry, after: &[Entry]) -> Option<u32> {
+    let next = after.iter().find(|n| !matches!(n.action(), Action::BindPq { .. }))?;
+    match next.action() {
+        Action::Rotate { epoch } | Action::Follow { epoch, .. } if next.author() == invite.author() => Some(*epoch),
+        _ => None,
+    }
+}
+
+/// Whether `log` has an invitation without history between the starts of the MLS epoch `from` and of `to`. It starts a
+/// phase-1 epoch, one not in `committed` (the epochs that MLS commits started).
+#[cfg(feature = "mls")]
+pub(crate) fn invited_without_history(log: &Log, from: u32, to: u32, committed: &[u32]) -> bool {
+    let entries = log.entries();
+    let start = entries.iter().rposition(|e| matches!(e.action(), Action::Rotate { epoch } if *epoch == from));
+    let since = &entries[start.map_or(0, |i| i + 1)..];
+    since.iter().enumerate().any(|(i, e)| {
+        matches!(e.action(), Action::Invite { .. })
+            && epoch_with_invite(e, &since[i + 1..]).is_some_and(|n| n < to && !committed.contains(&n))
+    })
+}
+
 /// A sealed notice, opened ([`StoreKeyring::open_sealed`]).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Unsealed {
@@ -2117,15 +2141,8 @@ impl StoreKeyring {
         for (i, e) in lost.iter().enumerate() {
             match e.action() {
                 Action::Add { account, .. } => history.push(*account),
-                // An invitation without history started an epoch right after it (its binding aside).
-                Action::Invite { account, .. } => {
-                    let fresh = lost[i + 1..]
-                        .iter()
-                        .find(|n| !matches!(n.action(), Action::BindPq { .. }))
-                        .is_some_and(|n| matches!(n.action(), Action::Rotate { .. } | Action::Follow { .. }));
-                    if !fresh {
-                        history.push(*account);
-                    }
+                Action::Invite { account, .. } if epoch_with_invite(e, &lost[i + 1..]).is_none() => {
+                    history.push(*account);
                 }
                 _ => {}
             }
