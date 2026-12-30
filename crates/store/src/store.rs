@@ -12,7 +12,7 @@ use teisync_merge::{ChangeSet, Counted, KvEntry, MAX_CHANGE_OPS, Op, Record};
 use teisync_schema::{CollectionKind, Schema, sqlite};
 
 use crate::codec::{dec, enc, to_column};
-use crate::split::{PART_BYTES, Room, op_bytes, split};
+use crate::split::{PART_BYTES, Room, split};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::unknown::Place;
@@ -439,23 +439,9 @@ impl Store {
         records: usize,
         bytes: usize,
     ) -> Result<Vec<Vec<Op>>, StoreError> {
-        // A set of a field in a merge group writes the group's other fields too, as the record shows them.
-        let weigh = |op: &Op| -> Result<usize, StoreError> {
-            let mut n = op_bytes(op)?;
-            if let Op::Set { coll, rec, tag, .. } = op
-                && let Some(group) = self.schema.by_id(*coll).map(|c| c.merge_group(*tag)).filter(|g| !g.is_empty())
-                && let Some(shown) = load_visible(&self.conn, &self.schema, space, *coll, *rec)?
-            {
-                for tag in group.iter().filter(|t| *t != tag) {
-                    let value = shown.get(*tag).unwrap_or(teisync_foundation::Value::Null);
-                    n += op_bytes(&Op::Set { coll: *coll, rec: *rec, tag: *tag, value })?;
-                }
-            }
-            Ok(n)
-        };
         // The server can't read a private space, so it checks no refs there.
         let strict = grant_mode(&self.conn, space)? != Some(SpaceMode::Private);
-        split(&self.schema, ops, &Room { records, bytes, weigh: &weigh, strict })
+        split(&self.schema, ops, Room { records, bytes, strict })
     }
 
     /// Applies changes the server delivered for `space`, in seq order. Our own changes move from the outbox to the

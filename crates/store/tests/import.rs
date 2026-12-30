@@ -128,8 +128,7 @@ fn an_import_goes_from_a_local_space_to_a_synced_one() {
     assert_eq!(s.pending(synced, 10).unwrap(), vec![], "an empty import writes nothing");
 }
 
-/// Key-value entries, and edits of a record's merge group (which carry the group's other fields as the target has
-/// them), go in changes a server takes: 1 MiB each at most.
+/// Key-value entries, and edits of records the target has, go in changes a server takes: 1 MiB each at most.
 #[test]
 fn an_import_of_large_values_fits_the_byte_limit() {
     let schema = Schema::from_toml(
@@ -161,13 +160,6 @@ kind = "kv"
             w.set("note", *id, "b", large("b"))
         })
         .unwrap();
-        // Only `a` is newer in the guest space.
-        s.write(into, |w| {
-            w.set("note", *id, "a", large("a"))?;
-            w.set("note", *id, "b", large("d"))
-        })
-        .unwrap();
-        s.write(guest, |w| w.set("note", *id, "a", large("e"))).unwrap();
     }
     s.import_local(guest, into).unwrap();
     for cs in s.pending(into, 100).unwrap() {

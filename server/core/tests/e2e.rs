@@ -776,7 +776,8 @@ async fn a_move_or_an_import_of_large_records_fits_the_byte_limit() {
     }
 }
 
-/// A sealed change whose header is as large as it gets, naming the month of each of its thousand records, still fits.
+/// A sealed change whose header is as large as it gets, naming the months of a thousand records, still fits when the
+/// body fills its part.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sealed_part_leaves_room_for_its_header() {
     const MONTH: u64 = 31 * 24 * 3_600_000;
@@ -786,19 +787,21 @@ async fn a_sealed_part_leaves_room_for_its_header() {
         .replace("fields = { ", "fields = { at = { tag = 4, type = \"i64\" }, ");
     let (mut w, from, to) = two_spaces(&schema, SpaceMode::Private, None).await;
     let s = &mut w.devs[0].store;
-    let ids: Vec<_> = (0..1_024).map(|n| teisync_foundation::RecordId::new_v7(n * MONTH)).collect();
-    let body = || Value::from("x".repeat(900));
+    let ids: Vec<_> = (0..1_500).map(|n| teisync_foundation::RecordId::new_v7(n * MONTH)).collect();
+    let body = || Value::from("x".repeat(960));
     for ids in ids.chunks(500) {
         s.write(from, |x| ids.iter().try_for_each(|id| x.create_with_id("note", *id, [("body", body())]))).unwrap();
     }
     s.copy_records(from, to, &note_refs(&ids)).unwrap();
-    assert_eq!(s.pending(to, 10).unwrap().len(), 1);
+    let parts: Vec<usize> = s.pending(to, 10).unwrap().iter().map(|cs| cs.ops.len()).collect();
+    assert!(parts.len() == 2 && parts[0] <= teisync_merge::MAX_MONTHS, "{parts:?}");
     w.act(0, Event::LocalWrite(to)).await;
     assert_eq!(refusals(&w.devs[0].store), []);
     let bodies = w.stored_bodies(to).await;
-    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies.len(), 2, "each part went as it was written");
+    assert!(bodies[0].len() > 15 << 16, "{} bytes", bodies[0].len());
     let sealed: teisync_crypto::sealed::SealedChange = postcard::from_bytes(&bodies[0]).unwrap();
-    assert!(sealed.header.ext.values().any(|b| b.len() > 18_000), "it names the months");
+    assert!(sealed.header.ext.values().any(|b| b.len() > 17_000), "it names the months");
 }
 
 /// A record that grew past what one change takes goes alone: the server refuses only that one, which stays where it
@@ -856,6 +859,59 @@ async fn a_part_the_server_finds_too_large_goes_again_in_smaller_ones() {
         assert_eq!(s.list(to, "note", false).unwrap().len(), 101);
         let head = w.server.store().space_head(w.tenant, to).await.unwrap().seq;
         assert!(head.0 >= 3, "{head:?}");
+    }
+}
+
+/// An app from before this wrote a move's copies in one change too large to send, with null for a strict ref to a
+/// record of the next one, and was updated before it had sent them. Going on, and on again as an app does after a
+/// refusal, the move ends with every record in the target as its author's, refs and all, on other devices too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_an_older_app_left_unsent_is_finished() {
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account, account], LINKED).await;
+    let admin = || vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }];
+    let (from, to) = (w.space(SpaceMode::Readable, admin()).await, w.space(SpaceMode::Readable, admin()).await);
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    w.devs[0].online = false;
+    let s = &mut w.devs[0].store;
+    let ids = linked_notes(s, from, 201, 6 << 10);
+    s.write(to, |x| {
+        x.mutation(teisync_store::LEAVE_MUTATION, 1, Value::from(to.to_string()));
+        ids[..200].iter().enumerate().try_for_each(|(i, id)| {
+            let next = if i == 199 { Value::Null } else { Value::Uuid(*ids[i + 1].as_bytes()) };
+            x.create_with_id("note", *id, [("body", "x".repeat(6 << 10).into()), ("next", next)])
+        })
+    })
+    .unwrap();
+    let me = teisync_store::Author::Account(account);
+    for refused in [1, 0] {
+        let s = &mut w.devs[0].store;
+        let own = s.records_created_by(from, me).unwrap();
+        assert_eq!(own.len(), 201);
+        for chunk in s.move_chunks(from, &own).unwrap() {
+            s.copy_records(from, to, &chunk).unwrap();
+        }
+        s.restore_moved_refs(from, to, me).unwrap();
+        if !w.devs[0].online {
+            w.devs[0].online = true;
+            w.act(0, Event::Start).await;
+        }
+        w.act(0, Event::LocalWrite(from)).await;
+        w.act(0, Event::LocalWrite(to)).await;
+        let s = &w.devs[0].store;
+        assert_eq!(s.pending(to, 10).unwrap(), vec![]);
+        assert_eq!(s.refused_copies(from, to).unwrap(), refused, "{:?}", refusals(s));
+    }
+    for d in &w.devs {
+        let rows: HashMap<_, _> = d.store.list(to, "note", false).unwrap().into_iter().map(|r| (r.id, r)).collect();
+        assert_eq!(rows.len(), 201);
+        for (i, id) in ids.iter().enumerate() {
+            let next = ids.get(i + 1).map_or(Value::Null, |to| Value::Uuid(*to.as_bytes()));
+            let row = &rows[id];
+            assert_eq!((row.get("next"), row.get("body")), (next, "x".repeat(6 << 10).into()), "note {i}");
+            assert!(row.created.is_some(), "note {i} was created");
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! Leaving a space with one's own records (#156): the records a member created move to another space a chunk at a
 //! time, others' records stay, other members' edits go with the values, and moving again after a crash writes
 //! nothing twice.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -275,7 +275,7 @@ const LINKED: &str = r#"
 version = 1
 [collections.note]
 id = 1
-fields = { body = { tag = 1, type = "text" }, next = { tag = 2, type = "ref<note>", strict = true } }
+fields = { body = { tag = 1, type = "text" }, next = { tag = 2, type = "ref<note>", strict = true }, likes = { tag = 3, type = "i64", merge = "counter" } }
 "#;
 
 /// A member of a team space who leaves for a space of their own, with notes that have strict refs.
@@ -393,57 +393,70 @@ fn a_move_stopped_between_chunks_goes_on_with_its_strict_refs() {
 fn a_refused_copy_counts_until_its_records_are_there() {
     let (mut s, _, team, mine) = linked();
     s.note_backend_epoch([1; 16]).unwrap();
-    let mut make = |s: &mut Store, body: &str| s.write(team, |w| w.create("note", [("body", body.into())])).unwrap().0;
-    let [a, b, c] = ["a", "b", "c"].map(|n| make(&mut s, n));
+    let make = |s: &mut Store, body: &str| s.write(team, |w| w.create("note", [("body", body.into())])).unwrap().0;
+    let [first, marked, gone] = ["a", "b", "c"].map(|n| make(&mut s, n));
     let refuse = |s: &mut Store, space| {
         let change = s.pending(space, 100).unwrap().last().unwrap().change_id;
         s.reject(change, "forbidden", "not yet").unwrap();
     };
-    s.copy_records(team, mine, &[note(a)]).unwrap();
+    s.copy_records(team, mine, &[note(first)]).unwrap();
     refuse(&mut s, mine);
     assert_eq!(s.refused_copies(team, mine).unwrap(), 1);
     // Copied again, it counts no more, and neither does the tombstone after its own second try.
-    s.copy_records(team, mine, &[note(a)]).unwrap();
+    s.copy_records(team, mine, &[note(first)]).unwrap();
     assert_eq!(s.refused_copies(team, mine).unwrap(), 0);
-    s.mark_moved(team, mine, &[note(a)]).unwrap();
+    s.mark_moved(team, mine, &[note(first)]).unwrap();
     refuse(&mut s, team);
     assert_eq!((s.refused_copies(team, mine).unwrap(), s.refused_marks(team, mine).unwrap()), (0, 1));
-    s.mark_moved(team, mine, &[note(a)]).unwrap();
+    s.mark_moved(team, mine, &[note(first)]).unwrap();
     assert_eq!((s.refused_copies(team, mine).unwrap(), s.refused_marks(team, mine).unwrap()), (0, 0));
 
     // Marked before its copy was refused: live in neither space, so it counts.
-    s.move_records(team, mine, &[note(b)]).unwrap();
+    s.move_records(team, mine, &[note(marked)]).unwrap();
     refuse(&mut s, mine);
     assert_eq!(s.refused_copies(team, mine).unwrap(), 1);
     // Edits of a copy the server refused count too, until they are there.
-    s.write(team, |w| w.restore("note", b)).unwrap();
-    s.copy_records(team, mine, &[note(b)]).unwrap();
+    s.write(team, |w| w.restore("note", marked)).unwrap();
+    s.copy_records(team, mine, &[note(marked)]).unwrap();
     assert_eq!(s.refused_copies(team, mine).unwrap(), 0);
-    s.write(team, |w| w.set("note", b, "body", "edited")).unwrap();
-    s.copy_records(team, mine, &[note(b)]).unwrap();
+    s.write(team, |w| w.set("note", marked, "body", "edited")).unwrap();
+    s.copy_records(team, mine, &[note(marked)]).unwrap();
     refuse(&mut s, mine);
     assert_eq!(s.refused_copies(team, mine).unwrap(), 2, "both changes wrote a record that lacks something");
-    s.copy_records(team, mine, &[note(b)]).unwrap();
+    s.copy_records(team, mine, &[note(marked)]).unwrap();
     assert_eq!(s.refused_copies(team, mine).unwrap(), 0);
 
     // Deleted where it was: nothing to bring over any more.
-    s.copy_records(team, mine, &[note(c)]).unwrap();
+    s.copy_records(team, mine, &[note(gone)]).unwrap();
     refuse(&mut s, mine);
     assert_eq!(s.refused_copies(team, mine).unwrap(), 1);
-    s.write(team, |w| w.delete("note", c)).unwrap();
+    s.write(team, |w| w.delete("note", gone)).unwrap();
     assert_eq!(s.refused_copies(team, mine).unwrap(), 0);
 
     // Taken once and refused after a server restore: shown here, but the server doesn't have it.
-    let d = make(&mut s, "d");
-    s.copy_records(team, mine, &[note(d)]).unwrap();
-    for (seq, cs) in s.pending(mine, 100).unwrap().iter().enumerate() {
-        s.ack(cs.change_id, Seq(seq as u64 + 1)).unwrap();
-    }
+    // A counter names no change it counted, and what the device notes about a create it is done with goes in time.
+    let mut seq = 0;
+    let mut take = |s: &mut Store| {
+        for cs in s.pending(mine, 100).unwrap() {
+            seq += 1;
+            s.ack(cs.change_id, Seq(seq)).unwrap();
+        }
+        seq
+    };
+    let shown = make(&mut s, "d");
+    s.copy_records(team, mine, &[note(shown)]).unwrap();
+    take(&mut s);
+    s.write(team, |w| w.add("note", shown, "likes", 1)).unwrap();
+    s.copy_records(team, mine, &[note(shown)]).unwrap();
+    take(&mut s);
     s.note_backend_epoch([2; 16]).unwrap();
-    let again = s.pending_within(mine, 100, usize::MAX).unwrap().last().unwrap().change_id;
-    s.reject(again, "forbidden", "no").unwrap();
-    assert!(s.get(mine, "note", d).unwrap().is_some_and(|r| !r.deleted));
-    assert_eq!(s.refused_copies(team, mine).unwrap(), 1);
+    let queue = s.pending_within(mine, 100, usize::MAX).unwrap();
+    let [.., created, liked] = &queue[..] else { panic!("{queue:?}") };
+    s.reject(liked.change_id, "forbidden", "no").unwrap();
+    assert_eq!(s.refused_copies(team, mine).unwrap(), 1, "the like");
+    s.reject(created.change_id, "forbidden", "no").unwrap();
+    assert_eq!(s.refused_copies(team, mine).unwrap(), 2, "and the note");
+    assert!(s.get(mine, "note", shown).unwrap().is_some_and(|r| !r.deleted));
 }
 
 /// A part refused as too large goes again only while nothing else wrote its records: an edit made since stays.
@@ -452,7 +465,7 @@ fn a_refused_part_does_not_go_again_over_an_edit() {
     for edited in [false, true] {
         let (mut s, _, _, mine) = linked();
         let ids: Vec<_> = (0..4).map(RecordId::new_v7).collect();
-        let (_, change) = s
+        let ((), change) = s
             .write(mine, |w| {
                 w.mutation(LEAVE_MUTATION, 1, Value::Null);
                 ids.iter().try_for_each(|id| w.create_with_id("note", *id, [("body", "x".repeat(100).into())]))
@@ -471,4 +484,33 @@ fn a_refused_part_does_not_go_again_over_an_edit() {
             assert!(sent.len() >= 2, "{sent:?}");
         }
     }
+}
+
+/// The same long after, when the device no longer notes which changes it had applied: the copy itself tells.
+#[test]
+fn a_refused_copy_still_shown_counts_for_good() {
+    let schema = Arc::new(Schema::from_toml(LINKED).unwrap());
+    let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+    let open = || Store::open_in_memory(schema.clone(), clock.clone()).unwrap();
+    let (mut s, mut other) = (open(), open());
+    let (team, mine) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    s.note_backend_epoch([1; 16]).unwrap();
+    let (id, _) = s.write(team, |w| w.create("note", [("body", "a".into())])).unwrap();
+    s.copy_records(team, mine, &[note(id)]).unwrap();
+    let copy = s.pending(mine, 1).unwrap()[0].change_id;
+    s.ack(copy, Seq(1)).unwrap();
+    s.note_backend_epoch([2; 16]).unwrap();
+    s.reject(copy, "forbidden", "no").unwrap();
+    assert_eq!(s.refused_copies(team, mine).unwrap(), 1);
+
+    clock.0.fetch_add(2 * teisync_store::ACKED_RETAIN_MS, Ordering::Relaxed);
+    let (_, late) = s.write(mine, |w| w.create("note", [("body", "b".into())])).unwrap();
+    s.ack(late.unwrap(), Seq(2)).unwrap();
+    other.write(mine, |w| w.create("note", [("body", "c".into())])).unwrap();
+    for seq in [3, 4] {
+        let theirs = other.pending(mine, 1).unwrap().remove(0);
+        s.apply_remote(mine, &[(Seq(seq), theirs)]).unwrap();
+        clock.0.fetch_add(24 * 3_600_000, Ordering::Relaxed);
+    }
+    assert_eq!(s.refused_copies(team, mine).unwrap(), 1);
 }

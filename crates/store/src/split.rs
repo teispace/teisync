@@ -27,7 +27,7 @@ pub(crate) const PART_BYTES: usize = 15 * (64 << 10) - (2 << 10);
 
 /// What an op takes in the change that carries it: as a private space seals it, which is never less than what a
 /// readable or server space sends.
-pub(crate) fn op_bytes(op: &Op) -> Result<usize, StoreError> {
+fn op_bytes(op: &Op) -> Result<usize, StoreError> {
     let n = match pb::OpMsg::try_from(op.clone()) {
         Ok(msg) => msg.encoded_len(),
         // One the wire can't carry fails where it is sent.
@@ -37,13 +37,12 @@ pub(crate) fn op_bytes(op: &Op) -> Result<usize, StoreError> {
 }
 
 /// What one change of a copy or an import takes.
-pub(crate) struct Room<'a> {
+#[derive(Clone, Copy)]
+pub(crate) struct Room {
     /// The most records.
     pub(crate) records: usize,
-    /// The most bytes, as `weigh` counts them.
+    /// The most bytes, as [`op_bytes`] counts them.
     pub(crate) bytes: usize,
-    /// How many bytes the change carries for an op, with what the store writes along with it.
-    pub(crate) weigh: &'a dyn Fn(&Op) -> Result<usize, StoreError>,
     /// Whether the space's server checks strict refs.
     pub(crate) strict: bool,
 }
@@ -58,11 +57,11 @@ pub(crate) fn strict_target(schema: &Schema, coll: CollectionId, tag: FieldTag, 
 /// The changes `ops` go as: one when they fit, and otherwise several of at most [`MAX_CHANGE_OPS`] ops and what `room`
 /// says (more records or bytes only for one record, or a circle of strict refs), in the order to write them. Fails with
 /// [`StoreError::TooLarge`] when no order of changes would pass.
-pub(crate) fn split(schema: &Schema, ops: Vec<Op>, room: &Room<'_>) -> Result<Vec<Vec<Op>>, StoreError> {
+pub(crate) fn split(schema: &Schema, ops: Vec<Op>, room: Room) -> Result<Vec<Vec<Op>>, StoreError> {
     if ops.is_empty() {
         return Ok(Vec::new());
     }
-    let all = Part::of(schema, ops, room)?;
+    let all = Part::of(schema, ops)?;
     if Part::default().takes(&all, room) {
         return Ok(vec![all.ops]);
     }
@@ -70,7 +69,7 @@ pub(crate) fn split(schema: &Schema, ops: Vec<Op>, room: &Room<'_>) -> Result<Ve
     let mut circles = in_order(schema, &makes, room.strict);
     let mut opened = false;
     for circle in circles.iter().filter(|c| c.len() > 1) {
-        let bytes = circle.iter().filter_map(|i| makes.get(*i)).map(room.weigh).sum::<Result<usize, _>>()?;
+        let bytes = circle.iter().filter_map(|i| makes.get(*i)).map(op_bytes).sum::<Result<usize, _>>()?;
         if circle.len() > MAX_CHANGE_OPS || bytes > room.bytes {
             open(schema, &mut makes, circle, &mut rest);
             opened = true;
@@ -93,7 +92,7 @@ pub(crate) fn split(schema: &Schema, ops: Vec<Op>, room: &Room<'_>) -> Result<Ve
     let mut out = Vec::new();
     let mut part = Part::default();
     for ops in together.into_iter().chain(rest.into_iter().map(|op| vec![op])) {
-        let more = Part::of(schema, ops, room)?;
+        let more = Part::of(schema, ops)?;
         if !part.takes(&more, room) && !part.ops.is_empty() {
             out.push(std::mem::take(&mut part).ops);
         }
@@ -114,17 +113,17 @@ struct Part {
 }
 
 impl Part {
-    fn of(schema: &Schema, ops: Vec<Op>, room: &Room<'_>) -> Result<Self, StoreError> {
+    fn of(schema: &Schema, ops: Vec<Op>) -> Result<Self, StoreError> {
         Ok(Self {
             count: ops.iter().map(|op| written(schema, op)).sum(),
-            bytes: ops.iter().map(room.weigh).sum::<Result<usize, _>>()?,
+            bytes: ops.iter().map(op_bytes).sum::<Result<usize, _>>()?,
             records: ops.iter().filter_map(key).collect(),
             ops,
         })
     }
 
     /// Whether `more` fits in it as well.
-    fn takes(&self, more: &Self, room: &Room<'_>) -> bool {
+    fn takes(&self, more: &Self, room: Room) -> bool {
         self.count + more.count <= MAX_CHANGE_OPS
             && self.bytes + more.bytes <= room.bytes
             && self.records.len() + more.records.difference(&self.records).count() <= room.records
@@ -281,7 +280,7 @@ fields = { next = { tag = 1, type = "ref<signed>", strict = true }, sig = { tag 
 "#;
 
     fn cut(schema: &Schema, ops: Vec<Op>, records: usize, strict: bool) -> Result<Vec<Vec<Op>>, StoreError> {
-        split(schema, ops, &Room { records, bytes: usize::MAX, weigh: &op_bytes, strict })
+        split(schema, ops, Room { records, bytes: usize::MAX, strict })
     }
 
     fn rec(n: usize) -> RecordId {
@@ -381,9 +380,7 @@ fields = { next = { tag = 1, type = "ref<signed>", strict = true }, sig = { tag 
     #[test]
     fn parts_hold_so_many_bytes() {
         let s = Schema::from_toml(SCHEMA).unwrap();
-        let parts = |ops: Vec<Op>, bytes| {
-            split(&s, ops, &Room { records: 100, bytes, weigh: &op_bytes, strict: true }).unwrap()
-        };
+        let parts = |ops: Vec<Op>, bytes| split(&s, ops, Room { records: 100, bytes, strict: true }).unwrap();
         let one = op_bytes(&creates(1, 1, |_| Some(1))[0]).unwrap();
         for (bytes, want) in
             [(10 * one, vec![10]), (4 * one, vec![4, 4, 2]), (4 * one - 1, vec![3, 3, 3, 1]), (1, vec![1; 10])]

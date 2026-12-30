@@ -297,6 +297,16 @@ pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) 
         }
     }
     ops.extend(redirect);
+    // The target holds edits of a record whose create the server refused: they alone would leave it without an author.
+    // It is created now, with the fields they don't have.
+    if theirs.created.is_none() {
+        let (sets, rest): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(|op| matches!(op, Op::Set { .. }));
+        let fields = sets.into_iter().filter_map(|op| match op {
+            Op::Set { tag, value, .. } => Some((tag, value)),
+            _ => None,
+        });
+        ops = std::iter::once(Op::Create { coll, rec, fields: fields.collect() }).chain(rest).collect();
+    }
     ops
 }
 
@@ -370,6 +380,7 @@ mod tests {
         let at = |ms| Stamp::new(Hlc::new(ms, 0), DeviceId::from_bytes([1; 16]));
         let record = |ms, v: i64| {
             let mut r = Record::new(c.id, RecordId::from_bytes([2; 16]));
+            r.created = Some(at(1));
             for tag in [FieldTag(1), FieldTag(2)] {
                 r.fields
                     .insert(tag, FieldState::Map(BTreeMap::from([("ana".to_owned(), (at(ms), Some(Value::I64(v))))])));
