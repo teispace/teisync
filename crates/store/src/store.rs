@@ -92,6 +92,7 @@ impl Store {
         conn.set_prepared_statement_cache_capacity(crate::sql::CACHE_CAPACITY);
         crate::fts::register(&conn)?;
         engine::prepare(&conn, &schema)?;
+        recent::follow_schema(&mut conn, &schema)?;
         // What an earlier build stored as unknown and this one knows applies now (design §4.3).
         crate::unknown::replay(&mut conn, &schema, wall.now_ms())?;
         let device = if let Some(b) = meta(&conn, "device_id")? {
@@ -465,13 +466,13 @@ impl Store {
         let wall = self.wall.now_ms();
         let tx = self.conn.transaction()?;
         let mut tags = ChangeTags::default();
-        let recency = self.schema.collections.values().any(|c| c.load.recent().is_some());
+        let hears = indexed.is_some() && recent::hears(&tx, &self.schema)?;
         for (n, (seq, cs)) in changes.iter().enumerate() {
             // The server already checked drift; a far-ahead stamp just doesn't move our clock.
             let _ = self.clock.observe(cs.hlc, wall);
             let contents = Contents::of(cs);
             match indexed {
-                Some(months) if recency => {
+                Some(months) if hears => {
                     recent::note(&tx, &self.schema, space, *seq, &contents, months.get(n))?;
                 }
                 None if !advance => recent::note_own(&tx, &self.schema, space, *seq, &contents)?,
@@ -1240,7 +1241,7 @@ pub(crate) fn rebuild_records(
         let base = load_base(conn, space, coll, id)?;
         // An evicted record shows again only once the server sends it whole (a fetch, a snapshot, a window, a
         // bucket): then it is an ordinary record again.
-        if schema.by_id(coll).is_some_and(|c| c.load.recent().is_some()) && recent::is_evicted(conn, space, coll, id)? {
+        if recent::is_evicted(conn, space, coll, id)? {
             if base.is_none() {
                 continue;
             }

@@ -1175,3 +1175,236 @@ fn a_create_over_an_evicted_record_is_asked_for() {
     s.fetched_changes(space, Seq(2), &made, &[(RIDE, id)], true).unwrap();
     assert_eq!(title_of(&s, space, id), "over it");
 }
+
+/// A store on disk that an app opens with one schema after another: a private or readable space whose log it follows.
+struct App {
+    path: std::path::PathBuf,
+    wall: Arc<Wall>,
+    space: SpaceId,
+    account: AccountId,
+    mode: SpaceMode,
+}
+
+impl App {
+    fn new(name: &str, mode: SpaceMode, now: u64) -> Self {
+        let dir = std::env::temp_dir().join(format!("teisync-recent-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self {
+            path: dir.join("store.db"),
+            wall: Arc::new(Wall(AtomicU64::new(now))),
+            space: SpaceId::new_v7(1),
+            account: AccountId::new_random(),
+            mode,
+        }
+    }
+
+    fn open(&self, schema: &str) -> Store {
+        let schema = Arc::new(Schema::from_toml(schema).unwrap());
+        let mut s = Store::open(&self.path, schema, self.wall.clone()).unwrap();
+        let (space, mode) = (self.space, self.mode);
+        let g = SpaceGrant { space, kind: "team".into(), mode, status: SpaceStatus::Active, role: 2, parent: None };
+        s.set_grants(self.account, &[g]).unwrap();
+        s
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = self.path.parent().map(std::fs::remove_dir_all);
+    }
+}
+
+/// [`SCHEMA`] as a later version `n`, with `load` as given in place of its line (empty: dropped).
+fn version(n: u32, load: &str) -> String {
+    let load = if load.is_empty() { String::new() } else { format!("load = {load}\n") };
+    SCHEMA
+        .replace("version = 1", &format!("version = {n}"))
+        .replace("load = { instant_within = \"90d\", by = \"started\" }\n", &load)
+}
+
+fn like(id: RecordId) -> Op {
+    Op::Add { coll: RIDE, rec: id, tag: FieldTag(3), delta: 1 }
+}
+
+fn likes(s: &Store, space: SpaceId, id: RecordId) -> Value {
+    s.get(space, "ride", id).unwrap().unwrap().get("likes")
+}
+
+#[test]
+fn a_schema_that_drops_load_brings_a_private_spaces_records_back_whole() {
+    let start = 1_600_000_000_000;
+    let app = App::new("drops", SpaceMode::Private, start);
+    let (space, id) = (app.space, RecordId::new_v7(start));
+    let mut server = Server::default();
+    let mut log = vec![
+        server.change(space, start, vec![ride(id, "ride", start)]),
+        server.change(space, start + 1, vec![chunk(id, start, 5)]),
+        server.change(space, start + 2, vec![like(id)]),
+    ];
+    {
+        let mut s = app.open(SCHEMA);
+        take_private(&mut s, space, &log);
+        app.wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        assert!(s.is_evicted(space, "ride", id).unwrap());
+    }
+    // The last pass was just now: the new schema has one run all the same.
+    let mut s = app.open(&version(2, ""));
+    s.evict_old_if_due().unwrap();
+    assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, id)]);
+    // Changes that come before the record is back, one from a device whose schema has no `load` either (no months
+    // index: the server can't hand it back), and one written here: none shows until the record is whole.
+    let by_index = server.change(space, start + 3, vec![like(id)]);
+    let unindexed = server.change(space, start + 4, vec![like(id), chunk(id, start + 10_000, 5)]);
+    let month = BTreeSet::from([id.created_month().unwrap()]);
+    let both = [by_index.clone(), unindexed];
+    s.apply_remote_months(space, &both, &[], &[month, BTreeSet::new()]).unwrap();
+    s.write(space, |w| w.set("ride", id, "title", "written here")).unwrap();
+    assert!(s.get(space, "ride", id).unwrap().is_none() && points(&s, space, id) == 0);
+
+    // An answer from before them, or without the one the server can hand back, isn't the whole record.
+    s.fetched_changes(space, Seq(3), &log, &[(RIDE, id)], false).unwrap();
+    assert!(s.is_evicted(space, "ride", id).unwrap());
+    assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, id)], "asked for again");
+    s.fetched_changes(space, Seq(5), &log, &[(RIDE, id)], false).unwrap();
+    assert!(s.is_evicted(space, "ride", id).unwrap());
+
+    log.push(by_index);
+    s.fetched_changes(space, Seq(5), &log, &[(RIDE, id)], false).unwrap();
+    assert!(!s.is_evicted(space, "ride", id).unwrap());
+    assert_eq!(title_of(&s, space, id), "written here");
+    assert_eq!((likes(&s, space, id), points(&s, space, id)), (Value::I64(3), 10));
+    app.wall.0.store(start + 200 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(!s.is_evicted(space, "ride", id).unwrap(), "it stays from then on");
+}
+
+#[test]
+fn a_change_after_load_was_dropped_waits_for_a_readable_spaces_record_to_come_back() {
+    let start = 1_600_000_000_000;
+    let app = App::new("drops-readable", SpaceMode::Readable, start);
+    let (space, id) = (app.space, RecordId::new_v7(start));
+    let mut server = Server::default();
+    {
+        let mut s = app.open(SCHEMA);
+        s.apply_remote(space, &[server.change(space, start, vec![ride(id, "ride", start)])]).unwrap();
+        app.wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        assert!(s.is_evicted(space, "ride", id).unwrap());
+    }
+    let before = server.records[&id].clone();
+    let mut s = app.open(&version(2, ""));
+    s.evict_old().unwrap();
+    s.apply_remote(space, &[server.change(space, start + 1, vec![like(id)])]).unwrap();
+    assert!(s.get(space, "ride", id).unwrap().is_none(), "not a record of its count alone");
+    s.fetched(space, Seq(1), &[before], &[], &[], false).unwrap();
+    assert!(s.is_evicted(space, "ride", id).unwrap(), "an answer from before the change isn't taken");
+    s.fetched(space, Seq(2), &[server.records[&id].clone()], &[], &[], false).unwrap();
+    assert_eq!((title_of(&s, space, id), likes(&s, space, id)), ("ride".into(), Value::I64(1)));
+}
+
+#[test]
+fn a_schema_that_loads_by_recency_again_keeps_a_private_record_changed_meanwhile() {
+    let start = 1_600_000_000_000;
+    let app = App::new("again", SpaceMode::Private, start);
+    let (space, id, later) = (app.space, RecordId::new_v7(start), RecordId::new_v7(start + 1));
+    let mut server = Server::default();
+    take_private(&mut app.open(SCHEMA), space, &[server.change(space, start, vec![ride(id, "ride", start)])]);
+    {
+        // Nothing sealed for this schema names months, so the server can't hand this change back.
+        let mut s = app.open(&version(2, ""));
+        take_private(&mut s, space, &[server.change(space, start + 1, vec![like(id)])]);
+    }
+    let mut s = app.open(&version(3, "{ instant_within = \"90d\", by = \"started\" }"));
+    take_private(&mut s, space, &[server.change(space, start + 2, vec![ride(later, "later", start)])]);
+    app.wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(!s.is_evicted(space, "ride", id).unwrap());
+    assert_eq!(likes(&s, space, id), Value::I64(1));
+    assert!(s.is_evicted(space, "ride", later).unwrap(), "one made since is let go of");
+}
+
+#[test]
+fn a_schema_that_gains_load_keeps_the_private_records_already_there() {
+    let start = 1_600_000_000_000;
+    let app = App::new("gains", SpaceMode::Private, start);
+    let (space, id, later) = (app.space, RecordId::new_v7(start), RecordId::new_v7(start + 1));
+    let mut server = Server::default();
+    let made = server.change(space, start, vec![ride(id, "ride", start)]);
+    take_private(&mut app.open(&version(1, "")), space, &[made]);
+    let mut s = app.open(&version(2, "{ instant_within = \"90d\", by = \"started\" }"));
+    let more = [
+        server.change(space, start + 1, vec![like(id)]),
+        server.change(space, start + 2, vec![ride(later, "later", start)]),
+    ];
+    take_private(&mut s, space, &more);
+    app.wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(!s.is_evicted(space, "ride", id).unwrap(), "its create named no month");
+    assert!(s.is_evicted(space, "ride", later).unwrap());
+    s.fetched_changes(space, Seq(3), &more, &[(RIDE, later)], false).unwrap();
+    assert_eq!(title_of(&s, space, later), "later");
+}
+
+#[test]
+fn a_private_record_a_schema_dates_or_keeps_otherwise_comes_back_whole() {
+    let start = 1_600_000_000_000;
+    for (name, load, kept) in [
+        ("window", "{ instant_within = \"150d\", by = \"started\" }", true),
+        ("by", "{ instant_within = \"90d\", by = \"likes\" }", false),
+    ] {
+        let app = App::new(name, SpaceMode::Private, start);
+        let (space, id) = (app.space, RecordId::new_v7(start));
+        let mut server = Server::default();
+        let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+        {
+            let mut s = app.open(SCHEMA);
+            take_private(&mut s, space, &log);
+            app.wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+            s.evict_old().unwrap();
+        }
+        let mut s = app.open(&version(2, load));
+        s.evict_old_if_due().unwrap();
+        assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, id)], "{name}");
+        log.push(server.change(space, start + 1, vec![like(id)]));
+        take_private(&mut s, space, &log[1..]);
+        s.fetched_changes(space, Seq(2), &log, &[(RIDE, id)], false).unwrap();
+        assert_eq!((title_of(&s, space, id), likes(&s, space, id)), ("ride".into(), Value::I64(1)), "{name}");
+        // Dated by its likes now, it is old again: it goes once more, and isn't asked for over and over.
+        s.evict_old().unwrap();
+        assert_eq!(s.is_evicted(space, "ride", id).unwrap(), !kept, "{name}");
+        s.evict_old().unwrap();
+        assert!(s.due_fetches(10).unwrap().is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn an_evicted_record_waits_while_the_schema_doesnt_have_its_collection() {
+    let start = 1_600_000_000_000;
+    let app = App::new("removed", SpaceMode::Private, start);
+    let (space, id) = (app.space, RecordId::new_v7(start));
+    let mut server = Server::default();
+    let log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    {
+        let mut s = app.open(SCHEMA);
+        take_private(&mut s, space, &log);
+        app.wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        assert!(s.is_evicted(space, "ride", id).unwrap());
+    }
+    {
+        let without = "version = 2\n[collections.note]\nid = 3\nfields = { at = { tag = 1, type = \"i64\" } }\n";
+        let mut s = app.open(without);
+        s.evict_old().unwrap();
+        assert!(s.due_fetches(10).unwrap().is_empty(), "nothing here could make it again");
+        s.apply_remote_months(space, &[server.change(space, start + 1, vec![like(id)])], &[], &[BTreeSet::new()])
+            .unwrap();
+    }
+    let mut s = app.open(&version(3, ""));
+    assert!(s.get(space, "ride", id).unwrap().is_none());
+    s.evict_old().unwrap();
+    assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, id)]);
+    s.fetched_changes(space, Seq(2), &log, &[(RIDE, id)], false).unwrap();
+    assert_eq!((title_of(&s, space, id), likes(&s, space, id)), ("ride".into(), Value::I64(1)));
+}

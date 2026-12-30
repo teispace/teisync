@@ -735,6 +735,13 @@ since the server opens old values by it.
     window, widens it or dates by another field; a space whose fetch fails waits for the next change, the others go
     on. A whole record that arrives otherwise (a snapshot, a window, a bucket) is an ordinary record again. Only a
     series' chunks leave a fetch's changes. Search (§14.2 B6) follows by its triggers.
+  - **A schema that changes `load`** (dropped, added, another window or `by`): the device runs a full pass when it
+    opens with it. A record is evicted while it has its marker, whatever the schema says by then: changes to it wait as
+    above until it is back, so it never shows in part. Without `load` a device seals no months index, so in a private
+    space others keep such a change for a record they evicted, and hold whole one they still have; it forgets which
+    changes to the records it holds the server can hand back, so they stay whole if a later schema has `load` again, as
+    do the private records a device held before the collection had `load`. An evicted record of a collection the
+    schema no longer has isn't asked for; its marker waits for a schema that has the collection.
   - **Storage.** What stays of an evicted record is its marker (about 60 bytes, about 25 more in a private space)
     and the ids of the changes it applied (`_ts_applied`, kept for every change). A simulated five-year account (a
     ride a day with a 300-point track, `crates/store/tests/recent.rs`) used 0.41 MB after one year and 0.63 MB after

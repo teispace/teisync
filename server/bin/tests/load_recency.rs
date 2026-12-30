@@ -637,3 +637,36 @@ async fn an_old_ride_opens_while_a_removal_waits_for_an_admin() {
 async fn an_old_ride_of_a_space_under_a_parent_opens_while_a_removal_waits_for_an_admin() {
     an_old_ride_opens_while_a_removal_waits(true).await;
 }
+
+/// The server, then the apps are updated to a schema that drops `load` from the collection: a private space's old rides
+/// come back unasked, whole, with the changes made while they were away by a device of either schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_update_that_drops_load_brings_a_private_spaces_old_rides_back() {
+    let updated = SCHEMA
+        .replace("version = 1", "version = 2")
+        .replace("load = { instant_within = \"90d\", by = \"started\", else = \"lazy\" }\n", "");
+    let server = common::start(&updated).await;
+    let names = ["ana", "bo"].map(common::subject);
+    let (mut clients, accounts, space) = private_space(&server, SCHEMA, &names).await;
+    let old = old_ride(&clients[0], &clients[1], space).await;
+    let track = Points::new(2, (0..20).flat_map(|i| [i * 1000, 277_000_000 + i]).collect()).unwrap();
+    clients[0].append_series(space, "track", old, &track).unwrap();
+    clients[0].write(space, |w| w.add("ride", old, "likes", 1)).unwrap();
+    let uploaded = |c: &Client| c.read(teisync::Store::pending_spaces).unwrap().is_empty();
+    eventually("the track and the like upload", || uploaded(&clients[0])).await;
+
+    // Ana's app is updated first: what she changes names no month from then on, and Bo's device keeps it.
+    drop(clients.remove(0));
+    let ana = reopen(&server, &updated, &names[0], &accounts[0]).await;
+    eventually("ana holds the old ride", || field(&ana, space, old, "likes") == Some(Value::I64(1))).await;
+    ana.write(space, |w| w.add("ride", old, "likes", 1)).unwrap();
+    let marker = ana.write(space, |w| w.create("ride", [("title", "after".into())])).unwrap().0;
+    eventually("bo hears of it", || field(&clients[0], space, marker, "title").is_some()).await;
+    assert!(clients[0].read(|s| s.is_evicted(space, "ride", old)).unwrap());
+
+    drop(clients.remove(0));
+    let bo = reopen(&server, &updated, &names[1], &accounts[1]).await;
+    eventually("the old ride is back", || field(&bo, space, old, "title").is_some()).await;
+    assert_eq!(field(&bo, space, old, "title"), Some("lakeside".into()));
+    assert_eq!((field(&bo, space, old, "likes"), points(&bo, space, old)), (Some(Value::I64(2)), 20));
+}
