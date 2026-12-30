@@ -121,6 +121,14 @@ impl Record {
         }
     }
 
+    /// The record without what its fields hold: enough to tell whether it exists, is deleted or redirects, now and
+    /// after any ops applied to it. It takes a few bytes a field, however large the record is.
+    #[must_use]
+    pub fn outline(mut self) -> Self {
+        self.fields = self.fields.into_iter().map(|(tag, state)| (tag, state.outline())).collect();
+        self
+    }
+
     /// Whether it's deleted.
     pub fn is_deleted(&self) -> bool {
         self.deleted.0

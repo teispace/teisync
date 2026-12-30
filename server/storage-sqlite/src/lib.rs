@@ -5449,6 +5449,27 @@ impl SpaceWrite for SqliteWrite {
         .await
     }
 
+    async fn record_sizes(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<u64>>, StoreError> {
+        let (t, s, keys) = (self.tenant, self.info.id, keys.to_vec());
+        self.run(move |conn| {
+            // SQLite reads a blob's length from the row's header, not its pages.
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT LENGTH(body) FROM records
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec = ?4",
+                )
+                .db()?;
+            keys.into_iter()
+                .map(|key| {
+                    let p = params![t.as_bytes(), s.as_bytes(), key.coll.0, key.rec.as_bytes()];
+                    let n: Option<i64> = stmt.query_row(p, |r| r.get(0)).optional().db()?;
+                    n.map(|n| u64::try_from(n).map_err(|_| corrupt("record size"))).transpose()
+                })
+                .collect()
+        })
+        .await
+    }
+
     async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
         let (t, s, keys) = (self.tenant, self.info.id, keys.to_vec());
         self.run(move |conn| {

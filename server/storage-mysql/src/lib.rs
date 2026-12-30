@@ -5925,6 +5925,29 @@ impl SpaceWrite for MyWrite {
         u64::try_from(n.unwrap_or(0)).map_err(|_| corrupt("record count"))
     }
 
+    async fn record_sizes(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<u64>>, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        let tx = self.tx()?;
+        let mut found: HashMap<RecordKey, u64> = HashMap::with_capacity(keys.len());
+        for chunk in keys.chunks(CHUNK) {
+            let sql = format!(
+                "SELECT coll, rec, CAST(LENGTH(body) AS SIGNED) FROM records
+                 WHERE tenant_id = ? AND space_id = ? AND (coll, rec) IN ({})",
+                marks(chunk.len(), 2)
+            );
+            let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+            for k in chunk {
+                p.extend([int(k.coll.0), b(k.rec.as_bytes())]);
+            }
+            for r in tx.exec::<Row, _, _>(sql, p).await.my()? {
+                let coll = CollectionId(u32::try_from(get::<i64>(&r, 0)?).map_err(|_| corrupt("collection id"))?);
+                let key = RecordKey { coll, rec: Columns::id(&r, 1, RecordId::from_slice, "record id")? };
+                found.insert(key, u64::try_from(get::<i64>(&r, 2)?).map_err(|_| corrupt("record size"))?);
+            }
+        }
+        Ok(keys.iter().map(|k| found.get(k).copied()).collect())
+    }
+
     async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
         let (t, s) = (self.tenant, self.info.id);
         read_records(self.tx()?, t, s, keys).await

@@ -101,13 +101,8 @@ impl Store {
         }
         out.records = writes.len();
         for batch in writes.chunks(IMPORT_BATCH) {
-            self.write(into, |w| {
-                w.mutation(IMPORT_MUTATION, 1, Value::Null);
-                for op in batch.iter().flat_map(|r| r.ops.iter()) {
-                    w.push_op(op.clone())?;
-                }
-                Ok(())
-            })?;
+            let ops: Vec<Op> = batch.iter().flat_map(|r| r.ops.iter().cloned()).collect();
+            self.write_ops(into, IMPORT_MUTATION, &Value::Null, &ops)?;
         }
         Ok(out)
     }
@@ -167,10 +162,7 @@ impl Store {
         // A collection that keeps only its latest entries takes one key per write.
         let per_write = if c.latest() { 1 } else { IMPORT_BATCH };
         for batch in ops.chunks(per_write) {
-            self.write(into, |w| {
-                w.mutation(IMPORT_MUTATION, 1, Value::Null);
-                batch.iter().try_for_each(|op| w.push_op(op.clone()))
-            })?;
+            self.write_ops(into, IMPORT_MUTATION, &Value::Null, batch)?;
         }
         Ok(())
     }

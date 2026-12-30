@@ -11,7 +11,8 @@ use teisync_merge::{ChangeSet, Record};
 use teisync_schema::Schema;
 use teisync_storage::{AccountHold, RecordKey, SpaceLimits, SpaceWrite};
 
-use crate::materialise::{apply, load, record_op};
+use crate::materialise::{apply, record_op};
+use crate::stored::Stored;
 use crate::{CoreError, PlanLimit};
 
 /// One collection's limits, each with what it holds now: (limit, live records).
@@ -29,7 +30,7 @@ pub(crate) struct RecordLimits<'s> {
     schema: &'s Schema,
     /// Per limited collection the push touches.
     counts: BTreeMap<CollectionId, Caps>,
-    /// The touched records of limited collections; `None` while there is none.
+    /// The outlines of the touched records of limited collections; `None` while there is none.
     records: BTreeMap<RecordKey, Option<Record>>,
 }
 
@@ -38,6 +39,7 @@ impl<'s> RecordLimits<'s> {
     /// touch no limited collection.
     pub(crate) async fn load<'c, W: SpaceWrite + Send>(
         w: &mut W,
+        stored: &mut Stored,
         schema: &'s Schema,
         limits: &SpaceLimits,
         account: Option<&AccountHold>,
@@ -68,7 +70,7 @@ impl<'s> RecordLimits<'s> {
             }
             counts.insert(key.coll, caps);
         }
-        Ok(Some(Self { schema, counts, records: load(w, keys).await? }))
+        Ok(Some(Self { schema, counts, records: stored.outlines(w, keys).await? }))
     }
 
     /// Admits `cs` if no limited collection ends up past a limit and more full than before; otherwise says which
@@ -83,7 +85,7 @@ impl<'s> RecordLimits<'s> {
         if next.is_empty() {
             return Ok(());
         }
-        apply(self.schema, &mut next, cs, None);
+        apply(self.schema, &mut next, cs);
         let mut delta: BTreeMap<CollectionId, i64> = BTreeMap::new();
         for (key, after) in &next {
             let was = self.records.get(key).and_then(Option::as_ref).is_some_and(|r| !r.is_deleted());

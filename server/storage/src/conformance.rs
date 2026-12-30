@@ -717,6 +717,20 @@ pub async fn pages_of_large_rows<S: SyncStore>(store: &S, relay: Option<&Relay>)
     assert_eq!(store.records_within(t, s, &[none], 0).await.unwrap(), [RecordSlot::Missing]);
     assert_eq!(store.records_within(t, s, &[], 0).await.unwrap(), []);
 
+    // Their sizes, in the keys' order, without a body: also for more keys than one statement names.
+    let mut w = store.begin_write(t, s).await.unwrap();
+    let sizes = reads(relay, w.record_sizes(&keys), |_| 0).await;
+    assert_eq!(sizes, [Some(ROW as u64), None, Some(ROW as u64), Some(ROW as u64), Some(ROW as u64)]);
+    let absent = (0..5000_u64).map(|n| RecordKey { coll, rec: RecordId::new_v7(n) });
+    let many: Vec<RecordKey> = absent.chain([key(1)]).collect();
+    let sizes = w.record_sizes(&many).await.unwrap();
+    assert!(sizes.len() == 5001 && sizes[..5000].iter().all(Option::is_none) && sizes[5000] == Some(ROW as u64));
+    assert_eq!(w.record_sizes(&[]).await.unwrap(), []);
+    // Another collection's record under the same id is another record.
+    let other = RecordKey { coll: CollectionId(6), rec: recs[0] };
+    assert_eq!(w.record_sizes(&[other]).await.unwrap(), [None]);
+    drop(w);
+
     // Key events and outbox events.
     let alice = AccountId::new_random();
     let payload = |n: usize| noise(n as u64, ROW);

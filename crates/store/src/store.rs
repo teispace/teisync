@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{
     ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, HlcClock, RecordId, Seq, SpaceId, SpaceMode, Stamp,
 };
-use teisync_merge::{ChangeSet, Counted, KvEntry, Op, Record};
+use teisync_merge::{ChangeSet, Counted, KvEntry, MAX_CHANGE_OPS, Op, Record};
 use teisync_schema::{CollectionKind, Schema, sqlite};
 
 use crate::codec::{dec, enc, to_column};
@@ -296,7 +296,9 @@ impl Store {
 
     /// Runs one local transaction in `space`. Every op `f` makes is applied and appended to the outbox in one commit,
     /// except local-only data (a local space, a `sync = false` collection), which is applied and never uploaded.
-    /// Returns `f`'s result and the change id (`None` when nothing goes to the server).
+    /// Returns `f`'s result and the change id (`None` when nothing goes to the server). A write of more than
+    /// [`MAX_CHANGE_OPS`] ops for the server, which would refuse it, fails with [`StoreError::TooLarge`] and changes
+    /// nothing.
     pub fn write<R>(
         &mut self,
         space: SpaceId,
@@ -379,6 +381,12 @@ impl Store {
             ops: std::mem::take(&mut ops),
         };
         cs.squash_adds();
+        if cs.ops.len() > MAX_CHANGE_OPS {
+            return Err(StoreError::TooLarge(format!(
+                "a write of {} ops; at most {MAX_CHANGE_OPS} go in one (write fewer records at a time)",
+                cs.ops.len()
+            )));
+        }
         tx.exec(
             "INSERT INTO _ts_outbox (change_id, space, body) VALUES (?1, ?2, ?3)",
             params![change.as_bytes(), space.as_bytes(), enc(&cs)?],
@@ -388,6 +396,23 @@ impl Store {
         tags.outbox = true;
         self.notify(&tags);
         Ok((out, Some(change)))
+    }
+
+    /// Writes `ops` into `space` in the name of `mutation`, as many as one change takes ([`MAX_CHANGE_OPS`]) at a time.
+    pub(crate) fn write_ops(
+        &mut self,
+        space: SpaceId,
+        mutation: &str,
+        args: &teisync_foundation::Value,
+        ops: &[Op],
+    ) -> Result<(), StoreError> {
+        for ops in ops.chunks(MAX_CHANGE_OPS) {
+            self.write(space, |w| {
+                w.mutation(mutation, 1, args.clone());
+                ops.iter().try_for_each(|op| w.push_op(op.clone()))
+            })?;
+        }
+        Ok(())
     }
 
     /// Applies changes the server delivered for `space`, in seq order. Our own changes move from the outbox to the

@@ -1669,6 +1669,11 @@ pub trait SpaceWrite {
     /// How many live (not deleted) materialised records collection `coll` holds in the space.
     fn live_records(&mut self, coll: CollectionId) -> impl Future<Output = Result<u64, StoreError>> + Send;
 
+    /// The stored size of each of `keys`' records in bytes, one slot per key; `None` for one the space doesn't hold.
+    /// No body leaves the database for it. `keys` names no record twice.
+    fn record_sizes(&mut self, keys: &[RecordKey])
+    -> impl Future<Output = Result<Vec<Option<u64>>, StoreError>> + Send;
+
     /// Materialised records, one slot per key (readable and server spaces).
     fn read_records(
         &mut self,

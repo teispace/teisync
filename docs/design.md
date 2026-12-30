@@ -297,7 +297,7 @@ lock and one commit, judging each push as if it had taken the lock after the one
 rules policy and author binding), and answers each with its own results. A group holds one push per device (the
 leader's own first), so a device's pushes keep their order and a change sent twice is judged against its first
 answer. A change that waits for a field key, or doesn't fit the space's or account's bytes, holds back the rest of
-its own push only. One push of the group carries the commit's changes in seq order, so the commit
+its own push only. Pushes that touch too many stored bytes together for one pass (§8.4) run one by one. One push of the group carries the commit's changes in seq order, so the commit
 is published once and no device reads a gap another push would fill later. If the pass can't finish (a key to fetch,
 the space stopped taking writes, a storage error), nothing was written and the pushes run one by one. Nodes still
 take turns on the space's lock, each with its own group. `[sync] group_commit = false` turns it off. Metric:
@@ -2502,12 +2502,16 @@ buffers.
 | Bus fan-out per topic and node (memory and Valkey) | 1024 events | A subscriber that far behind gets `Lagged` and pokes its device, which pulls from storage; the publisher never waits | `[bus] capacity` |
 | A connection's bus and window forwarders | as the outbound queue (frames) | The forwarder waits, so the bus channel above lags instead | `[connection] send_queue_frames` |
 | Changes per push (server) | 1000 | The first 1000 are judged in one transaction; the rest are answered `rejected { kind: quota, retryable }` and the device sends them again after its pause | `[sync] max_push_changes` |
+| Stored records one push writes, or points strict refs at (readable and server spaces) | 8 MiB, sized in the database before any is read | The changes up to there are judged; the rest are answered `rejected { kind: quota, retryable }` and come in the next push, at once. The first change always goes, whatever it touches: its records are read 8 MiB at a time | `[sync] max_push_stored_bytes` |
+| What one commit writes (changes and the records they leave) | 16 MiB, and 4 MiB a record | A push past it goes a smaller part at a time; a change that is past it alone is `rejected { kind: too_large }` for good | fixed |
+| The events a push's changes make | 16 MiB in one commit | The push goes a part at a time; one change's events always go | fixed |
 | A pull page (changes, and key events) | 500 rows and 1 MiB | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
 | A page of stored rows a read returns (records, key events, feed events, search hits) | 8 MiB of bodies, and at least one row | A short page; the caller asks for the rest (a search names only its best hits) | fixed |
 | A page or a window sent to a device | 16 MiB as a frame before compression, the most a device takes | A page of several rows (changes, a snapshot, a bucket) is cut where the frame is full, and the rest follows; a window is refused with `StreamError { kind: too_large }`, and a smaller one published later arrives on its own. Records the device already holds don't count | fixed |
 | Account-feed margin | 5 minutes | A handshake lists what moved since this long before the device's cursor (§6.3); it must outlast any write transaction | `[sync] feed_margin_ms` |
 | An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |
 | A change | 1 MiB | `rejected { kind: too_large }` for good; the device's other changes go on | `[limits] max_change_bytes` |
+| Ops in a change (a device's, a handler's, the backend's) | 10,000 | `rejected { kind: too_large }` for good (`400` for the backend), before a record is read; the device's other changes go on | `[limits] max_change_ops` |
 | A JSON request body (admin, keys, devices, files, sessions) | 4 MiB | `413 Payload Too Large` before the body is read whole | `[limits] max_body_bytes` |
 | File bytes through the `fs` store | the size the URL was signed for | `413`; uploads stream to a temporary file (a chunk or manifest must hash to its address, else `400`) and downloads stream from disk 64 KiB at a time, from a `Range` when asked, so no file is held in memory | per URL |
 | Files one garbage-collection round looks at | 100, leased for 10 minutes | The next round takes the rest at once; a node that stops leaves its lease to lapse and another retries | fixed |
@@ -2521,6 +2525,7 @@ On the device (the engine and the Rust SDK; the bindings sit on top of them):
 | Where | Default | At the bound |
 |---|---|---|
 | One push from the outbox | 100 changes and 1 MiB of stored bodies | The rest wait for the next push; a single larger change goes alone. The batch stays well under the server's frame limit |
+| Ops in one write | 10,000 | The write fails with `too_large` and changes nothing. A move, an import or a copy of more goes as several changes |
 | Writes waiting for the background task | one flag per space | Coalesced: "this space has something to push" |
 | Ephemeral messages waiting for the background task | the newest per space and channel, 64 channels | A newer message replaces the waiting one; past 64 channels a message is dropped (it would arrive stale anyway) |
 | A frame waiting for the connection | 30 s | The connection counts as gone; the engine reconnects with backoff |

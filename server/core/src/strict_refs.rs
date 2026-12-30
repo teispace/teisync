@@ -13,12 +13,13 @@ use teisync_schema::{FieldType, Schema};
 use teisync_storage::{RecordKey, SpaceWrite};
 
 use crate::CoreError;
-use crate::materialise::{apply, load, record_op};
+use crate::materialise::{apply, record_op};
+use crate::stored::Stored;
 
 /// One push's view of the records its strict refs point at, as the changes admitted so far leave them.
 pub(crate) struct StrictRefs<'s> {
     schema: &'s Schema,
-    /// The targets; `None` while there is none.
+    /// The targets' outlines; `None` while there is none.
     records: BTreeMap<RecordKey, Option<Record>>,
 }
 
@@ -29,15 +30,15 @@ impl<'s> StrictRefs<'s> {
     /// Reads the records `changes` point strict refs at: `None` when they point none.
     pub(crate) async fn load<'c, W: SpaceWrite + Send>(
         w: &mut W,
+        stored: &mut Stored,
         schema: &'s Schema,
         changes: impl IntoIterator<Item = &'c ChangeSet>,
     ) -> Result<Option<Self>, CoreError> {
-        let keys: Vec<RecordKey> =
-            changes.into_iter().flat_map(|cs| &cs.ops).flat_map(|op| targets(schema, op)).map(|(_, k)| k).collect();
+        let keys: Vec<RecordKey> = changes.into_iter().flat_map(|cs| target_keys(schema, cs)).collect();
         if keys.is_empty() {
             return Ok(None);
         }
-        let mut records = load(w, keys).await?;
+        let mut records = stored.outlines(w, keys).await?;
         // The records the targets' redirects lead to, a hop at a time.
         for _ in 0..MAX_REDIRECT_HOPS {
             let next: Vec<RecordKey> = records
@@ -48,7 +49,7 @@ impl<'s> StrictRefs<'s> {
             if next.is_empty() {
                 break;
             }
-            records.extend(load(w, next).await?);
+            records.extend(stored.outlines(w, next).await?);
         }
         Ok(Some(Self { schema, records }))
     }
@@ -64,7 +65,7 @@ impl<'s> StrictRefs<'s> {
             .filter_map(record_op)
             .filter_map(|k| self.records.get(&k).map(|r| (k, r.clone().unwrap_or_else(|| Record::new(k.coll, k.rec)))))
             .collect();
-        apply(self.schema, &mut next, cs, None);
+        apply(self.schema, &mut next, cs);
         if taken_before {
             return Ok(Admitted(next));
         }
@@ -96,6 +97,11 @@ impl<'s> StrictRefs<'s> {
             self.records.insert(key, Some(rec));
         }
     }
+}
+
+/// The records `cs` points strict refs at (a key per ref).
+pub(crate) fn target_keys(schema: &Schema, cs: &ChangeSet) -> impl Iterator<Item = RecordKey> {
+    cs.ops.iter().flat_map(|op| targets(schema, op)).map(|(_, key)| key)
 }
 
 /// The records a create, set or review pick points strict refs at, with the field's name (`rsvp.event`).

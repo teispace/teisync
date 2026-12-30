@@ -748,7 +748,8 @@ impl Client {
         let _ = self.cmds.send(Cmd::Token(token));
     }
 
-    /// Writes in one local transaction; the change syncs in the background.
+    /// Writes in one local transaction; the change syncs in the background. More than 10,000 ops for the server in one
+    /// write fail with [`ErrorKind::TooLarge`] and change nothing.
     pub fn write<R>(
         &self,
         space: SpaceId,

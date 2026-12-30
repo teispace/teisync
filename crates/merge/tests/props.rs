@@ -241,6 +241,32 @@ proptest! {
         prop_assert_eq!(canon(&got), reference);
     }
 
+    /// An outline answers as the whole record does whether it is there, deleted, moved or redirected, before and after
+    /// any later changes, ops that don't fit the field they write among them.
+    #[test]
+    fn an_outline_lives_and_dies_as_the_record_does(
+        h in history(12),
+        split in any::<prop::sample::Index>(),
+        misfits in any::<bool>(),
+        policy in policies(),
+    ) {
+        let shifted = |t: FieldTag| kinds(FieldTag(t.0 % 10 + 1));
+        let (before, after) = h.split_at(split.index(h.len() + 1));
+        let mut whole = run(before, policy);
+        let mut outline = whole.clone().outline();
+        let shown = |r: &Record| {
+            (r.created, r.updated, r.deleted, r.moved_to, r.redirect, r.fields.keys().copied().collect::<Vec<_>>())
+        };
+        prop_assert_eq!(shown(&outline), shown(&whole));
+        for cs in after {
+            for r in [&mut whole, &mut outline] {
+                r.apply_change(cs, if misfits { &shifted } else { &kinds }, policy);
+            }
+            prop_assert_eq!(shown(&outline), shown(&whole));
+        }
+        prop_assert!(whole.outline().fields.values().all(|s| postcard::to_stdvec(s).unwrap().len() <= 64));
+    }
+
     /// Applying a change set again, at once or later, changes nothing.
     #[test]
     fn idempotent(h in history(8), again in any::<prop::sample::Index>(), policy in policies()) {

@@ -5811,6 +5811,29 @@ impl SpaceWrite for PgWrite {
         u64::try_from(get::<i64>(&row, 0)?).map_err(|_| corrupt("record count"))
     }
 
+    async fn record_sizes(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<u64>>, StoreError> {
+        let c = self.tx.conn()?;
+        let (t, s) = self.key();
+        let colls: Vec<i64> = keys.iter().map(|k| i64::from(k.coll.0)).collect();
+        let ids: Vec<&[u8]> = keys.iter().map(|k| &k.rec.as_bytes()[..]).collect();
+        let stmt = c
+            .prepare_cached(
+                "SELECT r.coll, r.rec, octet_length(r.body)::bigint
+                 FROM UNNEST($3::bigint[], $4::bytea[]) AS k(coll, rec)
+                 JOIN records r ON r.tenant_id = $1 AND r.space_id = $2 AND r.coll = k.coll AND r.rec = k.rec",
+            )
+            .await
+            .pg()?;
+        let rows = c.query(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &colls, &ids]).await.pg()?;
+        let mut found: HashMap<RecordKey, u64> = HashMap::with_capacity(rows.len());
+        for r in &rows {
+            let coll = u32::try_from(get::<i64>(r, 0)?).map_err(|_| corrupt("collection id"))?;
+            let key = RecordKey { coll: CollectionId(coll), rec: r.id(1, RecordId::from_slice, "record id")? };
+            found.insert(key, u64::try_from(get::<i64>(r, 2)?).map_err(|_| corrupt("record size"))?);
+        }
+        Ok(keys.iter().map(|k| found.get(k).copied()).collect())
+    }
+
     async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
         let c = self.tx.conn()?;
         let (t, s) = self.key();

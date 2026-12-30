@@ -82,7 +82,7 @@ impl Store {
         self.mark_moved(from, to, records)
     }
 
-    /// The first half of a move: one change in `to` that creates `records` there with their values in `from` (or
+    /// The first half of a move: one change in `to` (more past [`teisync_merge::MAX_CHANGE_OPS`] ops) that creates `records` there with their values in `from` (or
     /// brings `to`'s copy up to them). Records no longer live in `from` are skipped. Returns how many it wrote.
     /// Fails with [`StoreError::Invalid`] when the two spaces are the same, and [`StoreError::Unknown`] for a
     /// collection the schema lacks.
@@ -98,13 +98,9 @@ impl Store {
             ops.extend(more);
         }
         self.unhook_strict_refs(to, &mut ops, &moving)?;
-        if !ops.is_empty() {
-            let args = Value::from(to.to_string());
-            self.write(to, |w| {
-                w.mutation(LEAVE_MUTATION, 1, args);
-                ops.iter().try_for_each(|op| w.push_op(op.clone()))
-            })?;
-        }
+        // Should they take several changes, every record is there before a ref to it is written.
+        ops.sort_by_key(|op| !matches!(op, Op::Create { .. } | Op::Append { .. } | Op::Restore { .. }));
+        self.write_ops(to, LEAVE_MUTATION, &Value::from(to.to_string()), &ops)?;
         Ok(n)
     }
 
@@ -117,13 +113,7 @@ impl Store {
                 ops.push(Op::Move { coll: c.id, rec: mine.id, to_space: to });
             }
         }
-        if !ops.is_empty() {
-            let args = Value::from(to.to_string());
-            self.write(from, |w| {
-                w.mutation(LEAVE_MUTATION, 1, args);
-                ops.iter().try_for_each(|op| w.push_op(op.clone()))
-            })?;
-        }
+        self.write_ops(from, LEAVE_MUTATION, &Value::from(to.to_string()), &ops)?;
         Ok(ops.len())
     }
 

@@ -33,6 +33,16 @@ newer node's back-fill has read them (at start, then hourly). The first start af
 private space once, in the background; later starts read only what is new. The migration (`0052_change_months` on
 Postgres and SQLite, `0048_change_months` on MySQL) adds an empty table and a column with a constant default to `spaces`.
 
+### A change holds at most 10,000 ops
+
+A write of more ops than that in one transaction now fails on the device with `too_large` and changes nothing; split
+it. A change an older app build queued with more is refused by the server for good and shows under "Couldn't sync",
+with the reason; the app's other changes go on. A backend write of more is answered `400`. Servers can set another
+limit (`[limits] max_change_ops`), but the SDK keeps to 10,000.
+
+A push that changes many large records takes more round trips: the server takes changes to 8 MiB of stored records a
+push (`[sync] max_push_stored_bytes`), and devices send the rest at once.
+
 ### Sign-out and local spaces on Swift and Kotlin (#213)
 
 Additive, nothing to change. Apps on the bindings can now do the whole sign-out of design §8b, not just the wipe:

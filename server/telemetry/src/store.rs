@@ -103,6 +103,10 @@ impl<W: SpaceWrite + Send> SpaceWrite for MeteredWrite<W> {
         timed("live_records", self.0.live_records(coll)).await
     }
 
+    async fn record_sizes(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<u64>>, StoreError> {
+        timed("record_sizes", self.0.record_sizes(keys)).await
+    }
+
     async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
         timed("read_records", self.0.read_records(keys)).await
     }

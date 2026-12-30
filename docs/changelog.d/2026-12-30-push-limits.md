@@ -1,0 +1,2 @@
+change: §8.4: a change holds at most 10,000 ops; a push takes changes to 8 MiB of stored records, sized before any is read, and the rest come in the next; a push whose records or events are too much for one commit goes a part at a time, and only a change that is too much alone is refused
+why: what a push costs in memory follows a limit and not what it touches, and a change the store can't take no longer fails the changes around it
