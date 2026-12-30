@@ -855,6 +855,73 @@ async fn a_bucket_waits_for_memory_and_comes() {
     assert_eq!(held(&f).await, 0);
 }
 
+/// An ask of many buckets that runs out of memory again and again goes on after the pages it sent each time: no row
+/// comes twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ask_cut_short_twice_goes_on_after_its_pages() {
+    const SPACES: u64 = 40;
+    let mut config = teisync_server_core::Config { pull_rows: 1, ..Default::default() };
+    config.limits.reads.wait = Duration::from_millis(100);
+    let f = fixture_of("team", Bounds::default(), config).await;
+    let account = account_id(f.tenant, ISS, "rider-1");
+    for n in 1..=SPACES {
+        let space = SpaceId::new_v7(100 + n);
+        let ns = NewSpace {
+            account: None,
+            capped: false,
+            id: space,
+            kind: "team".into(),
+            mode: SpaceMode::Readable,
+            parent: None,
+            created_ms: 1,
+            members: vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }],
+        };
+        f.gw.server.store().create_space(f.tenant, ns).await.unwrap();
+        let create = |m| Op::Create { coll: CollectionId(1), rec: RecordId::new_v7(1000 * n + m), fields: vec![] };
+        f.gw.server.write_as_server(f.tenant, space, (0..3).map(create).collect()).await.unwrap();
+    }
+    let (mut ws, mut codec) = raw(&f).await;
+    assert!(matches!(next(&mut ws, &mut codec).await, Some(Incoming::Welcome { .. })));
+    let ask = Outgoing::Subscribe {
+        id: 1,
+        stream: "all".into(),
+        params: BTreeMap::new(),
+        have: Vec::new(),
+        have_filter: Vec::new(),
+        positions: Vec::new(),
+    };
+    send(&mut ws, &mut codec, ask).await;
+    let (mut got, mut cuts, mut last) = (Vec::new(), 0, std::time::Instant::now());
+    loop {
+        let m = next(&mut ws, &mut codec).await.unwrap();
+        // Rows again after the pause of a cut, or the first ones: memory goes.
+        let paused = last.elapsed() > Duration::from_millis(700);
+        last = std::time::Instant::now();
+        match m {
+            Incoming::Rows { records, reset, .. } => {
+                assert!(!reset);
+                got.extend(records.iter().map(|r| r.id));
+                if cuts < 2 && (got.len() == 1 || paused) {
+                    cuts += 1;
+                    let taken = f.gw.server.reads().reserve(ReadBy::Account(f.tenant, account), u64::MAX).await;
+                    if let Ok(taken) = taken {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        drop(taken);
+                    }
+                    last = std::time::Instant::now();
+                }
+            }
+            Incoming::StreamStatus { .. } => break,
+            m => assert!(!matches!(m, Incoming::Error { .. } | Incoming::StreamError { .. }), "{m:?}"),
+        }
+    }
+    assert_eq!(cuts, 2);
+    let came = got.len();
+    got.sort_unstable();
+    got.dedup();
+    assert_eq!((came, got.len() as u64), (got.len(), 3 * SPACES));
+}
+
 /// A first ask the server can't answer for now is answered a little later, on the same connection, and so is one that
 /// comes again: from where the device said it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

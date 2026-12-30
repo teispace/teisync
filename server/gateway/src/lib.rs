@@ -1840,6 +1840,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             Ok(None) => true,
             Err(e) => {
                 log_failure("subscribe", &e);
+                if let Some(live) = rules.0.get_mut(&id).filter(|_| only.is_none()) {
+                    live.ask = live.ask.take().map(|from| went_on(from, &sent));
+                }
                 rules.2.failed((id, only), Instant::now()) || conn.reads_failed(&e).await
             }
         }
