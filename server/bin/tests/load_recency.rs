@@ -420,7 +420,7 @@ async fn after_a_restore_an_old_ride_its_writer_may_only_create_still_comes_back
         reopen(&server, &schema, &names[0], &accounts[0]).await,
         reopen(&server, &schema, &names[1], &accounts[1]).await,
     );
-    let (place, made_place) = bo.write(space, |w| w.create("place", [("name", "the lake".into())])).unwrap();
+    let place = bo.write(space, |w| w.create("place", [("name", "the lake".into())])).unwrap().0;
     let holds = |c: &Client| c.read(|s| s.get(space, "place", place)).unwrap().is_some();
     eventually("the place arrives", || holds(&ana)).await;
     eventually("bo's place is taken", || bo.read(teisync::Store::pending_spaces).unwrap().is_empty()).await;
@@ -450,12 +450,10 @@ async fn after_a_restore_an_old_ride_its_writer_may_only_create_still_comes_back
     let last = bo.write(space, |w| w.create("ride", [("title", "last".into()), ("started", Value::I64(now_ms()))]));
     let last = last.unwrap().0;
     eventually("the log is read again", || field(&ana, space, last, "title").is_some()).await;
-    // A place keeps no word of which change created it (it doesn't load by recency), so its create waits, as an update
-    // Bo may not make, and Ana's device keeps the place it has. No ride's is refused the second time.
-    let held: Vec<_> = ana.read(teisync::Store::quarantined).unwrap().into_iter().map(|q| q.change_id).collect();
-    assert_eq!(held, vec![made_place.unwrap()]);
-    let kept = ana.read(|s| s.get(space, "place", place)).unwrap().unwrap();
-    assert_eq!(kept.get("name"), Value::from("the lake"));
+    for c in [&ana, &bo] {
+        let held: Vec<String> = c.read(teisync::Store::quarantined).unwrap().into_iter().map(|q| q.reason).collect();
+        assert_eq!(held, Vec::<String>::new(), "nothing is refused the second time");
+    }
     eventually("bo's queue empties", || bo.read(teisync::Store::push_spaces).unwrap().is_empty()).await;
     assert_eq!(bo.read(teisync::Store::couldnt_sync).unwrap(), vec![], "bo's creates went again");
     assert!(ana.read(|s| s.is_evicted(space, "ride", old)).unwrap());

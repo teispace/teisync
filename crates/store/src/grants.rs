@@ -1,10 +1,11 @@
 //! The spaces the account belongs to, as of the last handshake: readable offline.
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use rusqlite::{OptionalExtension, params};
-use teisync_foundation::{AccountId, CollectionId, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus};
+use teisync_foundation::{
+    AccountId, ChangeId, CollectionId, RecordId, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus,
+};
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::DEFAULT_WRITE_ROLES;
 
@@ -142,12 +143,8 @@ impl Store {
             return Ok(None);
         }
         let role = role.unwrap_or_else(|| u16::try_from(listed).unwrap_or(u16::MAX));
-        // This device gives each of its changes another stamp, so its own stamp is enough.
-        let own = || Ok(true);
-        let held = |coll, rec| {
-            made.contains(&(coll, rec))
-                || crate::recent::was_there(&self.conn, space, coll, rec, cs, own).unwrap_or(true)
-        };
+        let held =
+            |coll, rec| made.contains(&(coll, rec)) || self.was_there(space, coll, rec, cs.change_id).unwrap_or(true);
         let refused = self.schema.kind_rules(Some(&kind)).permits_all(role, &cs.ops, &held).err();
         if refused.is_none() {
             made.extend(cs.ops.iter().filter_map(|op| match op {
@@ -174,25 +171,19 @@ impl Store {
         Ok(row.is_some())
     }
 
-    /// Says whether a record was in `space` before a change came, as far as this device knows: it holds the record
-    /// ([`Store::holds_synced`]) and can't tell that the change created it (or can't read). The change that did is
-    /// judged as a create each time it is met (design §6.3): in the log read again after a server restore, in the
-    /// answer that brings an evicted record back. It is known by its id, which its author's signature covers; its
-    /// stamp alone won't do, as an author can sign many changes with one clock reading.
-    pub fn was_there(&self, space: SpaceId) -> impl Fn(CollectionId, RecordId, &ChangeSet) -> bool + '_ {
-        // The last change asked about, and whether it is known as a creator: looked up once per change, not per record.
-        let last = Cell::new(None);
-        move |coll, rec, cs| {
-            let known = || match last.get() {
-                Some((id, known)) if id == cs.change_id => Ok(known),
-                _ => {
-                    let known = crate::recent::is_creator(&self.conn, space, cs)?;
-                    last.set(Some((cs.change_id, known)));
-                    Ok(known)
-                }
-            };
-            crate::recent::was_there(&self.conn, space, coll, rec, cs, known).unwrap_or(true)
-        }
+    /// Whether record `rec` of `coll` was in `space` before `change` came, as far as this device knows: it holds the
+    /// record ([`Store::holds_synced`]) and can't tell that `change` created it. The change that did is judged as a
+    /// create each time it is met (design §6.3): this device's own back from the server, in the log read again after a
+    /// server restore, in the answer that brings an evicted record back. It is known by its id, which its author's
+    /// signature covers; its stamp won't do, as an author can sign many changes with one clock reading.
+    pub fn was_there(
+        &self,
+        space: SpaceId,
+        coll: CollectionId,
+        rec: RecordId,
+        change: ChangeId,
+    ) -> Result<bool, StoreError> {
+        crate::recent::was_there(&self.conn, space, coll, rec, change)
     }
 
     /// The member roles that may write `space`: its kind's `write_roles` in the schema (design §7.3), by the kind

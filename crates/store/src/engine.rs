@@ -206,10 +206,10 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     // In a private space, how many changes naming its month the evicted record applied: a month's answer with fewer
     // is short (design §6.3). NULL: none to check.
     ("_ts_evicted", "n", "INTEGER"),
-    // The id of the change whose `Create` was a record's first here, kept with its bucketing and carried to its marker
-    // when it is evicted: that change creates the record whenever it is judged again, and any other's `Create` is an
-    // update (design §6.3). NULL: not known, so every `Create` of an evicted record is an update.
-    ("_ts_bucketed", "created_by", "BLOB"),
+    // In a private space, the id of the change whose `Create` was a record's first here, carried to its marker when it
+    // is evicted: that change creates the record whenever it is judged again, and any other's `Create` is an update
+    // (design §6.3). NULL: not known (a record from before, or from a snapshot), so every `Create` is an update.
+    ("_ts_base", "created_by", "BLOB"),
     ("_ts_evicted", "created_by", "BLOB"),
 ];
 

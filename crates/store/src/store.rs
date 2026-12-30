@@ -466,6 +466,9 @@ impl Store {
         let tx = self.conn.transaction()?;
         let mut tags = ChangeTags::default();
         let recency = self.schema.collections.values().any(|c| c.load.recent().is_some());
+        // Members' devices judge writes in a private space, by which change created each record. Its changes may come
+        // before a handshake lists the space.
+        let private = indexed.is_some() || recent::may_be_private(&tx, space)?;
         for (seq, cs) in changes {
             // The server already checked drift; a far-ahead stamp just doesn't move our clock.
             let _ = self.clock.observe(cs.hlc, wall);
@@ -474,7 +477,11 @@ impl Store {
                 None if !advance => recent::note_own(&tx, &self.schema, space, *seq, cs)?,
                 _ => {}
             }
+            let creates = if private { recent::creates(&tx, space, cs)? } else { Vec::new() };
             tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, advance, wall)?);
+            for (coll, id) in creates {
+                recent::set_created_by(&tx, space, coll, id, Some(cs.change_id.as_bytes()))?;
+            }
             tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
         }
         if advance && !changes.is_empty() {
@@ -1124,7 +1131,8 @@ pub(crate) fn load_base(
 
 pub(crate) fn save_base(conn: &Connection, space: SpaceId, rec: &Record) -> Result<(), StoreError> {
     conn.exec(
-        "INSERT OR REPLACE INTO _ts_base (space, coll, id, state) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO _ts_base (space, coll, id, state) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT (space, coll, id) DO UPDATE SET state = excluded.state",
         params![space.as_bytes(), rec.coll.0, rec.id.as_bytes(), enc(rec)?],
     )?;
     if rec.holds_unknown() {

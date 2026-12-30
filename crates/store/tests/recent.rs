@@ -875,7 +875,7 @@ fn an_evicted_record_remembers_the_change_that_created_it() {
     let [first, second] = [0, 1].map(|i: usize| made[i].1.clone());
     // Its author signs another change with the same clock reading.
     let same_stamp = ChangeSet { change_id: ChangeId::new_random(), ..first.clone() };
-    let there = |s: &Store, cs: &ChangeSet| s.was_there(space)(RIDE, ride_id, cs);
+    let there = |s: &Store, cs: &ChangeSet| s.was_there(space, RIDE, ride_id, cs.change_id).unwrap();
     assert!(!there(&s, &first), "nothing here yet");
     take_private(&mut s, space, &made);
     let check = |s: &Store, when: &str| {
@@ -907,50 +907,58 @@ fn an_evicted_record_remembers_the_change_that_created_it() {
     check(&s, "deleted and evicted");
 }
 
-/// A note keeps no creating change (its collection doesn't load by recency): only its stamp, which its author can sign
-/// again. The change that made it is known by its id through the ride it made too; one of a note alone isn't.
+/// Every record of a private space keeps the change that created it, its collection loading by recency or not, and a
+/// ride whose track came first too: met again, that change is still its create, and one signed with its stamp isn't.
 #[test]
-fn a_record_of_another_collection_is_created_only_by_a_change_known_by_its_id() {
+fn every_private_record_remembers_the_change_that_created_it() {
     let start = 1_600_000_000_000;
     let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
     let mut server = Server::default();
     let note = CollectionId(3);
-    let (ride_id, with_ride, alone) = (RecordId::new_v7(start), RecordId::new_v7(start), RecordId::new_v7(start));
+    let [ride_id, with_ride, alone] = std::array::from_fn(|_| RecordId::new_v7(start));
     let create = |rec| Op::Create { coll: note, rec, fields: vec![(FieldTag(1), Value::I64(1))] };
+    let track = server.change(space, start, vec![chunk(ride_id, start, 5)]);
     let both = server.change(space, start, vec![ride(ride_id, "ride", start), create(with_ride)]);
     let single = server.change(space, start + 1, vec![create(alone)]);
-    take_private(&mut s, space, &[both.clone(), single.clone()]);
-    let again = |cs: &ChangeSet| ChangeSet { change_id: ChangeId::new_random(), ..cs.clone() };
-    for evicted in [false, true] {
-        // One judge for all: what it found of one change says nothing of the next.
-        let judge = s.was_there(space);
-        let there = |rec, cs: &ChangeSet| judge(note, rec, cs);
-        assert_eq!(s.is_evicted(space, "ride", ride_id).unwrap(), evicted);
-        assert!(!there(with_ride, &both.1));
-        assert!(there(with_ride, &again(&both.1)), "signed with its stamp");
-        assert!(there(alone, &single.1), "can't be told from one signed with its stamp");
-        assert!(there(alone, &again(&single.1)));
-        assert!(there(alone, &both.1), "a known change that didn't create it");
-        drop(judge);
-        wall.0.store(start + 100 * DAY, Ordering::Relaxed);
-        s.evict_old().unwrap();
-    }
+    let over = server.change(space, start + 2, vec![create(alone)]);
+    let edit = Op::Set { coll: note, rec: alone, tag: FieldTag(1), value: Value::I64(2) };
+    let edit = server.change(space, start + 3, vec![edit]);
+    let all = [track, both.clone(), single.clone(), over.clone(), edit];
+    take_private(&mut s, space, &all);
+    let check = |s: &Store| {
+        let there = |coll, rec, change| s.was_there(space, coll, rec, change).unwrap();
+        for (coll, rec, by) in [(RIDE, ride_id, &both.1), (note, with_ride, &both.1), (note, alone, &single.1)] {
+            assert!(!there(coll, rec, by.change_id));
+            assert!(there(coll, rec, over.1.change_id));
+            assert!(there(coll, rec, ChangeId::new_random()), "another change, whatever its stamp");
+        }
+    };
+    check(&s);
+    // A restored server's log is read again from the start.
+    s.note_backend_epoch([1; 16]).unwrap();
+    take_private(&mut s, space, &all);
+    check(&s);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    check(&s);
 }
 
-/// An import of thousands of records in one change, met again after a restore, takes a look at each record, not one at
-/// each for every other.
+/// The changes of a space joined since the last handshake come before a handshake lists it: its records remember the
+/// changes that created them all the same, those of others and this device's own.
 #[test]
-fn a_large_change_is_judged_in_time_that_grows_with_its_size() {
+fn a_record_that_came_before_its_space_was_listed_remembers_the_change_that_created_it() {
     let start = 1_600_000_000_000;
-    let (mut s, _, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    let (mut s, _, _) = open_in(SCHEMA, start, SpaceMode::Private);
+    let joined = SpaceId::new_v7(start + 1);
     let mut server = Server::default();
-    let ids: Vec<RecordId> = (0..3_000).map(|_| RecordId::new_v7(start)).collect();
-    let ops = ids.iter().map(|id| Op::Create { coll: CollectionId(3), rec: *id, fields: vec![] }).collect();
-    let import = server.change(space, start, ops);
-    take_private(&mut s, space, std::slice::from_ref(&import));
-    let begun = std::time::Instant::now();
-    let there = s.was_there(space);
-    assert!(ids.iter().all(|id| there(CollectionId(3), *id, &import.1)));
-    // Some 18 million queries took minutes; these 12,000 take well under a second.
-    assert!(begun.elapsed() < std::time::Duration::from_secs(10), "took {:?}", begun.elapsed());
+    let note = RecordId::new_v7(start);
+    let made = server.change(joined, start, vec![Op::Create { coll: CollectionId(3), rec: note, fields: vec![] }]);
+    take_private(&mut s, joined, std::slice::from_ref(&made));
+    assert!(!s.was_there(joined, CollectionId(3), note, made.1.change_id).unwrap());
+    let own = RecordId::new_v7(start + 1);
+    s.write(joined, |w| w.create_with_id("note", own, [("at", Value::I64(1))])).unwrap();
+    let cs = s.pending(joined, 10).unwrap().pop().unwrap();
+    s.ack(cs.change_id, Seq(2)).unwrap();
+    assert!(!s.was_there(joined, CollectionId(3), own, cs.change_id).unwrap());
+    assert!(s.was_there(joined, CollectionId(3), own, made.1.change_id).unwrap());
 }

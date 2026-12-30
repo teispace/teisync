@@ -4771,7 +4771,7 @@ title = { tag = 1, type = "text" }
             let env = sealed(i, stores[i], n, ops);
             // The records the case changes are there on Alice's device.
             let seeded: Vec<_> = case.ops.iter().filter_map(|o| o.existing()).map(record_id).collect();
-            let held = |_, r, _: &teisync_merge::ChangeSet| seeded.contains(&r);
+            let held = |_, r, _| seeded.contains(&r);
             let got = open(space, &env, &alice, &HeldRules::new(schema.kind_rules(Some(&case.kind)), &held));
             assert_eq!(got.as_ref().err(), (!case.allowed).then_some(&SealError::NotWriter), "{}", case.name);
             // The policy an admin's device signs for the case's kind, as the server applies it to the sealed header

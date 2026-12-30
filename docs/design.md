@@ -681,14 +681,14 @@ since the server opens old values by it.
     member judges a change's write rules, except by the change that created it: its marker keeps that change's id
     (which the author's signature covers), as the device applied it, and only a `Create` of that change is judged as
     a create, in an answer as in a log read again after a server restore. Any other `Create` writes over the record:
-    an update, also one signed with the same clock reading. The seq the server gives a change says nothing here. A
-    record held is judged the same way; one whose collection doesn't load by recency keeps no such id, so a `Create`
-    of it is an update unless its change, with the record's own create stamp, is known by its id from another record
-    it created. A device's own change going again after a restore is known to it by its stamp. A server restore
-    resets the counts (the restored log may hold fewer) and keeps what was kept for evicted records, as a device
-    keeps what it applied to the records it holds. The server never prunes a private space's log (§6.5), so a
-    record's changes stay; and at each start it indexes the changes a node took without indexing them (a node without
-    this build in a rolling deploy, or devices updated before the servers): a record whose answer was short comes
+    an update, also one signed with the same clock reading. The seq the server gives a change says nothing here.
+    Every record held in a private space keeps the change that created it and is judged the same way, whether its
+    collection loads by recency or not; for one held from before devices kept it, or from a snapshot, every `Create`
+    is an update. A server restore resets the counts (the restored log may hold fewer) and keeps what was kept for
+    evicted records, as a device keeps what it applied to the records it holds. The server never prunes a private
+    space's log (§6.5), so a record's changes stay; and at each start it indexes the changes a node took without
+    indexing them (a node without this build in a rolling deploy, or devices updated before the servers): a record
+    whose answer was short comes
     back once opened after. A record goes only
     once every change this device applied to it since its create named its month (`_ts_bucketed`): one written by a
     device whose schema didn't load the collection by recency yet, or one without a UUIDv7 id, stays whole. A change
