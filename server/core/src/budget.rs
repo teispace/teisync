@@ -11,10 +11,11 @@
 //! reserves nothing.
 //!
 //! **Order.** A read that finds no room waits, at most [`ReadLimits::wait`], and is then refused ([`ReadsFull`]:
-//! retryable). An account's reads go in the order they came. Accounts take turns, one read each: an account goes to the
-//! back of the line when its read got room or gave up. So a read's account comes to the front before the read's wait
-//! ends, whatever the others ask for, unless the account's own reads hold its share. At the front it gets the bytes as
-//! they come back, passed by none of its size; when too few come back in the time left, it is refused.
+//! retryable). An account's reads go in the order they came, but a small and a large one (below) pass each other when
+//! both fit its share. Accounts take turns, one read each: an account goes to the back of the line when its read got
+//! room or gave up. So a read's account comes to the front before the read's wait ends, whatever the others ask for,
+//! unless the account's own reads hold its share. At the front it gets the bytes as they come back, passed by none of
+//! its size; when too few come back in the time left, it is refused.
 //!
 //! **Small reads.** The pages a sync connection reads (changes, key events, a snapshot's records) have a line of their
 //! own, and an eighth of the accounts' bytes that larger reads never take: a device catches up while windows and pages of
@@ -23,7 +24,7 @@
 //! **No deadlock.** A read reserves once, before its first query, for the most it will hold: nothing waits for room
 //! while it holds some that ends only after it, nor while it holds a database connection.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -140,7 +141,7 @@ struct Shared {
 }
 
 /// The two lines reads wait in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Size {
     Small,
     Large,
@@ -158,7 +159,7 @@ struct Pool {
     large: u64,
     /// Readers that hold bytes or wait for some.
     readers: HashMap<ReadBy, Reading>,
-    /// Readers whose next read fits their share, in turn: those whose next read is small, and the others.
+    /// Readers with a next read that fits their share, in turn: a small one, and a large one.
     small_turns: VecDeque<ReadBy>,
     large_turns: VecDeque<ReadBy>,
 }
@@ -166,9 +167,28 @@ struct Pool {
 #[derive(Default)]
 struct Reading {
     held: u64,
+    /// In the order they came.
     waiting: VecDeque<Waiting>,
-    /// The line it is in, if any.
-    in_turn: Option<Size>,
+    /// The lines it is in.
+    in_turn: HashSet<Size>,
+}
+
+impl Reading {
+    /// Whether a read of `bytes` that waits behind the first `before` may be next of its size: it fits the reader's
+    /// `share`, together with an earlier one of the other size, so that one keeps its room.
+    fn may(&self, before: usize, bytes: u64, share: u64) -> bool {
+        match self.waiting.iter().take(before).find(|w| !w.room.is_closed()) {
+            Some(first) => self.held.saturating_add(first.bytes).saturating_add(bytes) <= share,
+            None => fits(self.held, bytes, share),
+        }
+    }
+
+    /// The next read of `size`, when it may have room: its place among those waiting, and its bytes.
+    fn next(&self, size: Size, share: u64) -> Option<(usize, u64)> {
+        let at = self.waiting.iter().position(|w| w.size == size && !w.room.is_closed())?;
+        let bytes = self.waiting.get(at)?.bytes;
+        self.may(at, bytes, share).then_some((at, bytes))
+    }
 }
 
 struct Waiting {
@@ -233,34 +253,34 @@ impl Pool {
 
     /// Takes `bytes` for `by` when nobody waits before it and they fit.
     fn take(&mut self, by: ReadBy, size: Size, bytes: u64) -> bool {
-        let (held, waiting) = self.readers.get(&by).map_or((0, false), |r| (r.held, !r.waiting.is_empty()));
-        let ok = !waiting && self.turns(size).is_empty() && fits(held, bytes, self.share) && self.has(size, bytes);
+        let next = self
+            .readers
+            .get(&by)
+            .is_none_or(|r| r.waiting.iter().all(|w| w.size != size) && r.may(r.waiting.len(), bytes, self.share));
+        let ok = next && self.turns(size).is_empty() && self.has(size, bytes);
         if ok {
             self.change(by, size, 0, bytes);
         }
         ok
     }
 
-    /// Gives `by` a turn when its next read fits its share, and forgets it when it neither holds nor waits. When the
-    /// read whose turn it was gave up, the next one starts at the back.
+    /// Gives `by` a turn in each line where its next read fits its share, and forgets it when it neither holds nor
+    /// waits. When the read whose turn it was gave up, the next one starts at the back.
     fn turn(&mut self, by: ReadBy) {
         let Some(r) = self.readers.get_mut(&by) else { return };
-        let gone = r.waiting.front().is_none_or(|w| w.room.is_closed());
-        let left = if gone { r.in_turn.take() } else { None };
+        for (size, turns) in [(Size::Small, &mut self.small_turns), (Size::Large, &mut self.large_turns)] {
+            let gone = r.waiting.iter().find(|w| w.size == size).is_none_or(|w| w.room.is_closed());
+            if gone && r.in_turn.remove(&size) {
+                turns.retain(|b| *b != by);
+            }
+        }
         r.waiting.retain(|w| !w.room.is_closed());
-        let next = match r.waiting.front() {
-            Some(w) if r.in_turn.is_none() && fits(r.held, w.bytes, self.share) => Some(w.size),
-            _ => None,
-        };
-        r.in_turn = r.in_turn.or(next);
-        let idle = r.held == 0 && r.waiting.is_empty();
-        if let Some(size) = left {
-            self.turns(size).retain(|b| *b != by);
+        for (size, turns) in [(Size::Small, &mut self.small_turns), (Size::Large, &mut self.large_turns)] {
+            if r.next(size, self.share).is_some() && r.in_turn.insert(size) {
+                turns.push_back(by);
+            }
         }
-        if let Some(size) = next {
-            self.turns(size).push_back(by);
-        }
-        if idle {
+        if r.held == 0 && r.waiting.is_empty() {
             self.readers.remove(&by);
         }
     }
@@ -268,7 +288,7 @@ impl Pool {
     /// Gives room to the reads whose turn it is, in each line until the next one doesn't fit.
     fn grant(&mut self) -> Vec<Granted> {
         let mut out = Vec::new();
-        // A read that got room may put its account's next one in the other line, or free that line to take more.
+        // A read that got room may bring its account's next one to a line, or let the other line take more.
         while self.grant_line(Size::Large, &mut out) | self.grant_line(Size::Small, &mut out) {}
         out
     }
@@ -277,26 +297,18 @@ impl Pool {
     fn grant_line(&mut self, size: Size, out: &mut Vec<Granted>) -> bool {
         let mut moved = false;
         while let Some(&by) = self.turns(size).front() {
-            let next = self.readers.get(&by).and_then(|r| {
-                r.waiting.front().filter(|w| !w.room.is_closed()).map(|w| (w.bytes, fits(r.held, w.bytes, self.share)))
-            });
-            let given = match next {
-                Some((bytes, true)) if !self.has(size, bytes) => break,
-                Some((bytes, true)) => Some(bytes),
-                // It gave up, or its account's share filled meanwhile.
-                _ => None,
-            };
+            // None: it gave up, or its account's share filled meanwhile.
+            let next = self.readers.get(&by).and_then(|r| r.next(size, self.share));
+            if next.is_some_and(|(_, bytes)| !self.has(size, bytes)) {
+                break;
+            }
             moved = true;
             self.turns(size).pop_front();
             if let Some(r) = self.readers.get_mut(&by) {
-                r.in_turn = None;
-                if given.is_some()
-                    && let Some(w) = r.waiting.pop_front()
-                {
-                    out.push((by, w));
-                }
+                r.in_turn.remove(&size);
+                out.extend(next.and_then(|(at, _)| r.waiting.remove(at)).map(|w| (by, w)));
             }
-            if let Some(bytes) = given {
+            if let Some((_, bytes)) = next {
                 self.change(by, size, 0, bytes);
             }
             self.turn(by);
@@ -663,6 +675,48 @@ mod tests {
         assert!(b.0.pool(account(1)).readers.is_empty());
     }
 
+    /// An account's small read doesn't wait for its own large one that waits for others, as long as both fit its share.
+    #[tokio::test(start_paused = true)]
+    async fn an_accounts_small_reads_pass_its_large_one_when_both_fit() {
+        let b = budget_of(400, 60, 10_000, 3);
+        let others: Vec<_> = at_once((0..10).map(|n| b.reserve(account(n), 26 * MIB))).await;
+        let ask = |bytes| {
+            let b = b.clone();
+            tokio::spawn(async move { b.reserve(account(20), bytes * MIB).await })
+        };
+        let large = ask(50);
+        settle().await;
+        let small: Vec<_> = at_once((0..3).map(|_| b.reserve(account(20), 3 * MIB))).await;
+        // A fourth would take room the large one, which came before it, needs.
+        let fourth = ask(3);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!large.is_finished() && !fourth.is_finished());
+        drop(others);
+        let large = large.await.unwrap().unwrap();
+        settle().await;
+        assert!(!fourth.is_finished(), "59 of 60 MiB are held");
+        // And a large one that comes after it doesn't take the room it needs.
+        let next = ask(50);
+        settle().await;
+        drop(large);
+        let fourth = fourth.await.unwrap().unwrap();
+        settle().await;
+        assert!(!next.is_finished());
+        drop((small, fourth));
+        drop(next.await.unwrap().unwrap());
+        assert_eq!(b.held(), 0);
+        assert!(b.0.pool(account(20)).readers.is_empty());
+    }
+
+    /// The rooms of `asks`, all of which are there at once.
+    async fn at_once(asks: impl Iterator<Item = impl Future<Output = Result<ReadRoom, ReadsFull>>>) -> Vec<ReadRoom> {
+        let mut rooms = Vec::new();
+        for ask in asks {
+            rooms.push(tokio::time::timeout(Duration::from_millis(1), ask).await.unwrap().unwrap());
+        }
+        rooms
+    }
+
     #[tokio::test(start_paused = true)]
     async fn refused_reads_are_told_different_times_to_come_back() {
         let b = budget(400, 60, 100);
@@ -748,6 +802,8 @@ mod tests {
         }
         assert!(*most.lock().unwrap() <= 300 * MIB);
         assert_eq!(b.held(), 0);
-        assert!(b.0.accounts.lock().unwrap().readers.is_empty());
+        let pool = b.0.accounts.lock().unwrap();
+        assert!(pool.readers.is_empty() && pool.small_turns.is_empty() && pool.large_turns.is_empty());
+        assert_eq!((pool.small, pool.large), (0, 0));
     }
 }
