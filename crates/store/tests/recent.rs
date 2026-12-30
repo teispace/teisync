@@ -852,6 +852,36 @@ fn a_private_record_fetched_ahead_of_the_log_counts_each_change_once() {
     assert_eq!((liked(&s, space, id), liked(&s, space, other)), (all + 1, MANY as i64));
 }
 
+/// An answer the server sent before it had what the ride held here as it left this device, among it a change of this
+/// device's own that the log hasn't brought back: the ride is asked for again.
+#[test]
+fn an_answer_from_before_a_ride_left_again_is_asked_for_again() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    s.apply_remote(space, &log).unwrap();
+    let before = state(&log, id);
+    log.push(server.change(space, start + 1, vec![write_title(id, "edited")]));
+    s.apply_remote(space, &log[1..]).unwrap();
+    s.write(space, |w| w.add("ride", id, "likes", 1)).unwrap();
+    let own = s.pending(space, 1).unwrap().remove(0);
+    s.ack(own.change_id, Seq(3)).unwrap();
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    for (as_of, old) in [(1, before), (2, state(&log, id))] {
+        s.fetched(space, Seq(as_of), &[old], &[], &[], true).unwrap();
+        assert!(s.is_evicted(space, "ride", id).unwrap());
+        assert_eq!(s.due_fetches(10).unwrap().len(), 1);
+    }
+    log.push((Seq(3), own));
+    s.fetched(space, Seq(3), &[state(&log, id)], &[], &[], true).unwrap();
+    s.apply_remote(space, &log[2..]).unwrap();
+    assert_eq!((title(&s, space, id), liked(&s, space, id)), (Some("edited".into()), 1));
+}
+
 /// After a restore whose log this device read from, a snapshot (it was away too long) replaces the records: what the
 /// restore lost applies to them once it goes again.
 #[test]

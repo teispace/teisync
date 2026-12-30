@@ -404,9 +404,9 @@ fn take_back(
         }
         unmark(tx, space, r.coll, r.id)?;
         if private {
-            save_base(tx, space, r)?
+            save_base(tx, space, r)?;
         } else {
-            asof::save(tx, space, r, Some(as_of))?
+            asof::save(tx, space, r, Some(as_of))?;
         }
         cover.saved(tx, space, (r.coll, r.id), as_of)?;
         if opened {
@@ -1338,6 +1338,10 @@ fn let_go(
         conn.exec("DELETE FROM _ts_series WHERE space = ?1 AND coll = ?2 AND parent = ?3", params![s, child.id.0, i])?;
     }
     mark(conn, space, c.id, id, (tag.0, by), deleted, stamps)?;
+    if !is_private(conn, space)? {
+        // An answer on its way since before then may lack what the record had from the log: it is asked for again.
+        raise(conn, space, c.id, id, asof::reached(conn, space)?)?;
+    }
     carry_bucketing(conn, space, c.id, id, by_change.as_deref())
 }
 

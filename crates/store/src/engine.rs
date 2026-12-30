@@ -227,6 +227,8 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     ("_ts_base", "as_log", "INTEGER"),
     ("_ts_base", "as_seq", "INTEGER"),
     ("_ts_applied", "log", "INTEGER NOT NULL DEFAULT 0"),
+    // The highest seq of the server's log this device applied out of turn (its own changes, as the server takes them).
+    ("_ts_space", "own_seq", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// The columns `table` has.

@@ -30,6 +30,9 @@ pub const DEFAULT_READ_PAGE: u32 = 100;
 /// set has more after it.
 const SCAN_PAGES: usize = 10;
 
+/// How often one fetch by id reads its records at most, while changes come in between ([`Server::fetch_records`]).
+const FETCH_READS: usize = 4;
+
 /// The most records one fetch by id names ([`Server::fetch_records`]).
 pub const MAX_FETCH: usize = 100;
 
@@ -70,7 +73,8 @@ pub struct MonthsStep {
 /// What a fetch by id found ([`Server::fetch_records`]).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct FetchedRecords {
-    /// The space's head before the records were read: each record holds at least every change up to it.
+    /// The space's head as the records were read: each holds every change up to it, and none after it unless the space
+    /// is written to all the time ([`Server::fetch_records`] reads a few times then).
     pub as_of: Seq,
     /// The records the reader may see, each its whole merged state (Trash included), followed by the records the
     /// redirects of any of them lead to (design §4.3).
@@ -272,6 +276,9 @@ impl<S: SyncStore> Server<S> {
     /// changes holding their chunks. At most [`MAX_FETCH`] keys ([`ErrorKind::TooLarge`] past it). A key of a
     /// collection the server keeps no readable records of comes back in `removed`, as an unknown or hidden record
     /// does. Refusals as [`Server::read_records`]'s gate.
+    ///
+    /// The device skips the log's changes up to `as_of` for these records and applies the later ones, so a change
+    /// that came between the two reads is a reason to read again.
     pub async fn fetch_records(
         &self,
         tenant: TenantId,
@@ -279,12 +286,30 @@ impl<S: SyncStore> Server<S> {
         reader: Reader,
         keys: &[(CollectionId, RecordId)],
     ) -> Result<FetchedRecords, CoreError> {
+        for _ in 1..FETCH_READS {
+            let (out, newest) = self.fetch_once(tenant, space, reader, keys).await?;
+            if newest <= out.as_of {
+                return Ok(out);
+            }
+        }
+        Ok(self.fetch_once(tenant, space, reader, keys).await?.0)
+    }
+
+    /// One read of [`Server::fetch_records`], and the seq of the newest change in the records it read.
+    async fn fetch_once(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        reader: Reader,
+        keys: &[(CollectionId, RecordId)],
+    ) -> Result<(FetchedRecords, Seq), CoreError> {
         let schema = self.schema.as_ref().ok_or_else(|| refused(ErrorKind::NotFound, "the server has no schema"))?;
         if keys.len() > MAX_FETCH {
             return Err(refused(ErrorKind::TooLarge, "a fetch names at most 100 records"));
         }
         let (info, member) = self.read_gate(tenant, space, reader).await?;
         let mut out = FetchedRecords { as_of: info.seq, ..FetchedRecords::default() };
+        let mut newest = Seq(0);
         let mut wanted = Vec::with_capacity(keys.len());
         for &(coll, rec) in keys {
             match schema.by_id(coll).filter(|c| collection(schema, &c.name).is_ok()) {
@@ -299,6 +324,7 @@ impl<S: SyncStore> Server<S> {
                 out.removed.push((key.coll, key.rec));
                 continue;
             };
+            newest = newest.max(row.seq);
             let mut record = crate::materialise::stored_record(&row.body).ok_or(CoreError::Corrupt(row.seq))?;
             self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
             let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) else {
@@ -348,6 +374,7 @@ impl<S: SyncStore> Server<S> {
             from.clear();
             for (key, row) in targets.iter().zip(self.store.records(tenant, space, &targets).await?) {
                 let (Some(row), Some(coll)) = (row, schema.by_id(key.coll)) else { continue };
+                newest = newest.max(row.seq);
                 let mut record = postcard::from_bytes::<Record>(&row.body).map_err(|_| CoreError::Corrupt(row.seq))?;
                 self.open_records(tenant, space, std::slice::from_mut(&mut record)).await?;
                 if let Some(record) = self.shown(&info, coll, member.as_ref(), reader, record) {
@@ -356,7 +383,7 @@ impl<S: SyncStore> Server<S> {
                 }
             }
         }
-        Ok(out)
+        Ok((out, newest))
     }
 
     /// One page of a private space's sealed changes indexed under any of the blinded `months` (design §6.3, §7.2,

@@ -11,7 +11,9 @@
 //! to (`as_seq`; NULL: the server didn't say). Seqs start over at a restore, so logs are numbered: 1, and one more
 //! after each restore this device noticed. `_ts_applied` keeps the last log it met each change in (`log`). [`stand`]
 //! compares the two. Every change of the server's log from `as_log` on that this device met is in the record: up to
-//! `as_seq` the server put it there, past it this device did.
+//! `as_seq` the server put it there, past it this device did. (One of its own may have applied before that state came,
+//! without it: it applies again when the log brings it. And an answer from before what a record held as it left the
+//! device isn't taken: `_ts_space.own_seq`, [`reached`].)
 //!
 //! A private space's server can't fold changes into a record: there `_ts_owed` says what a record lacks, and
 //! `_ts_ahead` which changes of the answer it was made from the log has yet to bring.
@@ -25,7 +27,7 @@ use teisync_schema::Schema;
 
 use crate::codec::enc;
 use crate::sql::Cached;
-use crate::store::{Missing, apply_missing, load_base, meta, set_meta};
+use crate::store::{Missing, apply_missing, kinds, load_base, meta, set_meta};
 use crate::{ChangeTags, Contents, StoreError, recent};
 
 /// The `_ts_meta` key of the number of the server's log this device reads.
@@ -42,6 +44,24 @@ pub(crate) fn log(conn: &Connection) -> Result<i64, StoreError> {
 /// The server was restored: from here on this device reads another log.
 pub(crate) fn next_log(conn: &Connection) -> Result<(), StoreError> {
     set_meta(conn, LOG, &log(conn)?.saturating_add(1).to_be_bytes())
+}
+
+/// Notes that this device applied the change `space`'s log has at `seq`, maybe before the log reached it (its own
+/// changes apply as the server takes them).
+pub(crate) fn note_reached(conn: &Connection, space: SpaceId, seq: Seq) -> Result<(), StoreError> {
+    conn.exec(
+        "UPDATE _ts_space SET own_seq = ?2 WHERE space = ?1 AND applied_seq < ?2 AND own_seq < ?2",
+        params![space.as_bytes(), sql(seq)],
+    )?;
+    Ok(())
+}
+
+/// The highest seq of `space`'s log whose change this device applied.
+pub(crate) fn reached(conn: &Connection, space: SpaceId) -> Result<Seq, StoreError> {
+    let seq: Option<i64> = conn
+        .row("SELECT max(applied_seq, own_seq) FROM _ts_space WHERE space = ?1", [space.as_bytes()], |r| r.get(0))
+        .optional()?;
+    Ok(Seq(seq.and_then(|s| u64::try_from(s).ok()).unwrap_or(0)))
 }
 
 /// Saves `rec` as the server sent it, holding every change of its log up to `seq` (`None`: it didn't say).
@@ -89,7 +109,7 @@ pub(crate) fn stand(
         .optional()?;
     Ok(match (from, met) {
         // Not here: whoever creates it applies.
-        (None, None) | (Some((None, _)), None) => Stand::Lacks,
+        (None | Some((None, _)), None) => Stand::Lacks,
         (None, Some(_)) => Stand::Holds,
         // Made here from the log. One this device fetched before it kept where from may lack what it met before then.
         (Some((None, _)), Some(met)) => {
@@ -105,10 +125,11 @@ pub(crate) fn stand(
                 return Ok(Stand::Holds);
             }
             match met {
-                None => Stand::Lacks,
+                // Its own change, which it applied as the server took it, before or after this state came.
+                Some(met) if met == from && from == now => Stand::Unsure,
                 Some(met) if met >= from => Stand::Holds,
                 Some(met) if upto.is_none() || (met == 0 && from < now) => Stand::Unsure,
-                Some(_) => Stand::Lacks,
+                _ => Stand::Lacks,
             }
         }
     })
@@ -152,6 +173,15 @@ pub(crate) fn apply_lacking(
             && let Some(rec) = load_base(conn, space, coll, id)?
         {
             counted = Counted::maybe_in(&rec, cs.change_id);
+            let (kind_of, policy) = kinds(schema, coll);
+            let (mut with, mut once) = (rec.clone(), counted.clone());
+            for op in ops() {
+                let stamp = Stamp::new(cs.hlc, cs.device_id);
+                let _ = with.apply_op(op, stamp, cs.change_id, Some(seq), &kind_of, policy, &mut once);
+            }
+            if with == rec {
+                continue;
+            }
         }
         let mut before = crate::history::Before::confirmed(false);
         for op in ops() {

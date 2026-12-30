@@ -57,7 +57,7 @@ impl Store {
         if restored {
             crate::recent::let_go_unread(&tx, &self.schema, asof::log(&tx)?)?;
             asof::next_log(&tx)?;
-            tx.exec("UPDATE _ts_space SET applied_seq = 0", [])?;
+            tx.exec("UPDATE _ts_space SET applied_seq = 0, own_seq = 0", [])?;
             // The keyring reads private spaces' key logs again ([`Store::key_restore_due`]), even after a crash now.
             set_meta(&tx, KEYS_DUE, &[1])?;
             // Spaces read from their log, which may come as a snapshot (not those that sync by rules: they read

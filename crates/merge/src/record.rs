@@ -626,6 +626,30 @@ mod tests {
         out
     }
 
+    /// A change that may be in a counter already doesn't count again where the counter forgot its older changes, and
+    /// counts where it still knows them all.
+    #[test]
+    fn a_change_maybe_counted_counts_once() {
+        let rec = RecordId::from_bytes([1; 16]);
+        let like = |n: u8| {
+            let ops = vec![Op::Add { coll: C, rec, tag: LIKES, delta: 1 }];
+            ChangeSet { change_id: ChangeId::from_bytes([n; 16]), ..change(1, 5, ops) }
+        };
+        let again = |r: &Record, cs: &ChangeSet| {
+            let (mut r, mut counted) = (r.clone(), Counted::maybe_in(r, cs.change_id));
+            let stamp = Stamp::new(cs.hlc, cs.device_id);
+            r.apply_op(&cs.ops[0], stamp, cs.change_id, None, &kinds, DeletePolicy::default(), &mut counted).unwrap();
+            r.get(LIKES)
+        };
+        let all: Vec<ChangeSet> = (10..200).map(like).collect();
+        let few = apply_all(rec, &all[..30].iter().collect::<Vec<_>>(), DeletePolicy::default());
+        assert_eq!(again(&few, &all[0]), Some(Value::I64(30)), "it is among the recent ones");
+        assert_eq!(again(&few, &like(1)), Some(Value::I64(31)), "none was forgotten, so it is new");
+        let many = apply_all(rec, &all.iter().collect::<Vec<_>>(), DeletePolicy::default());
+        assert_eq!(again(&many, &all[0]), Some(Value::I64(190)));
+        assert_eq!(again(&many, &like(250)), Some(Value::I64(191)), "later than one it still knows");
+    }
+
     #[test]
     fn every_order_converges() {
         let rec = RecordId::new_v7(1);

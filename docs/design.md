@@ -730,12 +730,35 @@ since the server opens old values by it.
   - **Merging.** A change to an evicted record is not applied: the server holds it, and the fetch brings the
     record back whole. The fetch answers with the state as of `snapshot_seq` (the space's head before the read); a
     device that skipped a change past it meanwhile doesn't take the answer (the record stays evicted and is fetched
-    again), so nothing that arrived during a fetch is lost, and a change applied twice changes nothing (§4.2). After
+    again), so nothing that arrived during a fetch is lost. The same goes for an answer older than what this device
+    had applied when it let the record go. A readable or server space's answer holds the log up to `snapshot_seq` and
+    no more: the server reads the records again (up to four times) when a change came in between. After
     a server restore (§6.5) the seqs skipped are of the old log and are forgotten: those of the new log count, a
     skipped change met again at a new seq among them, and an answer the old server sent is not taken. A change of its
     own the device pushes again leaves an evicted record evicted, and a whole snapshot drops the markers of records it
     doesn't name. The marker keeps the stamps that set its `by` value and its Trash state: a skipped write of `by`, a
     delete or a restore changes them only when newer, so a change read again after a restore (#385) undoes nothing.
+    - **What a record from the server holds.** The device tells changes apart by id, for all records at once
+      (`_ts_applied`). That doesn't say what a record holds whose state the server sent since: a fetch may be ahead of
+      this device's log, and a restored server's state may lack changes the device applied before. A counter remembers
+      only the ids of its latest 64 changes, so there one applied twice may count twice. So `_ts_base` keeps with
+      each state the server sent (a fetch, a snapshot, a window, a bucket) which log it is from and the seq up to
+      which it holds every change; logs are numbered on the device, one more after each restore, since a restored
+      server gives the same seqs again. `_ts_applied` keeps the last log each change was met in. A change at or below
+      that seq of that log is in the record and doesn't apply to it. One last met in an older log, which the log
+      brings past that seq or a later log brings, applies to that record, and to no other it touches. Until the server
+      takes it, a change of this device's own that a record came back without shows on top of it. A record the
+      restored server didn't have takes its creation when that goes again.
+    - **When it isn't known** (a window names no seq; a database from before this was kept), the change applies again:
+      that changes nothing the record holds, except in a counter with 64 later ids, which leaves it out.
+      Two cases stay open, and a counter with more than 64 changes may count some twice in them: a change that comes
+      in while a snapshot's later pages are read (they hold it, and the log after the snapshot's seq brings it), and
+      a server restored to a log that starts below a snapshot the device took (it never met the changes in between).
+    - **A restore before the log caught up.** A record fetched ahead of the log holds changes this device never met,
+      which the restored log may bring at any seq: it is let go of and fetched again.
+    - **In a private space** the answer is changes: the device keeps which of them its log has yet to bring
+      (`_ts_ahead`, by digest), and those don't apply to the record again.
+
     A write on this device to an evicted record goes to the outbox as usual and shows on top once the record is back.
     A change that writes `by` marks the record due: the device fetches due records in the background as changes
     arrive (a chat with a new message comes back unopened), as it does after a pin or a schema that drops the
@@ -1058,7 +1081,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     - reads every space again from the start: its applied seqs go to 0, snapshots in progress are forgotten, and
       each sync-rule subscription reads its buckets again with a reset (what it held shows again as its pages come). From the log, what it holds stays and
       merges with what comes, and changes it has already applied are skipped by change id, so a counter counts
-      each add once and a delete it saw stays. `first_wins` claims go pending first and take the seq the new log
+      each add once and a delete it saw stays (a record whose state came from the restored server takes those it
+      lacks: §6.3, what a record from the server holds). `first_wins` claims go pending first and take the seq the new log
       gives their change, applied before or not. One whose dedupe row was pruned (`_ts_applied`, §8b) applies again
       and changes nothing: it has no counter in it. Changes held in quarantine came at the old log's seqs and are let
       go of: the log read again brings each the restored server has at its new seq (opened at the old one, a change
@@ -2703,7 +2727,8 @@ export class TeisyncEvents {
   |---|---|
   | `_ts_outbox` | change sets waiting for upload |
   | `_ts_cursor` | sync position per space |
-  | `_ts_applied` | ids of changes already applied, with their seq. Pruned once an hour (#385): a row goes when the space's applied seq is at or past it (the log never brings it again) and its change has no counter in it (applying it again after a server restore changes nothing; a counter keeps only its latest changes' ids), unless it is one of the device's own kept to go again after a restore, or in quarantine |
+  | `_ts_applied` | ids of changes already applied, with their seq and the number of the server's log each was last met in. Pruned once an hour (#385): a row goes when the space's applied seq is at or past it (the log never brings it again) and its change has no counter in it (applying it again after a server restore changes nothing; a counter keeps only its latest changes' ids), unless it is one of the device's own kept to go again after a restore, or in quarantine |
+  | `_ts_ahead` | private spaces: changes a fetched record was made from that the log has yet to bring (§6.3, load by recency) |
   | `_ts_lost_claim` | this device's `first_wins` writes that lost to an earlier one in the server's order (§4.2): change, record, field, the claimed value and the winner's, until the app dismisses them |
   | `_ts_couldnt_sync` | changes the server refused, with the reason |
   | `_ts_left` | spaces the account lost access to, whose data the device dropped |

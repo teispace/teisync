@@ -867,6 +867,8 @@ pub(crate) fn mark_applied(
     )?;
     if advance {
         advance_seq(conn, space, seq)?;
+    } else {
+        asof::note_reached(conn, space, seq)?;
     }
     Ok(())
 }
@@ -904,6 +906,7 @@ pub(crate) fn apply_one(
             "UPDATE _ts_applied SET seq = max(seq, ?2), log = ?3 WHERE change_id = ?1",
             params![cs.change_id.as_bytes(), seq.0 as i64, log],
         )?;
+        asof::note_reached(conn, space, seq)?;
         if met < log {
             crate::unknown::met_again(conn, cs.change_id, seq)?;
         }
