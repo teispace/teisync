@@ -1977,6 +1977,49 @@ mod tests {
         assert_eq!((counts.0.load(Ordering::Relaxed), counts.1.load(Ordering::Relaxed)), (0, 0));
     }
 
+    /// Giving up on a group info wakes the task, as the next pass may post a key package instead: when the server
+    /// refuses the join, or its tree hasn't come for long enough, also across a restart. A conflict doesn't.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn giving_up_on_a_group_info_wakes_the_task_once() {
+        let woken = |changed: Arc<Notify>| async move {
+            tokio::time::timeout(Duration::from_millis(50), changed.notified()).await.is_ok()
+        };
+        for (answer, wakes) in [("403 Forbidden", true), ("409 Conflict", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (keys, changed, _, _, space, n, tree) = welcomed(url, true).await;
+            tree_server(listener, Arc::new(Mutex::new(Some(tree))), vec![answer]);
+            keys.mls().await.unwrap();
+            assert_eq!(woken(changed).await, wakes, "{answer}");
+            assert_eq!(keys.ring.mls_trees_wanted(), if wakes { vec![] } else { vec![(space, n)] });
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (keys, changed, _, _, space, _, _) = welcomed(url, true).await;
+        tree_server(listener, Arc::new(Mutex::new(None)), vec![]);
+        assert!(keys.mls().await.is_err());
+        assert!(!woken(changed.clone()).await, "it waits for the tree");
+        // As if it began to wait long ago: the row ends with that time, six bytes for one of these years.
+        let mut keys = Arc::into_inner(keys).unwrap();
+        {
+            const META: u8 = 5;
+            let mut store = keys.store.lock().unwrap();
+            let mut row = store.mls_row(space, META, &[]).unwrap().unwrap();
+            row.truncate(row.len() - 6);
+            row.push(0);
+            store.mls_write(space, &[], &[(META, Vec::new(), Some(row))]).unwrap();
+            let account = AccountKeys::from_root(keys.ring.account().root().clone());
+            keys.ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(account)).unwrap());
+        }
+        keys.mls().await.unwrap();
+        assert_eq!(keys.ring.mls_trees_wanted(), []);
+        assert!(woken(changed.clone()).await);
+        keys.mls().await.unwrap();
+        assert!(!woken(changed).await, "once");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_conflicting_change_is_built_again_once_the_log_moved_here() {
         let (keys, _) = offline_keys();

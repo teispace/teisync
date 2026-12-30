@@ -124,9 +124,27 @@ struct Meta {
     /// When the tree of the waiting welcome was first missing (Unix ms): after [`WELCOME_WAIT_MS`] the device joins by
     /// an external commit instead.
     welcome_missing_ms: Option<u64>,
+    /// The epoch whose group info isn't here, or whose tree the server didn't have, and since when (Unix ms). Stored
+    /// after the rest ([`Meta::to_row`]): rows from before it don't have it.
+    #[serde(skip)]
+    info_missing: Option<(u32, u64)>,
 }
 
 impl Meta {
+    fn to_row(&self) -> Result<Vec<u8>, StoreError> {
+        let mut row = postcard::to_stdvec(self).map_err(|_| corrupt("meta"))?;
+        row.extend(postcard::to_stdvec(&self.info_missing).map_err(|_| corrupt("meta"))?);
+        Ok(row)
+    }
+
+    fn from_row(row: &[u8]) -> Result<Self, StoreError> {
+        let (mut meta, rest) = postcard::take_from_bytes::<Self>(row).map_err(|_| corrupt("meta"))?;
+        if !rest.is_empty() {
+            meta.info_missing = postcard::from_bytes(rest).map_err(|_| corrupt("meta"))?;
+        }
+        Ok(meta)
+    }
+
     /// The group has taken every commit this device saw: it can commit the next epoch.
     fn current(&self) -> bool {
         !self.stale && self.committed.iter().all(|e| *e <= self.group_epoch)
@@ -253,8 +271,6 @@ struct SpaceMls {
     turn: Option<(u32, u64)>,
     /// Key packages a commit couldn't add (they fail MLS's checks), to delete from the store.
     dropped: Vec<PackageKey>,
-    /// The epoch whose group info isn't here, or whose tree the server didn't have, and since when (Unix ms).
-    info_missing: Option<(u32, u64)>,
 }
 
 /// The MLS side of a keyring.
@@ -314,15 +330,6 @@ impl SpaceMls {
             self.built.remove(0);
         }
         self.built.push(made);
-    }
-
-    /// Whether `epoch`'s group info, or its tree, has been missing for [`WELCOME_WAIT_MS`]: counted from the first time
-    /// this is asked for that epoch.
-    fn waited_for_info(&mut self, epoch: u32) -> bool {
-        let now = now_ms();
-        let (_, since) =
-            *self.info_missing.insert(self.info_missing.filter(|(e, _)| *e == epoch).unwrap_or((epoch, now)));
-        now.saturating_sub(since) >= WELCOME_WAIT_MS
     }
 
     /// Forgets the commits of this device whose epoch and hash `gone` picks, here and in the store.
@@ -420,7 +427,7 @@ impl StoreKeyring {
         let mut inner = self.mls.lock();
         let mut sp = SpaceMls::default();
         if let Some(b) = store.mls_row(space, META, &[])? {
-            sp.meta = postcard::from_bytes(&b).map_err(|_| corrupt("meta"))?;
+            sp.meta = Meta::from_row(&b)?;
         }
         let vault = self.account().vault();
         let state = store.mls_row(space, STATE, &[])?;
@@ -443,7 +450,7 @@ impl StoreKeyring {
                 sp.pages = pages.iter().map(|(_, p)| sha256_page(p)).collect();
             } else {
                 sp.meta.stale = true;
-                let meta = postcard::to_stdvec(&sp.meta).map_err(|_| corrupt("meta"))?;
+                let meta = sp.meta.to_row()?;
                 store.mls_write(space, &[STATE, PAGE], &[(META, Vec::new(), Some(meta))])?;
             }
         }
@@ -614,7 +621,7 @@ impl StoreKeyring {
             let mut row = postcard::to_stdvec(&head).map_err(|_| corrupt("commit"))?;
             row.extend_from_slice(&sealed);
             // The space's bookkeeping too: before its first commit is in, a switch has stored none.
-            let meta = postcard::to_stdvec(&sp.meta).map_err(|_| corrupt("meta"))?;
+            let meta = sp.meta.to_row()?;
             let mut rows = vec![(META, Vec::new(), Some(meta)), (MADE, hash.to_vec(), Some(row))];
             rows.extend(
                 tree.into_iter()
@@ -705,8 +712,22 @@ impl StoreKeyring {
     }
 
     fn save_meta(store: &mut Store, space: SpaceId, meta: &Meta) -> Result<(), StoreError> {
-        let b = postcard::to_stdvec(meta).map_err(|_| corrupt("meta"))?;
-        store.mls_write(space, &[], &[(META, Vec::new(), Some(b))])
+        store.mls_write(space, &[], &[(META, Vec::new(), Some(meta.to_row()?))])
+    }
+
+    /// Whether `epoch`'s group info, or its tree, has been missing for [`WELCOME_WAIT_MS`]: counted from the first time
+    /// this is asked for that epoch, across restarts.
+    fn waited_for_info(store: &mut Store, space: SpaceId, meta: &mut Meta, epoch: u32) -> Result<bool, StoreError> {
+        let now = now_ms();
+        let since = match meta.info_missing {
+            Some((e, since)) if e == epoch => since,
+            _ => {
+                meta.info_missing = Some((epoch, now));
+                Self::save_meta(store, space, meta)?;
+                now
+            }
+        };
+        Ok(now.saturating_sub(since) >= WELCOME_WAIT_MS)
     }
 
     /// Writes the group's state and the tree pages that changed, with what else `moved` brings: all of it or nothing,
@@ -717,7 +738,7 @@ impl StoreKeyring {
         let mut rows = moved.rows;
         let Some(group) = sp.group.as_mut() else {
             // No group (removed, or it fell out of step): its bookkeeping still goes, so a restart keeps it.
-            let b = postcard::to_stdvec(&sp.meta).map_err(|_| corrupt("meta"))?;
+            let b = sp.meta.to_row()?;
             rows.push((META, Vec::new(), Some(b)));
             store.mls_write_with_keys(space, &[&moved.clear[..], &[STATE, PAGE]].concat(), &rows, &keys)?;
             sp.pages.clear();
@@ -738,7 +759,7 @@ impl StoreKeyring {
         for i in hashes.len()..sp.pages.len() {
             rows.push((PAGE, epoch_id(i as u32), None));
         }
-        let b = postcard::to_stdvec(&sp.meta).map_err(|_| corrupt("meta"))?;
+        let b = sp.meta.to_row()?;
         rows.push((META, Vec::new(), Some(b)));
         store.mls_write_with_keys(space, &moved.clear, &rows, &keys)?;
         sp.pages = hashes;
@@ -1286,14 +1307,20 @@ impl StoreKeyring {
     /// group info failed already (its tree never came, or the server refused the join), or never came itself. It posts a
     /// key package again then, so that a member adds it; that one gets the time any does ([`PACKAGE_WAIT`]) before the
     /// device looks for another way in, so it goes one way at a time.
-    fn mls_shut_out(&self, space: SpaceId, sp: &mut SpaceMls, log: &Log) -> bool {
+    fn mls_shut_out(
+        &self,
+        store: &mut Store,
+        space: SpaceId,
+        sp: &mut SpaceMls,
+        log: &Log,
+    ) -> Result<bool, StoreError> {
         if !self.mls_lost(space, sp) {
-            return false;
+            return Ok(false);
         }
         let info = sp.info.as_ref().map(|(e, _)| *e);
         match info.filter(|_| self.mls_info_newest(space, sp, log)) {
-            Some(e) => sp.meta.tried == Some(e),
-            None => sp.waited_for_info(log.epoch()),
+            Some(e) => Ok(sp.meta.tried == Some(e)),
+            None => Self::waited_for_info(store, space, &mut sp.meta, log.epoch()),
         }
     }
 
@@ -1347,7 +1374,7 @@ impl StoreKeyring {
                 // The tree is gone (or doesn't fit): join by an external commit instead.
                 sp.queue.clear();
                 sp.meta.stale = true;
-                let meta = postcard::to_stdvec(&sp.meta).map_err(|_| corrupt("meta"))?;
+                let meta = sp.meta.to_row()?;
                 store.mls_write(space, &[WELCOME, QUEUE], &[(META, Vec::new(), Some(meta))])?;
                 return Ok(None);
             };
@@ -1362,11 +1389,9 @@ impl StoreKeyring {
         if self.mls_joins_from(space, sp, &log) != Some(epoch) {
             return Ok(None);
         }
-        if tree.is_none() {
-            // Not uploaded yet, as for a welcome: ask again later, for a while.
-            if !sp.waited_for_info(info_epoch) {
-                return Ok(None);
-            }
+        // Not uploaded yet, as for a welcome: ask again later, for a while.
+        if tree.is_none() && !Self::waited_for_info(store, space, &mut sp.meta, epoch)? {
+            return Ok(None);
         }
         let joined = tree.map(|t| device.join_external(&info, t));
         let Some(Ok((group, commit))) = joined else {
@@ -1494,7 +1519,7 @@ impl StoreKeyring {
                     && log.group_keys() == GroupKeys::Hpke);
             let sp = inner.spaces.entry(space).or_default();
             if !wanted
-                || (sp.meta.posted && !self.mls_shut_out(space, sp, &log))
+                || (sp.meta.posted && !self.mls_shut_out(store, space, sp, &log)?)
                 || sp.meta.removed
                 || (sp.group.is_some() && !sp.meta.stale)
                 || sp.welcome.is_some()
@@ -3161,7 +3186,7 @@ mod tests {
             if info == "none" {
                 assert_eq!(package(&mut b2), 0, "it may still come: it follows its commit");
                 let mut inner = b2.ring.mls.lock();
-                let missing = &mut inner.spaces.get_mut(&space).unwrap().info_missing;
+                let missing = &mut inner.spaces.get_mut(&space).unwrap().meta.info_missing;
                 assert_eq!(missing.map(|(e, _)| e), Some(n));
                 *missing = Some((n, 0));
             }
@@ -3530,12 +3555,59 @@ mod tests {
         let commit = rotate(&a1, space, false);
         w.post(&mut [&mut a1, &mut b1], commit);
         assert!(b1.ring.mls_tree(&mut b1.store, space, n + 2, None).unwrap().is_none());
-        b1.ring.mls.lock().spaces.get_mut(&space).unwrap().info_missing = Some((n + 2, 0));
+        b1.ring.mls.lock().spaces.get_mut(&space).unwrap().meta.info_missing = Some((n + 2, 0));
         assert!(b1.ring.mls_tree(&mut b1.store, space, n + 2, None).unwrap().is_none());
         assert_eq!(b1.ring.mls_trees_wanted(), []);
         let commit = rotate(&a1, space, false);
         w.post(&mut [&mut a1, &mut b1], commit);
         assert_eq!(b1.ring.mls_trees_wanted(), [(space, n + 3)]);
+        assert!(b1.ring.mls_tree(&mut b1.store, space, n + 3, None).unwrap().is_none());
+        assert_eq!(b1.ring.mls_trees_wanted(), [(space, n + 3)], "its own wait begins");
+    }
+
+    /// The wait for a group info's tree goes on across restarts, and a row from before it was stored still opens.
+    #[test]
+    fn the_wait_for_a_tree_survives_a_restart() {
+        let [alice, bob] = [(); 2].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+        let (w, [_, _, mut b1, _]) = switched(&alice, &bob);
+        let space = w.space;
+        let n = b1.ring.log(space).unwrap().epoch();
+        out_of_step(&b1, space);
+        assert!(b1.ring.mls_tree(&mut b1.store, space, n, None).unwrap().is_none());
+        let missing = |d: &Dev| d.ring.mls.lock().spaces[&space].meta.info_missing;
+        let since = missing(&b1);
+        assert!(since.is_some_and(|(e, _)| e == n));
+        restart(&mut b1, &bob);
+        assert_eq!(missing(&b1), since);
+        assert_eq!(b1.ring.mls_trees_wanted(), [(space, n)]);
+
+        let meta = b1.ring.mls.lock().spaces[&space].meta.clone();
+        let old = postcard::to_stdvec(&meta).unwrap();
+        b1.store.mls_write(space, &[], &[(META, Vec::new(), Some(old))]).unwrap();
+        restart(&mut b1, &bob);
+        assert_eq!(missing(&b1), None);
+        assert_eq!(b1.ring.mls_trees_wanted(), [(space, n)], "the rest is there");
+        // And a build from before reads the new row.
+        let new = Meta { info_missing: since, ..meta }.to_row().unwrap();
+        assert_eq!(postcard::from_bytes::<Meta>(&new).unwrap().committed, [n]);
+    }
+
+    /// A commit whose group info never came, then a phase-1 rotation: the device holds the newest key, but the group
+    /// info it has is from before the commit, so it doesn't join from it.
+    #[test]
+    fn a_phase1_key_doesnt_make_a_superseded_group_info_the_newest() {
+        let [alice, bob] = [(); 2].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+        let (mut w, [mut a1, _, mut b1, _]) = switched(&alice, &bob);
+        let space = w.space;
+        out_of_step(&b1, space);
+        let mut commit = rotate(&a1, space, false);
+        commit.pop();
+        w.post(&mut [&mut a1, &mut b1], commit);
+        let rotation = rotate(&a1, space, true);
+        w.post(&mut [&mut a1, &mut b1], rotation);
+        let newest = b1.ring.log(space).unwrap().epoch();
+        assert!(key(&b1, space, newest).is_some());
+        assert_eq!(b1.ring.mls_trees_wanted(), []);
     }
 
     /// Half of a rekey is here: the log owes an epoch, so a device out of step can't join and asks for no tree until the

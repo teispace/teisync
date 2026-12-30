@@ -316,8 +316,9 @@ pruned it); one whose tree
 doesn't fit, or a group that fell out of step, is replaced by an external commit from the newest group info no commit
 superseded (a phase-1 epoch may have come after it) and its tree, until the server refuses that join for good
 (after a conflict it is built again once the log synced: a phase-1 rotation leaves the group info the newest). A missing tree of
-that group info is waited for as long as a welcome's; then the device waits for the next one. The external joiner posts
-the new epoch's group info and uploads its tree like any committer. A device keeps the tree of each epoch it committed
+that group info is waited for as long as a welcome's, across restarts; then the device waits for the next one. A device
+whose account isn't a member any more asks for none (the server gives it none), nor does one while the log owes an
+epoch. The external joiner posts the new epoch's group info and uploads its tree like any committer. A device keeps the tree of each epoch it committed
 in its key store until the upload went through (it survives a restart), and uploads it right after the commit's post.
 A device takes only a welcome that names its own key package, and only the first.
 
