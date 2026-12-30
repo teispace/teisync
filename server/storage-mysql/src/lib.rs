@@ -31,9 +31,9 @@ use teisync_storage::{
     AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
-    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MutationSwitch, NewIdentity,
-    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
-    ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
+    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MonthsBehind, MutationSwitch,
+    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos,
+    OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
     SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation,
     ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
@@ -1163,22 +1163,72 @@ impl SyncStore for MyStore {
         Ok(ChangePage { has_more: last < info.seq, head: info.seq, changes })
     }
 
-    async fn index_months(&self, t: TenantId, s: SpaceId, rows: &[(Seq, [u8; 16])]) -> Result<u64, StoreError> {
-        let mut added = 0;
-        let mut conn = self.conn().await?;
-        for chunk in rows.chunks(CHUNK) {
-            let mut p = Vec::with_capacity(chunk.len() * 4);
-            for (seq, month) in chunk {
-                p.extend([b(t.as_bytes()), b(s.as_bytes()), b(month), u(seq.0)]);
+    async fn months_behind(
+        &self,
+        t: TenantId,
+        after: Option<SpaceId>,
+        limit: u32,
+    ) -> Result<Vec<MonthsBehind>, StoreError> {
+        let mut c = self.conn().await?;
+        let after = after.as_ref().map_or(&[][..], |a| &a.as_bytes()[..]);
+        let rows: Vec<Row> = c
+            .exec(
+                "SELECT space_id, kind, mode, status, parent, seq, floor, created, bytes, account_id, months_seq
+                 FROM spaces WHERE tenant_id = ? AND space_id > ? AND mode = ? AND seq > months_seq
+                 ORDER BY space_id LIMIT ?",
+                (b(t.as_bytes()), b(after), SpaceMode::Private.code(), int(limit)),
+            )
+            .await
+            .my()?;
+        rows.iter().map(row::behind_at).collect()
+    }
+
+    async fn index_months(
+        &self,
+        t: TenantId,
+        behind: &MonthsBehind,
+        through: Seq,
+        rows: &[(Seq, [u8; 16])],
+    ) -> Result<Option<u64>, StoreError> {
+        let s = behind.space.id;
+        retried("index_months", || async move {
+            let mut tx = self.write_tx().await?;
+            let mut added = 0;
+            for chunk in rows.chunks(CHUNK) {
+                let mut p = Vec::with_capacity(chunk.len() * 4);
+                for (seq, month) in chunk {
+                    p.extend([b(t.as_bytes()), b(s.as_bytes()), b(month), u(seq.0)]);
+                }
+                let sql = format!(
+                    "INSERT IGNORE INTO change_months (tenant_id, space_id, month, change_seq) VALUES {}",
+                    marks(chunk.len(), 4)
+                );
+                tx.exec_drop(sql, p).await.my()?;
+                added += tx.affected_rows();
             }
-            let sql = format!(
-                "INSERT IGNORE INTO change_months (tenant_id, space_id, month, change_seq) VALUES {}",
-                marks(chunk.len(), 4)
-            );
-            conn.exec_drop(sql, p).await.my()?;
-            added += conn.affected_rows();
-        }
-        Ok(added)
+            // Last, so the space's row, which its writers wait for, is locked only until the commit.
+            tx.exec_drop(
+                "UPDATE spaces SET months_seq = ? WHERE tenant_id = ? AND space_id = ? AND months_seq = ?
+                   AND created = ? AND seq >= ?",
+                (
+                    u(through.0),
+                    b(t.as_bytes()),
+                    b(s.as_bytes()),
+                    u(behind.indexed.0),
+                    int(behind.space.created_ms),
+                    u(through.0),
+                ),
+            )
+            .await
+            .my()?;
+            if tx.affected_rows() == 0 {
+                tx.rollback().await.my()?;
+                return Ok(None);
+            }
+            tx.commit().await.my()?;
+            Ok(Some(added))
+        })
+        .await
     }
 
     async fn month_changes(

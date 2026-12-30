@@ -99,7 +99,7 @@ pub use provider::{
 };
 pub use read::{
     DEFAULT_READ_PAGE, FetchedMonths, FetchedRecords, MAX_FETCH, MAX_FETCH_MONTHS, MAX_MONTH_PAGE, MAX_READ_PAGE,
-    ReadRecord, Reader, RecordsPage, RecordsQuery,
+    MonthsStep, ReadRecord, Reader, RecordsPage, RecordsQuery,
 };
 pub use rules::{MAX_RULE_SPACES, RuleAnswer, RulesBuilt, SPACE_PARAM};
 pub use scheduled::{Fired, ScheduleRequest, Scheduled, When};

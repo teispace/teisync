@@ -8,3 +8,7 @@ CREATE TABLE change_months (
     change_seq bigint NOT NULL,
     PRIMARY KEY (tenant_id, space_id, month, change_seq)
 );
+-- `spaces.months_seq` is the mark of the back-fill: every change of the space up to it is indexed or carries no months
+-- index. Only the back-fill moves it, so changes a node without this build took stay above it until read. It sits on
+-- the space's row so it goes with the space, whichever build deletes it.
+ALTER TABLE spaces ADD COLUMN IF NOT EXISTS months_seq bigint NOT NULL DEFAULT 0;

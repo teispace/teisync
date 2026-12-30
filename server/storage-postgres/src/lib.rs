@@ -27,9 +27,9 @@ use teisync_storage::{
     AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
-    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MutationSwitch, NewIdentity,
-    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
-    ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
+    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MonthsBehind, MutationSwitch,
+    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos,
+    OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
     SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation,
     ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
@@ -1121,22 +1121,60 @@ impl SyncStore for PgStore {
         Ok(ChangePage { has_more: last < info.seq, head: info.seq, changes })
     }
 
-    async fn index_months(&self, t: TenantId, s: SpaceId, rows: &[(Seq, [u8; 16])]) -> Result<u64, StoreError> {
-        if rows.is_empty() {
-            return Ok(0);
-        }
+    async fn months_behind(
+        &self,
+        t: TenantId,
+        after: Option<SpaceId>,
+        limit: u32,
+    ) -> Result<Vec<MonthsBehind>, StoreError> {
         let client = self.client().await?;
-        let months: Vec<&[u8]> = rows.iter().map(|r| r.1.as_slice()).collect();
-        let changes: Vec<i64> = rows.iter().map(|r| r.0.0 as i64).collect();
         let stmt = client
             .prepare_cached(
-                "INSERT INTO change_months (tenant_id, space_id, month, change_seq)
-                 SELECT $1, $2, * FROM UNNEST($3::bytea[], $4::bigint[]) ON CONFLICT DO NOTHING",
+                "SELECT space_id, kind, mode, status, parent, seq, floor, created, bytes, account_id, months_seq
+                 FROM spaces WHERE tenant_id = $1 AND space_id > $2 AND mode = $3 AND seq > months_seq
+                 ORDER BY space_id LIMIT $4",
             )
             .await
             .pg()?;
-        let n = client.execute(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &months, &changes]).await.pg()?;
-        Ok(n)
+        let after: &[u8] = after.as_ref().map_or(&[], |a| &a.as_bytes()[..]);
+        let mode = SpaceMode::Private.code();
+        let rows = client.query(&stmt, &[&&t.as_bytes()[..], &after, &mode, &i64::from(limit)]).await.pg()?;
+        rows.iter().map(row::behind_at).collect()
+    }
+
+    async fn index_months(
+        &self,
+        t: TenantId,
+        behind: &MonthsBehind,
+        through: Seq,
+        rows: &[(Seq, [u8; 16])],
+    ) -> Result<Option<u64>, StoreError> {
+        let s = behind.space.id;
+        let rows: Vec<(&[u8], i64)> = rows.iter().map(|(seq, m)| (m.as_slice(), seq.0 as i64)).collect();
+        let rows = &rows;
+        retried("index_months", || async move {
+            let mut client = self.client().await?;
+            let tx = client.transaction().await.pg()?;
+            let added = index_months(&tx, t, s, rows).await?;
+            // Last, so the space's row, which its writers wait for, is locked only until the commit.
+            let stmt = tx
+                .prepare_cached(
+                    "UPDATE spaces SET months_seq = $3 WHERE tenant_id = $1 AND space_id = $2 AND months_seq = $4
+                       AND created = $5 AND seq >= $3",
+                )
+                .await
+                .pg()?;
+            let (through, from) = (through.0 as i64, behind.indexed.0 as i64);
+            let key = [&t.as_bytes()[..], &s.as_bytes()[..]];
+            let moved = tx.execute(&stmt, &[&key[0], &key[1], &through, &from, &behind.space.created_ms]).await.pg()?;
+            if moved == 0 {
+                tx.rollback().await.pg()?;
+                return Ok(None);
+            }
+            tx.commit().await.pg()?;
+            Ok(Some(added))
+        })
+        .await
     }
 
     async fn month_changes(
@@ -5502,10 +5540,15 @@ async fn write_kv<C: GenericClient>(c: &C, t: TenantId, s: SpaceId, kv: &KvPlan)
     Ok(())
 }
 
-/// Indexes sealed changes by the months of their months index: `(month, change seq)`.
-async fn index_months(c: &Object, t: TenantId, s: SpaceId, rows: &[(&[u8], i64)]) -> Result<(), StoreError> {
+/// Indexes sealed changes by the months of their months index: `(month, change seq)`. Returns how many rows are new.
+async fn index_months<C: GenericClient>(
+    c: &C,
+    t: TenantId,
+    s: SpaceId,
+    rows: &[(&[u8], i64)],
+) -> Result<u64, StoreError> {
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let months: Vec<&[u8]> = rows.iter().map(|r| r.0).collect();
     let changes: Vec<i64> = rows.iter().map(|r| r.1).collect();
@@ -5516,8 +5559,7 @@ async fn index_months(c: &Object, t: TenantId, s: SpaceId, rows: &[(&[u8], i64)]
         )
         .await
         .pg()?;
-    c.execute(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &months, &changes]).await.pg()?;
-    Ok(())
+    c.execute(&stmt, &[&&t.as_bytes()[..], &&s.as_bytes()[..], &months, &changes]).await.pg()
 }
 
 /// Indexes the changes that hold only chunks of one series: `(series, first chunk number, change seq, bytes)`.

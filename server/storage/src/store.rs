@@ -16,7 +16,7 @@ use crate::types::{
     AccountDevice, AccountFeed, AccountHold, AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, AuditRecord,
     BackendEpoch, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketUpsert, ChangePage, CommitBatch,
     CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch,
-    KeyEventKind, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState,
+    KeyEventKind, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, MonthsBehind,
     MutationSwitch, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick,
     OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecoveryPut, ScannedRecord, ScheduledNotify, SearchTerm,
     SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor,
@@ -1424,14 +1424,29 @@ pub trait SyncStore: Send + Sync + 'static {
         limit: u32,
     ) -> impl Future<Output = Result<Vec<SeriesChunkRow>, StoreError>> + Send;
 
-    /// Indexes stored changes under blinded months (`(change seq, bucket)`), keeping rows already there: the back-fill
-    /// of changes a node accepted without indexing them (design §6.3, §8.2). Returns how many rows were added.
+    /// A page of the tenant's private spaces whose head is past their months mark, in id order after `after` (`None`:
+    /// from the start): the ones whose log the months back-fill has still to read (design §6.3, §8.2).
+    fn months_behind(
+        &self,
+        tenant: TenantId,
+        after: Option<SpaceId>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<MonthsBehind>, StoreError>> + Send;
+
+    /// Indexes stored changes under blinded months (`(change seq, bucket)`), keeping rows already there, and moves the
+    /// space's months mark from `behind.indexed` to `through`, in one transaction: the back-fill of changes a node
+    /// accepted without indexing them (design §6.3, §8.2). `rows` are all the buckets of the changes after
+    /// `behind.indexed` up to `through`. Seqs are given and committed under the space's lock, so nothing is stored at or
+    /// below a head once read, and a mark that only passes changes read up to a head passes none unread. Returns how
+    /// many rows were added, or `None`, writing nothing, when the mark isn't `behind.indexed` any more (another node
+    /// moved it) or the space isn't the one read (deleted, made anew, or its head is below `through`).
     fn index_months(
         &self,
         tenant: TenantId,
-        space: SpaceId,
+        behind: &MonthsBehind,
+        through: Seq,
         rows: &[(Seq, [u8; 16])],
-    ) -> impl Future<Output = Result<u64, StoreError>> + Send;
+    ) -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;
 
     /// One page of the changes indexed under any of `months` (a sealed change's blinded months, design §6.3, §7.2), in
     /// seq order after `after`, within `limit`; a change under several of them comes once, and one that left the log

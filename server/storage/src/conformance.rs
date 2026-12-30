@@ -26,12 +26,12 @@ use teisync_foundation::{
 use crate::{
     AccountLimits, AccountUsage, ApiKeyRow, AuditEntry, BatchEntry, BucketId, BucketPos, BucketRead, BucketUpsert,
     ChangePage, CommitBatch, CommitOutcome, DeviceLink, Expect, FeedId, FeedStep, KeyAppend, KeyBatch, KeyEventKind,
-    KnownOutcome, KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, MutationSwitch,
-    NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPick, OutboxPos, OutboxState, ParentUpdate,
-    RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SearchTerm, SearchUpsert, SeriesKey,
-    SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode,
-    SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SupportChange, SupportRequest, SupportState,
-    SyncStore,
+    KnownOutcome, KvKey, KvLatest, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, MonthsBehind,
+    MutationSwitch, NewChange, NewKeyEvent, NewOutboxEvent, NewSession, NewSpace, OutboxPick, OutboxPos, OutboxState,
+    ParentUpdate, RecordKey, RecordRow, RecordUpsert, RecoveryPut, Rejection, ScheduledNotify, SearchTerm,
+    SearchUpsert, SeriesKey, SessionRotation, ShareLink, ShareLive, ShareOpen, SpaceAuthor, SpaceInfo, SpaceInvite,
+    SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StoreError, StoredFieldKey, SupportChange,
+    SupportRequest, SupportState, SyncStore,
 };
 
 const NOW_MS: i64 = 1_765_000_000_000;
@@ -103,6 +103,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     space_authors_bind_once(&*store).await;
     series_index_and_delete(&*store).await;
     month_changes_by_month(&*store).await;
+    months_mark_moves_once(&*store).await;
     kv_latest_keeps_the_newest_change(&*store).await;
     prune_keeps_the_latest_kv_changes(&*store).await;
     kv_reindex_indexes_older_changes(&*store).await;
@@ -620,7 +621,10 @@ pub async fn month_changes_by_month<S: SyncStore>(store: &S) {
         Err(StoreError::SpaceNotFound)
     ));
     // A change a node took without indexing it is indexed later (the back-fill); rows already there stay once.
-    assert_eq!(store.index_months(t, s, &[(Seq(3), [9; 16]), (Seq(1), [3; 16])]).await.unwrap(), 1);
+    let space = store.space(t, s).await.unwrap().unwrap();
+    let behind = MonthsBehind { space, indexed: Seq::ZERO };
+    let rows = [(Seq(3), [9; 16]), (Seq(1), [3; 16])];
+    assert_eq!(store.index_months(t, &behind, Seq(3), &rows).await.unwrap(), Some(1));
     assert_eq!(seqs(&read(&[[9; 16]], 0, 10).await.unwrap()), vec![3]);
     assert_eq!(seqs(&read(&[[3; 16]], 0, 10).await.unwrap()), vec![1, 2], "seq 1 is under March once");
     // Pruning drops what it prunes from the index too (a read past the floor finds nothing of it).
@@ -637,6 +641,64 @@ pub async fn month_changes_by_month<S: SyncStore>(store: &S) {
         .await
         .unwrap();
     assert_eq!(seqs(&read(&[[3; 16], [5; 16]], 0, 10).await.unwrap()), Vec::<u64>::new());
+}
+
+/// The months back-fill's mark (design §6.3): private spaces whose head is past it are listed, it moves only from where
+/// it was read and only on the space that was read, with its rows or not at all, and it goes with the space.
+pub async fn months_mark_moves_once<S: SyncStore>(store: &S) {
+    let (t, readable) = fresh(store).await;
+    let made = |id: SpaceId, created_ms: i64| NewSpace { id, created_ms, ..new_space(SpaceMode::Private, vec![]) };
+    let mut ids = [SpaceId::new_v7(NOW_MS as u64), SpaceId::new_v7(NOW_MS as u64)];
+    ids.sort();
+    let [a, z] = ids;
+    for id in ids {
+        store.create_space(t, made(id, NOW_MS)).await.unwrap();
+    }
+    let d = DeviceId::new_random();
+    let commit_n = async |s: SpaceId, from: u64, n: u64| {
+        let changes: Vec<NewChange> = (from..from + n).map(|i| change(d, i, vec![1])).collect();
+        commit(store, t, s, accepts(&changes)).await.unwrap();
+    };
+    commit_n(readable, 1, 1).await;
+    assert_eq!(store.months_behind(t, None, 10).await.unwrap(), [], "a private space without changes isn't behind");
+    commit_n(a, 1, 4).await;
+    commit_n(z, 1, 1).await;
+    let behind = store.months_behind(t, None, 10).await.unwrap();
+    let marks = |b: &[MonthsBehind]| b.iter().map(|b| (b.space.id, b.space.seq, b.indexed)).collect::<Vec<_>>();
+    assert_eq!(marks(&behind), [(a, Seq(4), Seq(0)), (z, Seq(1), Seq(0))], "private spaces only");
+    assert_eq!(Some(&behind[0].space), store.space(t, a).await.unwrap().as_ref());
+    assert_eq!(marks(&store.months_behind(t, None, 1).await.unwrap()), [(a, Seq(4), Seq(0))]);
+    assert_eq!(marks(&store.months_behind(t, Some(a), 10).await.unwrap()), [(z, Seq(1), Seq(0))]);
+    assert_eq!(store.months_behind(TenantId::new_random(), None, 10).await.unwrap(), []);
+
+    let found = async |month: u8| {
+        let p = store.month_changes(t, a, &[[month; 16]], Seq::ZERO, Limit::rows(10)).await.unwrap();
+        p.changes.iter().map(|c| c.seq.0).collect::<Vec<_>>()
+    };
+    let first = &behind[0];
+    assert_eq!(store.index_months(t, first, Seq(5), &[(Seq(1), [8; 16])]).await.unwrap(), None, "past the head");
+    assert_eq!(store.index_months(t, first, Seq(2), &[(Seq(1), [3; 16])]).await.unwrap(), Some(1));
+    let second = store.months_behind(t, None, 1).await.unwrap().remove(0);
+    assert_eq!(second.indexed, Seq(2));
+    // Another node still at the first mark writes neither its rows nor its mark.
+    assert_eq!(store.index_months(t, first, Seq(4), &[(Seq(3), [8; 16])]).await.unwrap(), None);
+    assert_eq!((found(3).await, found(8).await), (vec![1], vec![]));
+    // Changes without a months index move the mark alone, and a space at its head isn't listed.
+    assert_eq!(store.index_months(t, &second, Seq(4), &[]).await.unwrap(), Some(0));
+    assert_eq!(marks(&store.months_behind(t, None, 10).await.unwrap()), [(z, Seq(1), Seq(0))]);
+    // A later change, whichever node took it, lists it again from the mark.
+    commit_n(a, 5, 1).await;
+    assert_eq!(marks(&store.months_behind(t, None, 1).await.unwrap()), [(a, Seq(5), Seq(4))]);
+
+    // A space made anew under its id has no mark, and what was read of the old one doesn't move it.
+    store.space_delete(t, a, vec![]).await.unwrap();
+    assert_eq!(store.index_months(t, first, Seq(2), &[(Seq(1), [8; 16])]).await.unwrap(), None, "deleted");
+    store.create_space(t, made(a, NOW_MS + 1)).await.unwrap();
+    commit_n(a, 1, 4).await;
+    assert_eq!(marks(&store.months_behind(t, None, 1).await.unwrap()), [(a, Seq(4), Seq(0))]);
+    assert_eq!(store.index_months(t, first, Seq(4), &[(Seq(1), [8; 16])]).await.unwrap(), None, "made anew");
+    assert_eq!(marks(&store.months_behind(t, None, 1).await.unwrap()), [(a, Seq(4), Seq(0))]);
+    assert_eq!(found(8).await, Vec::<u64>::new());
 }
 
 /// The seqs of the changes `s` keeps, from its floor.

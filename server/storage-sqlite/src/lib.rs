@@ -24,9 +24,9 @@ use teisync_storage::{
     AuditRecord, BackendEpoch, BatchEntry, BlobGcDue, BlobHolder, BucketId, BucketPage, BucketRead, BucketRow,
     BucketUpsert, ChangePage, CommitBatch, CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId,
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
-    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MutationSwitch, NewIdentity,
-    NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos, OutboxState,
-    ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
+    KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MonthsBehind, MutationSwitch,
+    NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos,
+    OutboxState, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordUpsert, RecoveryPut, RestoreState, SIZED_TABLES,
     SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation,
     ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError, StoredChange, StoredDevice,
@@ -774,10 +774,45 @@ impl SyncStore for SqliteStore {
         .await
     }
 
-    async fn index_months(&self, t: TenantId, s: SpaceId, rows: &[(Seq, [u8; 16])]) -> Result<u64, StoreError> {
-        let rows = rows.to_vec();
+    async fn months_behind(
+        &self,
+        t: TenantId,
+        after: Option<SpaceId>,
+        limit: u32,
+    ) -> Result<Vec<MonthsBehind>, StoreError> {
+        call(&self.reader, move |conn| {
+            let sql = format!(
+                "SELECT space_id, {SPACE_COLUMNS}, months_seq FROM spaces
+                 WHERE tenant_id = ?1 AND space_id > ?2 AND mode = ?3 AND seq > months_seq ORDER BY space_id LIMIT ?4"
+            );
+            let mut stmt = conn.prepare_cached(&sql).db()?;
+            let after = after.map_or_else(Vec::new, |a| a.as_bytes().to_vec());
+            all(&mut stmt, params![t.as_bytes(), after, SpaceMode::Private.code(), limit], |r| row::behind_at(r))
+        })
+        .await
+    }
+
+    async fn index_months(
+        &self,
+        t: TenantId,
+        behind: &MonthsBehind,
+        through: Seq,
+        rows: &[(Seq, [u8; 16])],
+    ) -> Result<Option<u64>, StoreError> {
+        let (s, created_ms, from, rows) = (behind.space.id, behind.space.created_ms, behind.indexed, rows.to_vec());
         call(&self.writer, move |conn| {
-            let tx = conn.transaction().db()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).db()?;
+            let moved = tx
+                .prepare_cached(
+                    "UPDATE spaces SET months_seq = ?3 WHERE tenant_id = ?1 AND space_id = ?2 AND months_seq = ?4
+                       AND created = ?5 AND seq >= ?3",
+                )
+                .db()?
+                .execute(params![t.as_bytes(), s.as_bytes(), through.0 as i64, from.0 as i64, created_ms])
+                .db()?;
+            if moved == 0 {
+                return Ok(None);
+            }
             let mut added = 0u64;
             {
                 let mut st = tx
@@ -792,7 +827,7 @@ impl SyncStore for SqliteStore {
                 }
             }
             tx.commit().db()?;
-            Ok(added)
+            Ok(Some(added))
         })
         .await
     }

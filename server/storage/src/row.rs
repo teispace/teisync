@@ -16,9 +16,9 @@ use teisync_foundation::{
 
 use crate::{
     ApiKeyRow, ContactAsk, DeviceLink, FeedId, KeyEventKind, KeyPage, KvKey, KvLatestRow, Member, MemberState,
-    MutationSwitch, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, ScheduledNotify,
-    ShareLink, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredFieldKey, StoredKeyEvent,
-    SupportRequest, SupportState,
+    MonthsBehind, MutationSwitch, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow,
+    ScheduledNotify, ShareLink, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError, StoredFieldKey,
+    StoredKeyEvent, SupportRequest, SupportState,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -107,6 +107,12 @@ pub fn space_at<B>(r: &impl Columns<B>, id: SpaceId, at: usize) -> Result<SpaceI
             .map(|a| AccountId::from_slice(&a).ok_or_else(|| corrupt("space account")))
             .transpose()?,
     })
+}
+
+/// A space the months back-fill is behind on: its id, [`SPACE_COLUMNS`], then its mark (`months_seq`).
+pub fn behind_at<B>(r: &impl Columns<B>) -> Result<MonthsBehind, StoreError> {
+    let space = space_at(r, r.id(0, SpaceId::from_slice, "space id")?, 1)?;
+    Ok(MonthsBehind { space, indexed: r.seq(10)? })
 }
 
 /// A member from columns `at` (account id), `at + 1` (role) and `at + 2` (state).

@@ -241,6 +241,15 @@ pub struct SpaceInfo {
     pub account: Option<AccountId>,
 }
 
+/// A private space whose log holds changes the months back-fill hasn't read yet (design §6.3, load by recency).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MonthsBehind {
+    /// The space.
+    pub space: SpaceInfo,
+    /// The back-fill's mark: every change up to it is indexed by month, or carries no months index.
+    pub indexed: Seq,
+}
+
 /// The limits the app's backend set on one space (design §8.3): what its plan allows. An empty value means none
 /// are set and only the server's own `[limits]` apply.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
