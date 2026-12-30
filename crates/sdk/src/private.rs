@@ -876,6 +876,7 @@ impl Keys {
 
     /// How long until this device's turn to take a revoked device out of an MLS group, as the last pass saw it, else
     /// [`IDLE`].
+    #[cfg_attr(not(feature = "mls"), allow(clippy::unused_self))]
     fn turn_wait(&self) -> Duration {
         #[cfg(feature = "mls")]
         let turn = self.ring.mls_turn_in(self.mls_looked.load(Ordering::Relaxed)).map(Duration::from_millis);
