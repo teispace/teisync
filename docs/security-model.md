@@ -134,12 +134,16 @@ The server and anyone with its database learn:
   - the padded size class;
   - the series index (which parent ids have series and how many chunks, §7.2);
   - the months index of a change that touches a collection loading by recency (§6.3): a keyed hash, per epoch, of each
-    month the records it touches were made in. It groups the changes of records made in the same month. The hash
-    doesn't reveal the month, but the server can often infer it from the changes' HLC and arrival times (a record is
-    usually created in the month its id says) or from a parent id in a series index, and so roughly which creation
+    month the records it touches were made in. It groups the changes of records made in the same month. The hash doesn't
+    reveal the month. The server still knows it for certain when the header names one of those records in the clear, in
+    the series index or the franking slot (a UUIDv7 id carries its time), and can often infer it otherwise from the
+    changes' HLC and arrival times (a record is usually created in the month its id says). So it can tell which creation
     months later changes touch;
-  - a franking slot when the space kind franks;
+  - a franking slot, when the change writes a collection's franking field: the record's id and the sender's commitment
+    (§7.6). It is there whatever kinds of space the server is set to tag;
   - any `exposed` fields the schema exposes on purpose.
+- **Fetches of old records** in a private space (load by recency, §6.3): which account asks for which months' hashes,
+  and when. A device asks for a month's hashes of several epochs together, which can tie them to each other.
 - **Files:** chunk counts and padded sizes, and when they are fetched.
 - **Ephemeral, presence and notices:** who is online in which space and when; notice sizes and timing. Payloads in
   private spaces are sealed.
@@ -155,8 +159,8 @@ The server and anyone with its database learn:
   are sealed under the link's live key, which also lives only in the fragment.
 - **Traffic:** IP addresses and timing, as any server does.
 
-It does not learn record ids (except the parents a series index names), values, mutation names, file contents or names,
-collection names, or any key.
+It does not learn record ids (except the parents a series index names and the records a franking slot names), values,
+mutation names, file contents or names, collection names, or any key.
 
 ## 6. Threats and mitigations, by area
 

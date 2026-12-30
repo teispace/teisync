@@ -670,7 +670,8 @@ since the server opens old values by it.
     indexes each change under its buckets (`change_months`, §8.2) and serves them to members from
     `POST /v1/spaces/{space}/fetch` with `Fetch.month_buckets` (§8.1), in log order and by pages, `snapshot_seq` the
     head read first. A month's bucket differs in each epoch, so the device asks for a record's month under every
-    epoch it holds a key of (at most 100 buckets a request, the lowest `snapshot_seq` of the requests counting), opens
+    epoch it holds a key of (at most 100 buckets a request, in the order of their bytes, the lowest `snapshot_seq` of
+    the requests counting), opens
     the changes as it opens the log's (one that doesn't open is left out, as the log holds it in quarantine until it
     opens and then applies it to the record back here), and merges each record's ops, its series' chunks and deletes
     from scratch; an answer without the record's create, or with fewer of its own changes (not its series' chunks,
@@ -697,15 +698,20 @@ since the server opens old values by it.
     Upgrading servers before the apps avoids short answers until the back-fill runs.
   - **What the server learns** from the months index, listed in the privacy manifest as the collection's `exposed:
     blinded_created_month`. Within an epoch it can group the changes that touch records made in the same month, and
-    count them. A bucket doesn't say which month it is, and without the epoch's key nobody can compute it. But **the
-    server can often infer the month**: each change's `hlc` and arrival time are readable beside its buckets, and a
-    record is usually created in the month its id says; and a change that holds or deletes series chunks names their
-    parent's id in its series index (§7.2), where a UUIDv7 id carries its time. From that it can tell roughly which
-    creation months later changes touch. After a rotation the buckets change, so a member removed with it can't
-    compute later ones; a fetch, though, asks for a month's buckets of several epochs together, which can tie them to
-    each other. That a change carries the index says it touches a collection that loads by recency. The index doesn't
-    show a change's contents, which record it touches, or its collection beyond that and the blinded one in the header
-    (a series index names its parent record and collection, §7.2).
+    count them. A bucket doesn't say which month it is, and without the epoch's key nobody can compute it. But the
+    server can often work it out:
+    - **For certain**, when the header names one of those records in the clear beside the bucket: a change that holds or
+      deletes series chunks names their parent in its series index (§7.2), and one that writes a collection's franking
+      field names the record in its franking slot (§7.6), whether or not the server tags that kind of space. A UUIDv7 id
+      carries its time, so its month too.
+    - **Often**, from the times: each change's `hlc` and arrival time are readable beside its buckets, and a record is
+      usually created in the month its id says.
+    From that it can tell which creation months later changes touch. After a rotation the buckets change, so a member
+    removed with it can't compute later ones. A fetch shows which account asks for which buckets, and when. It asks for
+    a month's buckets of several epochs together, which can tie them to each other; it names them in the order of their
+    bytes, not of the calendar. That a change carries the index says it touches a collection that loads by recency. The
+    index itself doesn't show a change's contents, which record it touches, or its collection beyond that and the
+    blinded one in the header; a series index names its parent record and collection, and a franking slot its record.
   - **When.** A device evicts a record as soon as an arriving change shows it is past the window (so one following
     a log from its start keeps only the window), stores an old record of a bootstrap snapshot as evicted at once,
     and runs a full pass at most hourly as changes arrive (records age out without any write), when it opens, and when
@@ -2310,7 +2316,7 @@ mark over what was read, in one transaction. No change is missed:
 - Seqs are given and committed under the space's row lock, so once a head is read nothing is stored at or below it
   later, and there is no gap an open transaction could still fill.
 - The mark moves only from the value the pass started at, so a crash leaves it at the last step's end, and of two nodes
-  at one mark one goes on and the other stops.
+  at one mark one goes on and the other stops. A step reads at most 64 changes and 4 MiB.
 - It is a column of the space's row: any build's delete drops it, a space made anew starts from 0 (a step also checks
   the space's creation time and head), and a restored backup brings back the mark that goes with its log. A space's
   mode never changes.
