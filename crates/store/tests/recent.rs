@@ -1146,6 +1146,60 @@ fn own_changes_pushed_before_a_ride_is_opened_show_once() {
     }
 }
 
+/// A like on a ride fetched ahead of this device's log shows while it is on its way, as others are answered: the server
+/// hadn't taken it when it sent the ride.
+#[test]
+fn an_own_change_pushed_after_a_ride_came_back_ahead_of_the_log_shows() {
+    let start = 1_600_000_000_000;
+    let id = RecordId::new_v7(start);
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    s.apply_remote(space, &log).unwrap();
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    log.extend((0..MANY).map(|_| server.change(space, start, vec![add_like(id)])));
+    s.fetched(space, Seq(log.len() as u64), &[state(&log, id)], &[], &[], true).unwrap();
+    let own = like_it(&mut s, space, id, 20);
+    s.pushed(&ids(&own)).unwrap();
+    // Each answer lays the ones still on their way on top of the ride again.
+    for (n, c) in own.iter().enumerate() {
+        assert_eq!(liked(&s, space, id), MANY as i64 + 20, "{n} answered");
+        s.ack(c.change_id, Seq((log.len() + 1 + n) as u64)).unwrap();
+    }
+    assert_eq!(liked(&s, space, id), MANY as i64 + 20);
+}
+
+/// The old server sent a ride as of further than the restored log goes. That says nothing of where the restored server
+/// takes what is pushed to it: a ride opened before the answer holds those likes.
+#[test]
+fn own_changes_pushed_after_a_restore_to_a_shorter_log_show_once() {
+    let start = 1_600_000_000_000;
+    let (id, other) = (RecordId::new_v7(start), RecordId::new_v7(start + 1));
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let mut log: Vec<_> =
+        [id, other].iter().map(|r| server.change(space, start, vec![ride(*r, "ride", start)])).collect();
+    log.extend((0..100).map(|_| server.change(space, start, vec![add_like(id)])));
+    s.apply_remote(space, &log).unwrap();
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    s.fetched(space, Seq(1000), &[state(&log, other)], &[], &[], true).unwrap();
+    s.note_backend_epoch([2; 16]).unwrap();
+    let own = like_it(&mut s, space, id, 20);
+    s.pushed(&ids(&own)).unwrap();
+    log.extend(own.iter().zip(103..).map(|(c, n)| (Seq(n), c.clone())));
+    s.fetched(space, Seq(122), &[state(&log, id)], &[], &[], true).unwrap();
+    assert_eq!(liked(&s, space, id), 120);
+    for (seq, c) in &log[102..] {
+        s.ack(c.change_id, *seq).unwrap();
+    }
+    s.apply_remote(space, &log).unwrap();
+    assert_eq!(liked(&s, space, id), 120);
+}
+
 /// A server restored while a like was on its way, which the old one may have taken: a ride opened then may hold it. So
 /// it may when the restored log is shorter than the one this device knew as it pushed, and took the like again.
 #[test]

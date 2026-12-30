@@ -72,6 +72,12 @@ pub(crate) fn save(conn: &Connection, space: SpaceId, rec: &Record, seq: Option<
          as_seq = excluded.as_seq",
         params![space.as_bytes(), rec.coll.0, rec.id.as_bytes(), enc(rec)?, log(conn)?, seq.map(sql)],
     )?;
+    if let Some(seq) = seq {
+        conn.exec(
+            "UPDATE _ts_space SET sent_seq = ?2 WHERE space = ?1 AND sent_seq < ?2",
+            params![space.as_bytes(), sql(seq)],
+        )?;
+    }
     if rec.holds_unknown() { crate::unknown::note_record(conn, space, rec) } else { Ok(()) }
 }
 
@@ -355,12 +361,10 @@ fn places(
 }
 
 /// The furthest this device knows the server's log of `space`: by the changes it applied, and the states it was sent.
+/// Read at each push: it takes no look at the records.
 pub(crate) fn furthest(conn: &Connection, space: &[u8]) -> Result<i64, StoreError> {
-    let (applied, sent): (Option<i64>, Option<i64>) = conn.row(
-        "SELECT (SELECT max(applied_seq, own_seq) FROM _ts_space WHERE space = ?1), \
-         (SELECT max(as_seq) FROM _ts_base WHERE space = ?1 AND as_log = ?2)",
-        params![space, log(conn)?],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    Ok(applied.max(sent).unwrap_or(0))
+    let seq = conn
+        .row("SELECT max(applied_seq, own_seq, sent_seq) FROM _ts_space WHERE space = ?1", [space], |r| r.get(0))
+        .optional()?;
+    Ok(seq.unwrap_or(0))
 }

@@ -237,4 +237,13 @@ fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", m
         let likes = got.records[0].get(FieldTag(2)).unwrap_or(Value::I64(0));
         assert_eq!(likes, Value::I64(i64::try_from(reads).unwrap()));
     }
+    // The same of a record that one asked for redirects to: seqs 6 and 7, then the like.
+    let old = RecordId::new_v7(2);
+    let create = Op::Create { coll: NOTE, rec: old, fields: vec![(FieldTag(1), Value::from("a copy"))] };
+    server.write_as_server(tenant, space, vec![create]).await.unwrap();
+    server.write_as_server(tenant, space, vec![Op::Redirect { coll: NOTE, rec: old, to: note }]).await.unwrap();
+    busy.left.store(1, std::sync::atomic::Ordering::Relaxed);
+    let got = server.fetch_records(tenant, space, Reader::Account(reader), &[(NOTE, old)]).await.unwrap();
+    assert_eq!((got.as_of.0, got.records.len()), (8, 2));
+    assert_eq!(got.records[1].get(FieldTag(2)), Some(Value::I64(5)));
 }
