@@ -1652,11 +1652,30 @@ impl StoreKeyring {
     /// Whether the account was in `space` and isn't now, by the logs here: they name it (or an identity it had) and
     /// don't have it in, or it held the space's keys through a parent it isn't in any more.
     fn has_left(&self, s: &State, space: SpaceId, log: &Log, me: SignPublic) -> bool {
+        self.is_out(s, log, me).unwrap_or_else(|| s.epochs.range((space, 0)..=(space, u32::MAX)).next().is_some())
+    }
+
+    /// Whether the account (or an identity it had) is out of the space of `log`; `None` when it isn't in, and the log
+    /// never named it either.
+    fn is_out(&self, s: &State, log: &Log, me: SignPublic) -> Option<bool> {
         let mine: Vec<SignPublic> = s.previous.iter().map(AccountKeys::identity_public).chain([me]).collect();
-        let is_in = mine.iter().any(|a| log.member(a).is_some() || log.invitation(a).is_some())
-            || self.parent_log(s, log).is_some();
-        let named = || log.entries().iter().any(|e| mine.iter().any(|a| e.names(a)));
-        !is_in && (named() || s.epochs.range((space, 0)..=(space, u32::MAX)).next().is_some())
+        if mine.iter().any(|a| log.member(a).is_some() || log.invitation(a).is_some())
+            || self.parent_log(s, log).is_some()
+        {
+            return Some(false);
+        }
+        log.entries().iter().any(|e| mine.iter().any(|a| e.names(a))).then_some(true)
+    }
+
+    /// Whether the account is out of the private `space` as far as this device knows: its log says so, or it waits to
+    /// be let back in after a restore. Nothing written there can be sealed until it is.
+    pub fn out_of(&self, space: SpaceId) -> bool {
+        let me = self.account.identity_public();
+        self.read(|s| {
+            let waits = s.resync.get(&space).is_some_and(|r| r.phase == Phase::Reading && r.refused);
+            waits || s.logs.get(&space).is_some_and(|l| self.is_out(s, l, me) == Some(true))
+        })
+        .unwrap_or(false)
     }
 
     /// Whether a private space is still waiting for a restored server's log to extend this device's, or something
@@ -2057,11 +2076,22 @@ impl StoreKeyring {
         Ok(())
     }
 
-    /// A handshake's list dropped `space`: the account is out of it, so it isn't brought back in step any more.
+    /// A handshake's list dropped `space`: the account is out of it. One not yet back in step with a restored server
+    /// waits to be let back in, and reads its key log from the start then, as [`Self::restore`] leaves a space the
+    /// account left.
     pub fn resync_dropped(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
-        let mut had = false;
+        let behind = self.read(|s| s.resync.contains_key(&space)).unwrap_or(false);
+        if behind {
+            store.keyring_rewind(space, Seq::ZERO, None)?;
+        }
+        let mut had = behind;
         self.write(|s| {
-            had = s.resync.remove(&space).is_some() | s.recert.remove(&space);
+            if behind {
+                s.cursors.insert(space, Seq::ZERO);
+                s.holds.remove(&space);
+                s.resync.insert(space, Resync { refused: true, ..Resync::reading() });
+            }
+            had |= s.recert.remove(&space);
             s.wraps_due.retain(|(sp, _)| *sp != space);
         });
         if had {
@@ -2989,6 +3019,10 @@ impl Keyring for StoreKeyring {
         StoreKeyring::resync_dropped(self, store, space)
     }
 
+    fn out_of(&self, space: SpaceId) -> bool {
+        StoreKeyring::out_of(self, space)
+    }
+
     /// A space opened private ahead of time ([`Self::open_private`]) that the server keeps readable (or server mode),
     /// and of which this device has no key and no log: a space's mode is fixed, so it is plain here again, and the
     /// changes that arrive for it open. Unless writes wait in it: made while it was private here, they never go up
@@ -3786,6 +3820,49 @@ mod tests {
         }
     }
 
+    /// A restore lost Bob's addition, a list dropped the space, and the admin added Carol before he let Bob in again: the
+    /// server's log forks from the one Bob's device kept. It reads that log from the start and follows it.
+    #[test]
+    fn a_space_dropped_while_it_settled_follows_the_log_the_account_is_let_back_in_on() {
+        let [mut sa, mut sr, mut sb] = [(); 3].map(|()| store());
+        let account = Arc::new(AccountKeys::generate().unwrap());
+        let alice = StoreKeyring::open(&mut sa, account.clone()).unwrap();
+        let restored = StoreKeyring::open(&mut sr, account).unwrap();
+        let bob_keys = Arc::new(AccountKeys::generate().unwrap());
+        let bob = StoreKeyring::open(&mut sb, bob_keys.clone()).unwrap();
+        let carol = AccountKeys::generate().unwrap();
+        let space = SpaceId::new_v7(3);
+        let mut server = alice.create_events(space, 1).unwrap();
+        catch_up(&alice, &mut sa, space, &server);
+        catch_up(&restored, &mut sr, space, &server);
+        let lost = alice.add_events(space, &bob.card().unwrap(), 2).unwrap();
+        catch_up(&bob, &mut sb, space, &[&server[..], &lost].concat());
+        assert_eq!(bob.current(space).unwrap().epoch, 0);
+
+        assert_eq!(bob.restore(&mut sb).unwrap(), vec![space]);
+        assert!(!bob.out_of(space));
+        bob.key_refused(&mut sb, space).unwrap();
+        bob.resync_dropped(&mut sb, space).unwrap();
+        assert!(bob.out_of(space) && bob.settling_spaces().is_empty() && bob.recert_spaces().is_empty());
+        drop(bob);
+        let bob = StoreKeyring::open(&mut sb, bob_keys).unwrap();
+        assert!(bob.out_of(space), "also after a restart");
+
+        for card in [AccountCard::new(&carol).unwrap(), bob.card().unwrap()] {
+            server.extend(restored.add_events(space, &card, 2).unwrap());
+            catch_up(&restored, &mut sr, space, &server);
+        }
+        server.extend(restored.remove_events(space, carol.identity_public()).unwrap());
+        catch_up(&restored, &mut sr, space, &server);
+        catch_up(&bob, &mut sb, space, &server);
+        assert_eq!(bob.caught_up(&mut sb, space).unwrap(), CaughtUp::Reread, "it took the server's branch");
+        catch_up(&bob, &mut sb, space, &server);
+        bob.caught_up(&mut sb, space).unwrap();
+        let (a, b) = (restored.current(space).unwrap(), bob.current(space).unwrap());
+        assert!(a.epoch == 1 && b.epoch == 1 && a.secret() == b.secret());
+        assert!(!bob.out_of(space));
+    }
+
     /// A member of a family reads its bikes' logs without being named there. Out of the family, its device doesn't ask
     /// for them after a restore; in it, it does.
     #[test]
@@ -3809,7 +3886,9 @@ mod tests {
         bob.sync(&logs, &[family]);
         assert_eq!(bob.ring.restore(&mut bob.store).unwrap(), []);
         assert_eq!(bob.ring.settling_spaces(), []);
+        assert!(both.iter().all(|s| bob.ring.out_of(*s)));
         assert_eq!(alice.ring.restore(&mut alice.store).unwrap(), both);
+        assert!(both.iter().all(|s| !alice.ring.out_of(*s)));
     }
 
     #[test]

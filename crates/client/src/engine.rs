@@ -1293,6 +1293,10 @@ impl SyncEngine {
     }
 
     fn push_next(&mut self, store: &mut Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
+        // Written in a private space the account is out of: nothing seals it, so no server would answer it.
+        if self.conn == Conn::Live && self.keyring.is_private(space) && self.keyring.out_of(space) {
+            store.refuse_left(space)?;
+        }
         let waiting = self.retry.get(&space).is_some_and(|(at, _)| *at > self.now_ms);
         if self.conn != Conn::Live
             || self.in_flight.contains_key(&space)
