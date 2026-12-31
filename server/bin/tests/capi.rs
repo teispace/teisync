@@ -47,6 +47,13 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, status: TsyncStatus, data: *cons
     let _ = unsafe { &*ctx.cast::<mpsc::Sender<Event>>() }.send((status, bytes));
 }
 
+/// The callback of a unary call, which fires once: it frees the context, once `send` has returned. The waiting test
+/// can't, as it hears of the answer while `send` still uses the channel.
+unsafe extern "C" fn on_answer(ctx: *mut c_void, status: TsyncStatus, data: *const u8, len: usize) {
+    unsafe { on_event(ctx, status, data, len) };
+    drop(unsafe { Box::from_raw(ctx.cast::<mpsc::Sender<Event>>()) });
+}
+
 /// An engine behind the C ABI, closed on drop, and its device id.
 struct Engine(*mut TsyncHandle, Vec<u8>);
 
@@ -67,10 +74,9 @@ impl Engine {
         let ctx = Box::into_raw(Box::new(tx));
         let bytes = req.encode_to_vec();
         let id =
-            unsafe { tsync_v1_call(self.0, method as u32, bytes.as_ptr(), bytes.len(), Some(on_event), ctx.cast()) };
+            unsafe { tsync_v1_call(self.0, method as u32, bytes.as_ptr(), bytes.len(), Some(on_answer), ctx.cast()) };
         assert_ne!(id, 0);
         let (status, out) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        drop(unsafe { Box::from_raw(ctx) });
         match status {
             TsyncStatus::Ok => Ok(R::decode(out.as_slice()).unwrap()),
             TsyncStatus::Error => Err(pb::Error::decode(out.as_slice()).unwrap()),
@@ -79,13 +85,13 @@ impl Engine {
     }
 
     /// Starts a call without waiting for it (for two calls that wait on each other); its outcome arrives on the
-    /// receiver. The context is leaked (the test ends soon after).
+    /// receiver.
     fn begin(&self, method: Method, req: &impl Message) -> mpsc::Receiver<Event> {
         let (tx, rx) = mpsc::channel::<Event>();
         let ctx = Box::into_raw(Box::new(tx));
         let bytes = req.encode_to_vec();
         let id =
-            unsafe { tsync_v1_call(self.0, method as u32, bytes.as_ptr(), bytes.len(), Some(on_event), ctx.cast()) };
+            unsafe { tsync_v1_call(self.0, method as u32, bytes.as_ptr(), bytes.len(), Some(on_answer), ctx.cast()) };
         assert_ne!(id, 0);
         rx
     }
