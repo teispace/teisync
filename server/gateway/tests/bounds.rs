@@ -462,14 +462,17 @@ async fn a_windows_room_never_waits_for_a_pull_that_needs_it() {
 }
 
 /// An account's ten devices follow four feeds in six spaces. The app publishes the feeds and writes to every space at
-/// once: all of it reaches every device, and none loses its connection, at the default limits.
+/// once: all of it reaches every device, and none loses its connection, in the memory reads have by default. (The rounds
+/// follow each other faster than an account may pull for long, so that rate is off.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_accounts_devices_stay_connected_through_a_burst() {
     const DEVICES: usize = 10;
     const FEEDS: usize = 4;
     const SPACES: u64 = 6;
     const NOTES: u64 = 5;
-    let f = fixture(Bounds::default()).await;
+    let mut config = teisync_server_core::Config::default();
+    config.limits.pull.account = teisync_server_core::Rate::OFF;
+    let f = fixture_of("notes", Bounds::default(), config).await;
     let account = account_id(f.tenant, ISS, "rider-1");
     let mut spaces = vec![f.space];
     for n in 1..SPACES {
@@ -512,14 +515,14 @@ async fn an_accounts_devices_stay_connected_through_a_burst() {
     let has = |c: &Client, id: &u64| c.window(*id).unwrap().is_some_and(|w| w.updated_ms > 0);
     all(&|c, ids| *c.status().borrow() == SyncStatus::Live && ids.iter().all(|id| has(c, id))).await;
 
-    let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let lost = Arc::new(std::sync::Mutex::new(Vec::new()));
     let watches: Vec<_> = devices
         .iter()
         .map(|(c, _)| {
-            let (mut status, lost) = (c.status(), lost.clone());
+            let (c, mut status, lost) = (c.clone(), c.status(), lost.clone());
             tokio::spawn(async move {
                 if status.wait_for(|s| *s != SyncStatus::Live).await.is_ok() {
-                    lost.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    lost.lock().unwrap().push(c.sync_info().unwrap().last_error);
                 }
             })
         })
@@ -543,8 +546,8 @@ async fn an_accounts_devices_stay_connected_through_a_burst() {
         let notes = usize::try_from((round + 1) * NOTES).unwrap();
         let took =
             all(&|c, _| spaces.iter().all(|s| c.read(|r| r.list(*s, "note", false)).unwrap().len() == notes)).await;
-        let lost = lost.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(lost, 0, "of {DEVICES} connections lost, all caught up after {took:?}");
+        let lost = lost.lock().unwrap();
+        assert!(lost.is_empty(), "{} connections lost, all caught up after {took:?}: {lost:?}", lost.len());
     }
     for w in watches {
         w.abort();
