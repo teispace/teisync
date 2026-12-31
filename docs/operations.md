@@ -825,6 +825,12 @@ database's growth (`teisync_storage_database_bytes`, `teisync_storage_table_byte
 Connections are cheap per node (memory per connection is bounded by `[connection]`); add nodes for connection count
 and CPU, and database capacity for write rate.
 
+One write reads the records it changes under its space's lock, so other writes to the space wait. Two settings bound
+it: `[sync] max_push_stored_bytes` (8 MiB; the changes past it come in the device's next push) and
+`max_change_stored_bytes` (64 MiB; a single change to more is refused for good with `too_large`, and shows under
+"Couldn't sync" on the device). If users see that refusal, have the app write fewer records per transaction rather
+than raise the limit: the records a change leaves must fit a commit of 16 MiB in any case.
+
 ### R1 on one machine
 
 Teiride's first release runs teisync, Postgres, Valkey, Caddy and the app's NestJS backend on one VM. What

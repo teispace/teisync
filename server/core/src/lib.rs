@@ -50,6 +50,7 @@ use generations::Generations;
 use policy::Policies;
 use record_limits::RecordLimits;
 use refusal::Refused;
+use stored::Stored;
 use strict_refs::StrictRefs;
 pub mod rules;
 pub mod scheduled;
@@ -57,12 +58,13 @@ mod search;
 mod series;
 mod shares;
 mod snapshot;
+mod stored;
 mod strict_refs;
 mod switches;
 mod trash;
 use trash::TrashGate;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use group::Waiting;
@@ -136,6 +138,16 @@ pub struct Config {
     /// The most changes one push may carry. The rest are answered as refused for now (retryable), so the device
     /// sends them again in its next push; one transaction never grows past this.
     pub max_push_changes: usize,
+    /// The most stored bytes the records one push writes may take together, before the push. They are sized in the
+    /// database before any is read. The changes past it are answered as refused for now (retryable), like those past
+    /// [`max_push_changes`](Self::max_push_changes); a single change that needs more goes alone. Below what a store
+    /// takes in one commit (`StoreCaps::max_batch_bytes`, 16 MiB), which a push's changes and the records they leave
+    /// share.
+    pub max_push_stored_bytes: u64,
+    /// The most stored bytes the records one change writes may take together, before the change. One that writes more
+    /// is refused for good (`too_large`) by their sizes, before any is read: the app writes fewer records at a time.
+    /// Never below [`max_push_stored_bytes`](Self::max_push_stored_bytes). It holds for the backend's writes too.
+    pub max_change_stored_bytes: u64,
     /// Changes at most this size are published whole; larger ones as a poke.
     pub inline_publish_bytes: usize,
     /// How far before a device's account-feed cursor the feed reads (design §6.3, [`FEED_MARGIN_MS`]): it must
@@ -204,6 +216,8 @@ impl Default for Config {
             pull_rows: 500,
             pull_bytes: 1 << 20,
             max_push_changes: 1000,
+            max_push_stored_bytes: 8 << 20,
+            max_change_stored_bytes: 64 << 20,
             inline_publish_bytes: 4096,
             require_device_keys: true,
             personal_space: None,
@@ -379,6 +393,8 @@ enum GroupPass {
     Needs(std::collections::BTreeSet<teisync_foundation::FieldKeyScope>),
     /// Nothing was written: the space takes no writes now. With the pushes' change ids.
     NotWritable(StoreError, Vec<ChangeId>),
+    /// Nothing was written: together they are too much for one pass, so each goes in its own.
+    Apart,
 }
 
 /// The answer to a push whose group pass ended before answering it (the leading request was dropped): the device
@@ -1060,7 +1076,8 @@ impl<S: SyncStore> Server<S> {
 
     /// Accepts what it can of one device's changes to one space (§4.5). Changes past
     /// [`Config::max_push_changes`] are not looked at: they are answered as refused for now (retryable,
-    /// `quota`), and the device sends them again.
+    /// `quota`), and the device sends them again. So are those past the records
+    /// [`Config::max_push_stored_bytes`] lets one push read.
     pub async fn push(&self, session: &Session, space: SpaceId, changes: Vec<Envelope>) -> Result<Pushed, CoreError> {
         self.push_again(session, space, changes, 0).await
     }
@@ -1120,8 +1137,8 @@ impl<S: SyncStore> Server<S> {
         // wasn't writes nothing, gets it, and starts over.
         let fetched = {
             let ops = changes.iter().filter_map(|e| match e {
-                Envelope::Plain(cs) => Some(cs.ops.as_slice()),
-                Envelope::Sealed(_) => None,
+                Envelope::Plain(cs) if self.check_ops(&cs.ops).is_ok() => Some(cs.ops.as_slice()),
+                _ => None,
             });
             let ops: Vec<&[Op]> = ops.collect();
             self.find_keys(session.tenant, space, &ops).await?
@@ -1167,8 +1184,9 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// Answers each push of `group`: in one pass when it holds several, and one by one when that pass can't finish
-    /// (it needs keys, the space takes no writes, or storage failed), so one push never fails the others. `lead` is
-    /// the leading push's token: its answer carries the whole commit's changes for the bus.
+    /// (it needs keys, is too much for one commit, the space takes no writes, or storage failed), so one push never
+    /// fails the others. `lead` is the leading push's token: its answer carries the whole commit's changes for the
+    /// bus.
     async fn run_group(&self, space: SpaceId, mut group: Vec<Waiting>, lead: u64) {
         if group.len() == 1
             && let Some(push) = group.pop()
@@ -1222,6 +1240,8 @@ impl<S: SyncStore> Server<S> {
                     return self.not_writable(session.tenant, space, ids, &e).await;
                 }
                 GroupPass::NotWritable(e, _) => return Err(e.into()),
+                // Only what several pushes answer.
+                GroupPass::Apart => return Err(group_lost()),
             }
             changes = again.ok_or(CoreError::Encode)?;
         }
@@ -1264,7 +1284,8 @@ impl<S: SyncStore> Server<S> {
         let authors: HashMap<DeviceId, AccountId> =
             w.authors(&devices).await?.into_iter().map(|a| (a.device, a.account)).collect();
 
-        let mut existing = self.existing_created(&mut w, &info, &changes).await?;
+        let mut sizes = Stored::new(self.store.caps());
+        let mut existing = self.existing_created(&mut w, &mut sizes, &info, &changes).await?;
         let mut verdicts = Vec::with_capacity(changes.len());
         // After a restore a device's sequence may go on past a gap, once (design §6.5).
         let since = i64::try_from(self.clock.now_ms().saturating_sub(RESTORE_GRACE_MS)).unwrap_or(i64::MAX);
@@ -1292,6 +1313,9 @@ impl<S: SyncStore> Server<S> {
             }
             logged
         };
+        if self.hold_back(&mut w, &mut sizes, &info, &changes, &mut verdicts, &ranges).await? && units.len() > 1 {
+            return Ok(GroupPass::Apart);
+        }
         // `stored` goes into the database; `changes`, in clear, is what devices are told.
         let starts: Vec<usize> = ranges.iter().skip(1).map(|r| r.start).collect();
         // The keys each push found; any of them seals any change of the pass.
@@ -1302,9 +1326,13 @@ impl<S: SyncStore> Server<S> {
         let limits = w.limits().await?;
         // Holds the account's lock to the commit when it has limits: its other spaces' pushes judge after this one.
         let account = w.account_limits().await?;
-        let (sealed, mut batch, limited) = loop {
+        let schema = self.schema.as_deref().filter(|_| info.mode != SpaceMode::Private);
+        let (mut batch, limited) = loop {
             // A change waiting for a key holds back the rest of its own push only.
-            let sealed = match self.seal_changes(&mut w, t, &info, &changes, &mut verdicts, &fetched, &starts).await? {
+            let sealed = match self
+                .seal_changes(&mut w, &mut sizes, t, &info, &changes, &mut verdicts, &fetched, &starts)
+                .await?
+            {
                 fields::Sealed::Needs(scopes) => return Ok(GroupPass::Needs(scopes)),
                 fields::Sealed::Changes(sealed) => Some(sealed),
                 fields::Sealed::AsTheyAre => None,
@@ -1312,41 +1340,70 @@ impl<S: SyncStore> Server<S> {
             let stored: &[Envelope] = sealed.as_deref().unwrap_or(&changes);
             let series = series_indexes(stored, &mut verdicts);
             let deleted = deleted_series(&mut w, &series, &verdicts).await?;
-            let mut gates = self.gates(&mut w, &info, &limits, account.as_ref(), stored, &verdicts).await?;
+            let mut gates = self.gates(&mut w, &mut sizes, &info, &limits, account.as_ref(), stored, &verdicts).await?;
             gates.taken_before.clone_from(&taken_before);
             let accepted: Vec<bool> = verdicts.iter().map(|v| matches!(v, Verdict::Accept(_))).collect();
             let room = Room::new(&info, &limits, account.as_ref(), self.config.limits.max_private_space_bytes);
-            let (batch, limited) =
+            let (mut batch, limited) =
                 self.batch(room, &mut gates, &changes, stored, &series, deleted, &mut verdicts, &starts)?;
             let refused = accepted.iter().zip(&verdicts).any(|(was, v)| *was && matches!(v, Verdict::Refuse(..)));
             // What is refused here gives its records no subject, so the changes after it are sealed again without it.
             // That refuses no more for these limits, so it ends.
-            if sealed.is_none() || !refused {
-                break (sealed, batch, limited);
+            if sealed.is_some() && refused {
+                continue;
             }
+            // The changes alone can be more than a commit takes: what a call's handler writes counts, not what the
+            // device sent.
+            let most = self.store.caps().max_batch_bytes;
+            if batch.body_bytes() > most {
+                if units.len() > 1 {
+                    return Ok(GroupPass::Apart);
+                }
+                if take_less(&mut verdicts, &format!("the changes take more than {most} bytes in one commit")) {
+                    continue;
+                }
+            }
+            if let Some(schema) = schema {
+                // Each accepted change with the seq the commit gives it: the next ones after the space's, in order.
+                let mut at = info.seq;
+                let accepted: Vec<(Seq, &ChangeSet)> = stored
+                    .iter()
+                    .zip(&verdicts)
+                    .filter(|(_, v)| matches!(v, Verdict::Accept(_)))
+                    .filter_map(|(e, _)| {
+                        at = Seq(at.0 + 1);
+                        match e {
+                            Envelope::Plain(cs) => Some((at, cs)),
+                            Envelope::Sealed(_) => None,
+                        }
+                    })
+                    .collect();
+                let streams = self.streams_for(&info);
+                let room = (self.store.caps(), batch.body_bytes());
+                match materialise::fold(&mut w, &mut sizes, schema, &accepted, &streams, room).await {
+                    Ok(f) => (batch.records, batch.buckets, batch.search) = (f.records, f.buckets, f.search),
+                    Err(CoreError::Store(StoreError::TooLarge(_))) if units.len() > 1 => return Ok(GroupPass::Apart),
+                    // The store wouldn't take this commit: a smaller part of the push goes, and a change that is too
+                    // much alone is refused.
+                    Err(CoreError::Store(StoreError::TooLarge(why))) if take_less(&mut verdicts, &why) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut events = PassEvents { room: self.store.caps().max_batch_bytes as u64, ..PassEvents::default() };
+            let mut emitted = Ok(());
+            for (u, r) in units.iter().zip(&ranges) {
+                let (stored, verdicts) = (&stored[r.clone()], &verdicts[r.clone()]);
+                emitted = emitted
+                    .and_then(|()| self.push_events(u.session, &info, stored, verdicts, &batch.records, &mut events));
+            }
+            match emitted {
+                Ok(()) => batch.outbox = events.out,
+                Err(CoreError::Store(StoreError::TooLarge(_))) if units.len() > 1 => return Ok(GroupPass::Apart),
+                Err(CoreError::Store(StoreError::TooLarge(why))) if take_less(&mut verdicts, &why) => continue,
+                Err(e) => return Err(e),
+            }
+            break (batch, limited);
         };
-        let stored: &[Envelope] = sealed.as_deref().unwrap_or(&changes);
-        if matches!(info.mode, SpaceMode::Readable | SpaceMode::Server)
-            && let Some(schema) = &self.schema
-        {
-            // Each accepted change with the seq the commit gives it: the next ones after the space's, in order.
-            let mut at = info.seq;
-            let accepted: Vec<(Seq, &ChangeSet)> = stored
-                .iter()
-                .zip(&verdicts)
-                .filter(|(_, v)| matches!(v, Verdict::Accept(_)))
-                .filter_map(|(e, _)| {
-                    at = Seq(at.0 + 1);
-                    match e {
-                        Envelope::Plain(cs) => Some((at, cs)),
-                        Envelope::Sealed(_) => None,
-                    }
-                })
-                .collect();
-            let streams = self.streams_for(&info);
-            let folded = materialise::fold(&mut w, schema, &accepted, &streams).await?;
-            (batch.records, batch.buckets, batch.search) = (folded.records, folded.buckets, folded.search);
-        }
         batch.restored = restored;
         // Any change it logs binds it, a refused one too: then a device the space has a device seq for and no
         // binding wrote there before the server kept authors.
@@ -1358,20 +1415,6 @@ impl<S: SyncStore> Server<S> {
             }
         }
         let buckets = rules::touched(&batch.buckets);
-        if !self.events.is_empty() {
-            let mut entry = 0u32;
-            for (u, r) in units.iter().zip(&ranges) {
-                let events = self.push_events(
-                    u.session,
-                    &info,
-                    &stored[r.clone()],
-                    &verdicts[r.clone()],
-                    &batch.records,
-                    &mut entry,
-                )?;
-                batch.outbox.extend(events);
-            }
-        }
 
         let (head, seqs) = if batch.entries.is_empty() {
             drop(w);
@@ -1500,8 +1543,7 @@ impl<S: SyncStore> Server<S> {
         })
     }
 
-    /// The events of a push's accepted changes, each with its batch entry (refusals take entries too); `entry`: the
-    /// batch entry of the push's first change, moved past its last.
+    /// Adds the events of a push's accepted changes to the pass's, each with its batch entry.
     fn push_events(
         &self,
         session: &Session,
@@ -1509,9 +1551,13 @@ impl<S: SyncStore> Server<S> {
         stored: &[Envelope],
         verdicts: &[Verdict],
         records: &[teisync_storage::RecordUpsert],
-        entry: &mut u32,
-    ) -> Result<Vec<teisync_storage::NewOutboxEvent>, CoreError> {
-        // Each accepted change with its batch entry (refusals take entries too), counting on from `entry`.
+        events: &mut PassEvents,
+    ) -> Result<(), CoreError> {
+        if self.events.is_empty() {
+            return Ok(());
+        }
+        // Each accepted change with its batch entry (refusals take entries too), counting on from the last push's.
+        let entry = &mut events.entry;
         let mut emitted = Vec::new();
         for (e, v) in stored.iter().zip(verdicts) {
             match v {
@@ -1526,8 +1572,19 @@ impl<S: SyncStore> Server<S> {
         let actor = Actor::device(session.account, session.device);
         let now = self.clock.now_ms();
         let space_ref = events::SpaceRef::from(info);
-        let mut out =
-            self.events.changes(self.schema.as_deref(), session.tenant, &space_ref, actor, &emitted, records, now)?;
+        // A change's events carry its records' values: many changes to one record repeat them.
+        for change in &emitted {
+            let one = std::slice::from_ref(change);
+            let of_one =
+                self.events.changes(self.schema.as_deref(), session.tenant, &space_ref, actor, one, records, now)?;
+            let bytes: usize = of_one.iter().map(|e| e.payload.len()).sum();
+            events.bytes = events.bytes.saturating_add(bytes as u64);
+            if !events.out.is_empty() && events.bytes > events.room {
+                let why = format!("the changes' events take more than {} bytes in one commit", events.room);
+                return Err(StoreError::TooLarge(why).into());
+            }
+            events.out.extend(of_one);
+        }
         // Async intents (design §6.4): the backend learns of each accepted call, with its arguments.
         for (entry, e) in emitted {
             if let Envelope::Plain(cs) = e
@@ -1537,7 +1594,7 @@ impl<S: SyncStore> Server<S> {
                 let (tenant, id) = (session.tenant, cs.change_id);
                 // Arguments may repeat values events never carry in clear: then they stay out.
                 let call = if events::sensitive(self.schema.as_deref(), &cs.ops) { Err(call) } else { Ok(call) };
-                out.extend(self.events.intent(
+                events.out.extend(self.events.intent(
                     "intent.queued",
                     tenant,
                     &space_ref,
@@ -1550,11 +1607,12 @@ impl<S: SyncStore> Server<S> {
                 )?);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Writes `ops` into a readable or server space as the tenant's server device (the app's backend, a
-    /// handler's follow-up). Publish the result like a device's push.
+    /// handler's follow-up). Publish the result like a device's push. More than [`Limits::max_change_ops`] ops are
+    /// refused ([`ErrorKind::TooLarge`]).
     pub async fn write_as_server(&self, tenant: TenantId, space: SpaceId, ops: Vec<Op>) -> Result<Pushed, CoreError> {
         self.write_as_server_at(tenant, space, ops, None).await
     }
@@ -1569,6 +1627,7 @@ impl<S: SyncStore> Server<S> {
         mut ops: Vec<Op>,
         at_ms: Option<u64>,
     ) -> Result<Pushed, CoreError> {
+        self.check_ops(&ops).map_err(|(k, why)| CoreError::Refused(k, why))?;
         let mut fetched = self.find_keys(tenant, space, &[&ops]).await?;
         for _ in 0..KEY_ROUNDS {
             let again = self.field_keys.is_some().then(|| ops.clone());
@@ -1619,6 +1678,7 @@ impl<S: SyncStore> Server<S> {
             .filter(|call| self.intents.queued(call).is_some())
             .ok_or_else(not_found)?;
         let ending = Ending { change: finish_id(intent), intent, call: &call, failure: failure.as_deref() };
+        self.check_ops(&ops).map_err(|(k, why)| CoreError::Refused(k, why))?;
         let mut fetched = self.find_keys(tenant, space, &[&ops]).await?;
         for _ in 0..KEY_ROUNDS {
             let again = self.field_keys.is_some().then(|| ops.clone());
@@ -1665,12 +1725,20 @@ impl<S: SyncStore> Server<S> {
             let pushed = Pushed { reply, space, accepted, head: info.seq, buckets, rules, limited, group: 1 };
             return Ok(Pass::Done(Box::new(pushed)));
         }
+        let mut held = Stored::new(self.store.caps());
         let last = w.device_seqs(&[device]).await?.into_iter().next().map_or(DeviceSeq::default(), |(_, s)| s);
         let next = last.next();
         let now = at_ms.unwrap_or_else(|| self.clock.now_ms());
+        if self.schema.is_some() {
+            let keys: HashSet<RecordKey> = ops.iter().filter_map(materialise::record_op).collect();
+            let (most, why) = self.change_room();
+            if !held.within(&mut w, &keys.into_iter().collect::<Vec<_>>(), most).await? {
+                return Err(CoreError::Refused(ErrorKind::TooLarge, why));
+            }
+        }
         // The backend can't read a resettable field's generation: the server fills it in.
         let ops = match &self.schema {
-            Some(schema) => generations::fill(&mut w, schema, ops).await?,
+            Some(schema) => generations::fill(&mut w, &mut held, schema, ops).await?,
             None => ops,
         };
         let cs = ChangeSet {
@@ -1698,7 +1766,7 @@ impl<S: SyncStore> Server<S> {
         // What goes into the database; `e`, in clear, is what devices are told.
         let mut verdict = [Verdict::Accept(None)];
         let one = std::slice::from_ref(&e);
-        let sealed = self.seal_changes(&mut w, tenant, &info, one, &mut verdict, fetched, &[]).await?;
+        let sealed = self.seal_changes(&mut w, &mut held, tenant, &info, one, &mut verdict, fetched, &[]).await?;
         match verdict {
             [Verdict::Refuse(Refused { kind, why, .. }) | Verdict::Later(kind, why)] => {
                 return Err(CoreError::Refused(kind, why));
@@ -1716,14 +1784,16 @@ impl<S: SyncStore> Server<S> {
             if let Some(gate) = TrashGate::load(&mut w, schema, [cs]).await? {
                 gate.check(cs).map_err(|why| CoreError::Refused(ErrorKind::NotFound, why))?;
             }
-            if let Some(refs) = StrictRefs::load(&mut w, schema, [cs]).await? {
+            if let Some(refs) = StrictRefs::load(&mut w, &mut held, schema, [cs]).await? {
                 refs.check(cs, false).map_err(|why| CoreError::Refused(ErrorKind::Invalid, why))?;
             }
-            if let Some(g) = Generations::load(&mut w, schema, [cs]).await? {
+            if let Some(g) = Generations::load(&mut w, &mut held, schema, [cs]).await? {
                 g.check(schema, cs).map_err(|why| CoreError::Refused(ErrorKind::Invalid, why))?;
             }
             let streams = self.streams_for(&info);
-            let folded = materialise::fold(&mut w, schema, &[(Seq(info.seq.0 + 1), cs)], &streams).await?;
+            let one = [(Seq(info.seq.0 + 1), cs)];
+            let room = (self.store.caps(), 0);
+            let folded = materialise::fold(&mut w, &mut held, schema, &one, &streams, room).await?;
             (batch.records, batch.buckets, batch.search) = (folded.records, folded.buckets, folded.search);
         }
         let buckets = rules::touched(&batch.buckets);
@@ -1916,11 +1986,80 @@ impl<S: SyncStore> Server<S> {
         self.schema.as_ref()
     }
 
+    /// Refuses a change of more ops than [`Limits::max_change_ops`], before anything it touches is read.
+    fn check_ops(&self, ops: &[Op]) -> Result<(), (ErrorKind, String)> {
+        let max = self.config.limits.max_change_ops;
+        if ops.len() <= max {
+            return Ok(());
+        }
+        let why = format!("a change of {} ops; the limit is {max} (write fewer records at a time)", ops.len());
+        Err((ErrorKind::TooLarge, why))
+    }
+
+    /// The most stored bytes one change's records may take, and why a change to more is refused.
+    fn change_room(&self) -> (u64, String) {
+        let max = self.config.max_change_stored_bytes.max(self.config.max_push_stored_bytes);
+        let why = format!("a change of records that take more than {max} bytes stored (write fewer records at a time)");
+        (max, why)
+    }
+
+    /// Has the changes wait whose records, with those of the changes before them, take more stored bytes than
+    /// [`Config::max_push_stored_bytes`]. The first accepted change goes alone up to
+    /// [`Config::max_change_stored_bytes`], and is refused past it; a later one gets there first in its push. Nothing
+    /// but sizes is read, and those not far past the limit. Whether pushes that share a commit must go one by one;
+    /// `pushes`: each push's range of `changes`.
+    async fn hold_back<W: SpaceWrite + Send>(
+        &self,
+        w: &mut W,
+        stored: &mut Stored,
+        info: &SpaceInfo,
+        changes: &[Envelope],
+        verdicts: &mut [Verdict],
+        pushes: &[std::ops::Range<usize>],
+    ) -> Result<bool, CoreError> {
+        if self.schema.is_none() || info.mode == SpaceMode::Private {
+            return Ok(false);
+        }
+        let max = self.config.max_push_stored_bytes;
+        let mut written = written_first(changes, verdicts);
+        // The first change goes whatever it takes, unless that is too much for any.
+        let mut always = 1;
+        let (most, why) = self.change_room();
+        if let Some((i, keys)) = written.first()
+            && !stored.within(w, keys, most).await?
+        {
+            if pushes.len() > 1 {
+                return Ok(true);
+            }
+            refuse_first(&mut verdicts[*i..], why);
+            written = written_first(changes, verdicts);
+            always = 0;
+        }
+        let all: Vec<RecordKey> = written.iter().flat_map(|(_, keys)| keys).copied().collect();
+        if written.len() <= always || stored.within(w, &all, max).await? {
+            return Ok(false);
+        }
+        let mut total = 0_u64;
+        let mut over = false;
+        for (n, (i, keys)) in written.iter().enumerate() {
+            total = keys.iter().map(|k| stored.size(k)).fold(total, u64::saturating_add);
+            if n >= always && total > max {
+                over = true;
+                if let Some(push) = pushes.iter().find(|r| r.contains(i)) {
+                    let why = format!("one push takes changes to {max} stored bytes of records; send the rest again");
+                    wait(&mut verdicts[*i..push.end], &why);
+                }
+            }
+        }
+        Ok(over)
+    }
+
     /// The records the push's plain changes create that the space holds already (deleted or not), when a
     /// collection's access table needs to know (design §14.1 Rules): creating one writes over it, an update.
     async fn existing_created<W: SpaceWrite + Send>(
         &self,
         w: &mut W,
+        stored: &mut Stored,
         info: &SpaceInfo,
         changes: &[Envelope],
     ) -> Result<HashSet<RecordKey>, CoreError> {
@@ -1930,25 +2069,30 @@ impl<S: SyncStore> Server<S> {
         if !schema.kind_rules(Some(&info.kind)).per_op() {
             return Ok(HashSet::new());
         }
-        let keys: Vec<RecordKey> = changes
+        let created: Vec<Vec<RecordKey>> = changes
             .iter()
             .filter_map(|e| match e {
-                Envelope::Plain(cs) => Some(cs.ops.iter()),
-                Envelope::Sealed(_) => None,
-            })
-            .flatten()
-            .filter_map(|op| match op {
-                Op::Create { coll, rec, .. } => Some(RecordKey { coll: *coll, rec: *rec }),
+                Envelope::Plain(cs) if self.check_ops(&cs.ops).is_ok() => Some(&cs.ops),
                 _ => None,
             })
-            .collect::<HashSet<_>>()
-            .into_iter()
+            .map(|ops| {
+                let made = ops.iter().filter_map(|op| match op {
+                    Op::Create { coll, rec, .. } => Some(RecordKey { coll: *coll, rec: *rec }),
+                    _ => None,
+                });
+                made.collect::<BTreeSet<_>>().into_iter().collect()
+            })
             .collect();
-        if keys.is_empty() {
-            return Ok(HashSet::new());
+        let all: Vec<RecordKey> = created.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
+        // A change that writes more than one may isn't looked at past that: it is refused whatever it creates.
+        let (most, _) = self.change_room();
+        stored.ask(w, &all, most).await?;
+        if !stored.knows(&all) {
+            for keys in &created {
+                stored.ask(w, keys, most).await?;
+            }
         }
-        let rows = w.read_records(&keys).await?;
-        Ok(rows.into_iter().flatten().map(|r| r.key).collect())
+        Ok(all.into_iter().filter(|k| stored.holds(k)).collect())
     }
 
     /// Decides each change in order; after the first change that must wait, the rest wait too. `existing`: the
@@ -2059,9 +2203,11 @@ impl<S: SyncStore> Server<S> {
 
     /// What the accepted changes of a readable or server space need to be judged against its record limits, its
     /// account's, and Trash expiry.
+    #[allow(clippy::too_many_arguments)]
     async fn gates<W: SpaceWrite + Send>(
         &self,
         w: &mut W,
+        stored: &mut Stored,
         info: &SpaceInfo,
         limits: &SpaceLimits,
         account: Option<&AccountHold>,
@@ -2077,10 +2223,10 @@ impl<S: SyncStore> Server<S> {
                 _ => None,
             })
         };
-        let records = RecordLimits::load(w, schema, limits, account, accepted()).await?;
+        let records = RecordLimits::load(w, stored, schema, limits, account, accepted()).await?;
         let trash = TrashGate::load(w, schema, accepted()).await?;
-        let refs = StrictRefs::load(w, schema, accepted()).await?;
-        let generations = Generations::load(w, schema, accepted()).await?;
+        let refs = StrictRefs::load(w, stored, schema, accepted()).await?;
+        let generations = Generations::load(w, stored, schema, accepted()).await?;
         Ok(Gates { records, trash, refs, generations, taken_before: HashSet::new() })
     }
 
@@ -2224,6 +2370,9 @@ impl<S: SyncStore> Server<S> {
         if e.device() != session.device {
             return Err(Refused::new(ErrorKind::Forbidden, "the change is from another device"));
         }
+        if let Envelope::Plain(cs) = e {
+            self.check_ops(&cs.ops)?;
+        }
         // Calls with a handler check access themselves (`Access::can_call`); everything else needs an active member.
         if let Envelope::Plain(cs) = e
             && let Some(call) = &cs.mutation
@@ -2241,6 +2390,7 @@ impl<S: SyncStore> Server<S> {
                 Some(result) => {
                     self.access.can_call(info, member, call).map_err(own)?;
                     let ops = result.map_err(Refused::by_app)?;
+                    self.check_ops(&ops)?;
                     let rewritten = ChangeSet { ops, ..cs.clone() };
                     if let Some(schema) = &self.schema {
                         materialise::validate(schema, &rewritten)?;
@@ -2570,6 +2720,62 @@ struct Gates<'s> {
     taken_before: HashSet<ChangeId>,
     /// The generations of the resettable fields the changes reset (design §4.2), when they reset any.
     generations: Option<Generations>,
+}
+
+/// The events of a pass so far.
+#[derive(Default)]
+struct PassEvents {
+    out: Vec<teisync_storage::NewOutboxEvent>,
+    /// The batch entry of the next change.
+    entry: u32,
+    /// The bytes of the changes' events, and how many several changes may have together (a single one's always go).
+    bytes: u64,
+    room: u64,
+}
+
+/// Leaves half of a pass's accepted changes for the next push, or refuses the only one for good, when what they
+/// write doesn't fit one commit (`why`). Whether there was anything to leave.
+fn take_less(verdicts: &mut [Verdict], why: &str) -> bool {
+    let accepted: Vec<usize> =
+        verdicts.iter().enumerate().filter(|(_, v)| matches!(v, Verdict::Accept(_))).map(|(i, _)| i).collect();
+    match accepted.as_slice() {
+        [] => return false,
+        [only] => refuse_first(&mut verdicts[*only..], why.to_owned()),
+        many => wait(&mut verdicts[many[many.len() / 2]..], &format!("{why}; send the rest again")),
+    }
+    true
+}
+
+/// The accepted changes that write records, each with the records none of them before it writes.
+fn written_first(changes: &[Envelope], verdicts: &[Verdict]) -> Vec<(usize, Vec<RecordKey>)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (i, (e, v)) in changes.iter().zip(verdicts).enumerate() {
+        if let (Envelope::Plain(cs), Verdict::Accept(_)) = (e, v) {
+            out.push((i, cs.ops.iter().filter_map(materialise::record_op).filter(|k| seen.insert(*k)).collect()));
+        }
+    }
+    out
+}
+
+/// Refuses the first of `rest`, the changes of one push from there on, as too large. One after it may have been refused
+/// because the first was in (it took the last place under a limit, or created the same record), so those from the
+/// first such refusal on wait, and are judged again without it.
+fn refuse_first(rest: &mut [Verdict], why: String) {
+    let Some((first, after)) = rest.split_first_mut() else { return };
+    *first = Verdict::refuse(ErrorKind::TooLarge, why);
+    if let Some(n) = after.iter().position(|v| matches!(v, Verdict::Refuse(..))) {
+        wait(&mut after[n..], "a change before it was refused; send the rest again");
+    }
+}
+
+/// Has the changes of one push from `rest` on wait for its next one. Those already answered keep their answer.
+fn wait(rest: &mut [Verdict], why: &str) {
+    for v in rest {
+        if matches!(v, Verdict::Accept(_) | Verdict::Refuse(..)) {
+            *v = Verdict::Later(ErrorKind::Quota, why.to_owned());
+        }
+    }
 }
 
 /// Why a chunk of a deleted series is refused.

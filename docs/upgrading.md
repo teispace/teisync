@@ -33,6 +33,25 @@ newer node's back-fill has read them (at start, then hourly). The first start af
 private space once, in the background; later starts read only what is new. The migration (`0052_change_months` on
 Postgres and SQLite, `0048_change_months` on MySQL) adds an empty table and a column with a constant default to `spaces`.
 
+### A change holds at most 10,000 ops
+
+A write of more ops than that in one transaction now fails on the device with `too_large` and changes nothing; split
+it. A change an older app build queued with more is refused by the server for good and shows under "Couldn't sync",
+with the reason; the app's other changes go on. A backend write of more is answered `400`. Servers can set another
+limit (`[limits] max_change_ops`), but the SDK keeps to 10,000.
+
+Moves (`leave_with`) and imports of records that come to more than 1 MiB together no longer end in "Couldn't sync": they
+go in changes that fit. A record over the limit by itself still does.
+
+A push that changes many large records takes more round trips: the server takes changes to 8 MiB of stored records a
+push (`[sync] max_push_stored_bytes`), and devices send the rest at once. An app build from before this upgrade waits
+2 seconds first when the answer starts with a change refused for good.
+
+One change that writes records of more than 64 MiB stored together is refused for good with `too_large`, before the
+server reads any (`[sync] max_change_stored_bytes`); a backend write gets the same error. Most such changes failed
+before too, since the records a change leaves must fit a commit of 16 MiB. If an app edits many large records in one
+transaction, split it: a few megabytes of records at a time.
+
 ### A refusal asked about again keeps its reason (#444)
 
 When the answer to a push is lost, the device sends the push again. A change the server had refused for good now comes

@@ -576,6 +576,10 @@ pub(crate) struct SyncSizes {
     /// Changes per push; the rest are answered "refused for now" and the device sends them again. Also the most
     /// changes pushes that commit together take.
     pub max_push_changes: usize,
+    /// Stored bytes of the records one push writes; the changes past them are answered "refused for now" too.
+    pub max_push_stored_bytes: u64,
+    /// Stored bytes of the records one change writes; a change to more is refused for good (`too_large`).
+    pub max_change_stored_bytes: u64,
     /// How far before a device's account-feed cursor a handshake reads (design §6.3): longer than any write
     /// transaction lasts. Five minutes by default.
     pub feed_margin_ms: i64,
@@ -590,6 +594,8 @@ impl Default for SyncSizes {
             pull_rows: d.pull_rows,
             pull_bytes: d.pull_bytes,
             max_push_changes: d.max_push_changes,
+            max_push_stored_bytes: d.max_push_stored_bytes,
+            max_change_stored_bytes: d.max_change_stored_bytes,
             feed_margin_ms: d.feed_margin_ms,
             group_commit: d.group_commit,
         }
@@ -609,6 +615,14 @@ impl SyncSizes {
         // A device's push batch is 100 changes; smaller limits only slow it down.
         if !(100..=100_000).contains(&self.max_push_changes) {
             return Err(ConfigError::Invalid("sync.max_push_changes: 100 to 100000".into()));
+        }
+        // The changes and the records they leave go into one commit of 16 MiB at most.
+        if !(1 << 20..=16 << 20).contains(&self.max_push_stored_bytes) {
+            return Err(ConfigError::Invalid("sync.max_push_stored_bytes: 1048576 to 16777216".into()));
+        }
+        // From what a push may take, to what a server reads under a space's lock in seconds.
+        if !(16 << 20..=1 << 30).contains(&self.max_change_stored_bytes) {
+            return Err(ConfigError::Invalid("sync.max_change_stored_bytes: 16777216 to 1073741824".into()));
         }
         if !(0..=86_400_000).contains(&self.feed_margin_ms) {
             return Err(ConfigError::Invalid("sync.feed_margin_ms: 0 to 86400000".into()));
@@ -767,6 +781,7 @@ pub(crate) struct Limits {
     pub tenant: Vec<TenantLimits>,
     pub max_frame_bytes: Option<usize>,
     pub max_change_bytes: Option<usize>,
+    pub max_change_ops: Option<usize>,
     pub max_spaces_per_account: Option<usize>,
     pub max_private_spaces_per_account: Option<usize>,
     pub max_private_space_bytes: Option<u64>,
@@ -942,6 +957,12 @@ impl Limits {
         }
         if !(1 << 10..l.max_frame_bytes).contains(&l.max_change_bytes) {
             return Err(ConfigError::Invalid("limits.max_change_bytes: at least 1024, below max_frame_bytes".into()));
+        }
+        if let Some(n) = self.max_change_ops {
+            if !(1_000..=100_000).contains(&n) {
+                return Err(ConfigError::Invalid("limits.max_change_ops: 1000 to 100000".into()));
+            }
+            l.max_change_ops = n;
         }
         if let Some(n) = self.max_spaces_per_account {
             if n == 0 {
@@ -1712,6 +1733,8 @@ impl Config {
             pull_rows: self.sync.pull_rows,
             pull_bytes: self.sync.pull_bytes,
             max_push_changes: self.sync.max_push_changes,
+            max_push_stored_bytes: self.sync.max_push_stored_bytes,
+            max_change_stored_bytes: self.sync.max_change_stored_bytes,
             feed_margin_ms: self.sync.feed_margin_ms,
             group_commit: self.sync.group_commit,
             franking: self.franking.as_ref().map(FrankingConfig::core).transpose()?,
@@ -1941,6 +1964,8 @@ mod tests {
         assert_eq!(c.bus.capacity, teisync_bus::DEFAULT_CAPACITY);
         assert!(c.sync.check().is_ok());
         assert_eq!(c.core().unwrap().max_push_changes, 1000);
+        assert_eq!((c.core().unwrap().max_push_stored_bytes, limits.max_change_ops), (8 << 20, 10_000));
+        assert_eq!(c.core().unwrap().max_change_stored_bytes, 64 << 20);
         let d = teisync_server_core::Config::default();
         assert_eq!((c.sync.pull_rows, c.sync.pull_bytes, c.sync.max_push_changes), (500, 1 << 20, 1000));
         assert_eq!((d.pull_rows, d.pull_bytes, d.max_push_changes), (500, 1 << 20, 1000));
@@ -2328,7 +2353,16 @@ mod tests {
 
     #[test]
     fn sync_sizes_and_the_body_limit_are_checked() {
-        for bad in ["pull_rows = 0", "pull_bytes = 100", "pull_bytes = 16777216", "max_push_changes = 10"] {
+        for bad in [
+            "pull_rows = 0",
+            "pull_bytes = 100",
+            "pull_bytes = 16777216",
+            "max_push_changes = 10",
+            "max_push_stored_bytes = 1000",
+            "max_push_stored_bytes = 67108864",
+            "max_change_stored_bytes = 8388608",
+            "max_change_stored_bytes = 2147483648",
+        ] {
             let s: SyncSizes = toml::from_str(bad).unwrap();
             assert!(s.check().is_err(), "{bad}");
         }
@@ -2337,6 +2371,10 @@ mod tests {
         assert!(s.group_commit, "group commit is on by default");
         let s: SyncSizes = toml::from_str("group_commit = false").unwrap();
         assert!(!s.group_commit);
+        for (n, ok) in [(10, false), (1_000, true), (100_001, false)] {
+            let l = Limits { max_change_ops: Some(n), ..Limits::default() };
+            assert_eq!(l.core().is_ok_and(|l| l.max_change_ops == n), ok, "{n}");
+        }
         for (n, ok) in [(1, false), (65_536, true), (1 << 30, false)] {
             let l = Limits { max_body_bytes: Some(n), ..Limits::default() };
             assert_eq!(l.body_bytes().is_ok(), ok, "{n}");

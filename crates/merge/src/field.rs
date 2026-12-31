@@ -110,6 +110,26 @@ pub enum FieldState {
     MapSet(BTreeMap<String, BTreeMap<Vec<u8>, SetElement>>),
 }
 
+impl FieldState {
+    /// This state without what it holds: its kind, stamps and generation stay. An op applies to it, or is skipped,
+    /// as it would be to the whole state.
+    pub(crate) fn outline(self) -> Self {
+        let value = Value::Null;
+        match self {
+            Self::Register { stamp, .. } => Self::Register { value, stamp },
+            Self::Review { stamp, resolved, .. } => Self::Review { value, stamp, conflicts: BTreeMap::new(), resolved },
+            Self::Counter(_) => Self::Counter(Tally::default()),
+            Self::Set(_) => Self::Set(BTreeMap::new()),
+            Self::Map(_) => Self::Map(BTreeMap::new()),
+            Self::Unknown(_) => Self::Unknown(Vec::new()),
+            Self::Ranked { stamp, generation, .. } => Self::Ranked { value, stamp, generation },
+            Self::Claim { stamp, seq, change, .. } => Self::Claim { value, stamp, seq, change },
+            Self::MapCounter(_) => Self::MapCounter(BTreeMap::new()),
+            Self::MapSet(_) => Self::MapSet(BTreeMap::new()),
+        }
+    }
+}
+
 /// How many of a counter's latest changes keep their own delta. Older ones fold into the total, so a counter's
 /// state stays small however many adds it has seen (issue #83).
 pub const COUNTER_RECENT: usize = 64;
