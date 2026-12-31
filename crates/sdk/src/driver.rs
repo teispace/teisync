@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use teisync_client::{Action, Event, SyncEngine, SyncStatus};
 use teisync_foundation::{Clock, ErrorKind};
-use teisync_store::Store;
+use teisync_store::{Store, StoreError};
 use teisync_wire::{ClientCodec, decode_frame, encode_frame};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
@@ -124,6 +124,14 @@ impl Driver {
         self.seen = now;
     }
 
+    /// A local database error: the connection is dropped, and the engine connects again after its pause. The error
+    /// stays until a handshake succeeds (one that was counted while the event failed is an earlier one).
+    fn store_failed(&mut self, e: &StoreError) -> Vec<Action> {
+        self.track_error();
+        self.note_error(Some(crate::SyncError::local(e.kind(), "the local database failed")));
+        self.engine.store_failed()
+    }
+
     /// Runs `halt` when the server says this device was removed, before the status turns [`SyncStatus::Revoked`]:
     /// it stops the client's other background work. Nothing is erased; the app decides ([`crate::Client::wipe`]).
     pub(crate) fn on_revoked(mut self, halt: impl Fn() + Send + 'static) -> Self {
@@ -230,12 +238,7 @@ impl Driver {
                     self.track_error();
                     a
                 }
-                // A local database error: drop the connection; the backoff retries. The error stays until a
-                // handshake succeeds.
-                Err(e) => {
-                    self.note_error(Some(crate::SyncError::local(e.kind(), "the local database failed")));
-                    vec![Action::Close, Action::ConnectAfter(5_000)]
-                }
+                Err(e) => self.store_failed(&e),
             };
             for a in actions {
                 match a {
@@ -294,8 +297,9 @@ mod tests {
 
     use std::sync::atomic::AtomicBool;
 
-    use teisync_client::{Incoming, Outgoing};
-    use teisync_foundation::{AccountId, SpaceId};
+    use teisync_client::{Incoming, Keyring, Outgoing};
+    use teisync_crypto::keys::{DeviceKeys, EpochKey, SignPublic};
+    use teisync_foundation::{AccountId, DeviceId, Seq, SpaceGrant, SpaceId};
     use teisync_schema::Schema;
     use teisync_wire::{ClientFrame, ServerCodec};
 
@@ -508,6 +512,152 @@ mod tests {
         assert!(matches!(far.next(), Some(ClientFrame::Msg(Outgoing::Ping))), "a ping 30 s on, not 5 min");
     }
 
+    /// A keyring whose writes to the local database fail as told: a handshake's, or a key event's (`left` more times).
+    #[derive(Debug, Default)]
+    struct Failing {
+        handshakes: AtomicU64,
+        events: AtomicU64,
+    }
+
+    impl Failing {
+        fn fail(left: &AtomicU64) -> Result<(), StoreError> {
+            let one = left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+            one.map_or(Ok(()), |_| Err(StoreError::Corrupt("test".into())))
+        }
+    }
+
+    impl Keyring for Failing {
+        fn is_private(&self, _: SpaceId) -> bool {
+            false
+        }
+        fn current(&self, _: SpaceId) -> Option<EpochKey> {
+            None
+        }
+        fn epoch(&self, _: SpaceId, _: u32) -> Option<EpochKey> {
+            None
+        }
+        fn device_keys(&self) -> Option<Arc<DeviceKeys>> {
+            None
+        }
+        fn device_public(&self, _: SpaceId, _: DeviceId) -> Option<SignPublic> {
+            None
+        }
+        fn may_write(&self, _: SpaceId, _: DeviceId, _: u32, _: &dyn Fn(u16) -> bool) -> bool {
+            true
+        }
+        fn key_cursor(&self, _: SpaceId) -> Option<Seq> {
+            Some(Seq::ZERO)
+        }
+        fn granted(&self, _: &mut Store, _: &[SpaceGrant]) -> Result<(), StoreError> {
+            Self::fail(&self.handshakes)
+        }
+        fn receive(&self, _: &mut Store, _: SpaceId, _: Seq, _: &[u8]) -> Result<bool, StoreError> {
+            Self::fail(&self.events).map(|()| false)
+        }
+    }
+
+    /// A started client whose keyring is `ring`, and a server that greets every connection and then sends a key event.
+    struct Greeted {
+        status: watch::Receiver<SyncStatus>,
+        error: crate::sync_info::LastError,
+        connects: Arc<AtomicU64>,
+        cmds: mpsc::UnboundedSender<Cmd>,
+    }
+
+    impl Greeted {
+        fn new(ring: &Arc<Failing>) -> Self {
+            let schema = "version = 1\n[collections.note]\nid = 1\nfields = { body = { tag = 1, type = \"text\" } }";
+            let clock: Arc<dyn Clock> = Arc::new(Paused(Instant::now()));
+            let store = Store::open_in_memory(Arc::new(Schema::from_toml(schema).unwrap()), clock.clone()).unwrap();
+            let (links_tx, mut links) = mpsc::unbounded_channel();
+            let connects = Arc::new(AtomicU64::new(0));
+            let net = Net { up: Arc::new(AtomicBool::new(true)), connects: connects.clone(), links: links_tx };
+            let (status_tx, status) = watch::channel(SyncStatus::Stopped);
+            let (eph, _) = broadcast::channel(16);
+            let engine = SyncEngine::new(1).with_keyring(ring.clone());
+            let (store, net) = (Arc::new(Mutex::new(store)), Arc::new(net));
+            let d = Driver::new(store, net, clock, engine, "token", "test", status_tx, (eph, Presence::default()));
+            let error = d.last_error();
+            let (cmds, rx) = mpsc::unbounded_channel();
+            tokio::spawn(d.run(rx, Arc::new(Mailbox::default())));
+            tokio::spawn(async move {
+                while let Some(link) = links.recv().await {
+                    let mut far = Far { link, codec: ServerCodec::new() };
+                    tokio::spawn(async move {
+                        settle().await;
+                        assert!(matches!(far.next(), Some(ClientFrame::Hello { .. })));
+                        far.send(Incoming::Welcome {
+                            server_ms: 0,
+                            account: AccountId::from_bytes([1; 16]),
+                            spaces: vec![],
+                            feed: None,
+                            backend_epoch: [0; 16],
+                        })
+                        .await;
+                        settle().await;
+                        let (space, payload) = (SpaceId::from_bytes([2; 16]), vec![1]);
+                        far.send(Incoming::KeyEvent { space, seq: Seq(1), prev: Seq::ZERO, payload }).await;
+                        // Answers nothing more, until the client closes.
+                        while far.link.rx.recv().await.is_some() {}
+                    });
+                }
+            });
+            cmds.send(Cmd::Start).unwrap();
+            Self { status, error, connects, cmds }
+        }
+
+        fn now(&self) -> (SyncStatus, Option<String>) {
+            (*self.status.borrow(), self.error.lock().unwrap().as_ref().map(|e| e.message.clone()))
+        }
+    }
+
+    const DB_FAILED: &str = "the local database failed";
+
+    /// One local database error drops the connection: the client says so at once, and is live again after the first pause.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_database_write_reconnects_soon() {
+        for in_handshake in [false, true] {
+            let ring = Arc::new(Failing::default());
+            if in_handshake { &ring.handshakes } else { &ring.events }.store(1, Ordering::Relaxed);
+            let c = Greeted::new(&ring);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(c.now(), (SyncStatus::Offline, Some(DB_FAILED.into())), "in the handshake: {in_handshake}");
+            tokio::time::sleep(Duration::from_millis(1_400)).await;
+            assert_eq!(c.now(), (SyncStatus::Live, None), "in the handshake: {in_handshake}");
+            assert_eq!(c.connects.load(Ordering::Relaxed), 2);
+        }
+    }
+
+    /// A database that keeps failing: the pauses grow up to a minute though every connection is greeted, and the app is
+    /// told all along. Once it works again the client is live, and a failure much later starts from the first pause.
+    #[tokio::test(start_paused = true)]
+    async fn a_database_that_keeps_failing_backs_off() {
+        for in_handshake in [false, true] {
+            let ring = Arc::new(Failing::default());
+            let left = if in_handshake { &ring.handshakes } else { &ring.events };
+            left.store(u64::MAX, Ordering::Relaxed);
+            let c = Greeted::new(&ring);
+            let mut told = 0;
+            for _ in 0..600 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                told += u32::from(c.now() == (SyncStatus::Offline, Some(DB_FAILED.into())));
+            }
+            let tries = c.connects.load(Ordering::Relaxed);
+            assert!((8..=16).contains(&tries), "{tries} connects in 10 minutes, in the handshake: {in_handshake}");
+            assert!(told >= 580, "told for {told} s of 600");
+
+            left.store(0, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_secs(76)).await;
+            assert_eq!(c.now(), (SyncStatus::Live, None));
+            tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+            left.store(1, Ordering::Relaxed);
+            c.cmds.send(Cmd::Stop).unwrap();
+            c.cmds.send(Cmd::Start).unwrap();
+            tokio::time::sleep(Duration::from_millis(1_400)).await;
+            assert_eq!((c.now(), left.load(Ordering::Relaxed)), ((SyncStatus::Live, None), 0), "from 1 s again");
+        }
+    }
+
     /// The engine's step, as [`Driver::step`] takes it, without the task: the error bookkeeping after it.
     fn handle(d: &mut Driver, ev: Event) {
         // Two minutes on each time: any reconnect wait is over.
@@ -515,7 +665,7 @@ mod tests {
         let r = d.engine.handle(&mut d.store.lock().unwrap(), d.seen_ms, ev);
         match r {
             Ok(_) => d.track_error(),
-            Err(e) => d.note_error(Some(crate::SyncError::local(e.kind(), "the local database failed"))),
+            Err(e) => drop(d.store_failed(&e)),
         }
     }
 

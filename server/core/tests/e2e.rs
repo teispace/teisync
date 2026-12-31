@@ -492,6 +492,83 @@ async fn a_private_space_takes_changes_only_from_the_roles_its_kind_lets_write()
     }
 }
 
+/// A device that holds a private space's key may push before the server has registered it (both run side by side when it
+/// starts): its sealed changes wait, in order, and are taken once it is registered. Its other spaces sync on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sealed_push_before_the_registration_waits_for_it() {
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account]).await;
+    let member = |role| vec![Member { account, role, state: MemberState::Active }];
+    let space = w.space(SpaceMode::Private, member(ROLE_ADMIN)).await;
+    let readable = w.space(SpaceMode::Readable, member(ROLE_ADMIN)).await;
+    let (keys, me) = (Arc::new(DeviceKeys::generate().unwrap()), AccountKeys::generate().unwrap());
+    let ring = Arc::new(MemoryKeyring::new(Some(keys.clone())));
+    ring.set_private(space);
+    ring.add_epoch(EpochKey::generate(space, 1).unwrap());
+    let id = w.devs[0].store.device_id();
+    ring.add_device(space, id, keys.public().sign);
+    w.devs[0].engine = SyncEngine::new(1).with_keyring(ring.clone());
+    w.act(0, Event::Start).await;
+
+    for body in ["first", "second"] {
+        w.devs[0].store.write(space, |x| x.create("note", [("body", body.into())])).unwrap();
+    }
+    w.act(0, Event::LocalWrite(space)).await;
+    w.devs[0].store.write(readable, |x| x.create("note", [("body", "plain".into())])).unwrap();
+    w.act(0, Event::LocalWrite(readable)).await;
+    let answer = w.devs[0].received.iter().find_map(|m| match m {
+        Incoming::PushResult { space: s, results } if *s == space => Some(results.clone()),
+        _ => None,
+    });
+    for (_, o) in answer.unwrap() {
+        assert!(matches!(o, PushOutcome::Rejected { kind: ErrorKind::Retry, retryable: true, .. }), "{o:?}");
+    }
+    assert_eq!(w.devs[0].store.couldnt_sync().unwrap().len(), 0);
+    assert_eq!(w.devs[0].store.pending(space, 10).unwrap().len(), 2);
+    assert_eq!(w.devs[0].store.pending(readable, 10).unwrap().len(), 0, "a readable space doesn't wait");
+
+    // Not where a sealed change never belongs.
+    ring.add_epoch(EpochKey::generate(readable, 1).unwrap());
+    w.devs[0].store.write(readable, |x| x.create("note", [("body", "y".into())])).unwrap();
+    let (session, schema) = (w.devs[0].session.clone().unwrap(), Schema::from_toml(SCHEMA).unwrap());
+    let wrong = seal(w.devs[0].store.pending(readable, 1).unwrap().remove(0), ring.as_ref(), &schema).unwrap();
+    let out = w.server.push(&session, readable, vec![wrong]).await.unwrap();
+    let Incoming::PushResult { results, .. } = out.reply else { panic!() };
+    assert!(matches!(results[0].1, PushOutcome::Rejected { kind: ErrorKind::Invalid, retryable: false, .. }));
+
+    let cert = me.certify(id, &keys.public(), 1).to_bytes().unwrap();
+    w.server.register_device(w.tenant, account, Some(id), &cert).await.unwrap();
+    w.clock.fetch_add(2_500, Ordering::Relaxed);
+    w.act(0, Event::Tick).await;
+    assert_eq!(w.devs[0].store.pending(space, 10).unwrap(), vec![]);
+    assert_eq!(w.devs[0].store.couldnt_sync().unwrap().len(), 0);
+    assert_eq!(w.server.store().space_head(w.tenant, space).await.unwrap().seq, Seq(2));
+}
+
+/// A device that was removed gets a refusal, not a wait: also on a connection from before it was registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_devices_sealed_push_is_refused_for_good() {
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account]).await;
+    let space =
+        w.space(SpaceMode::Private, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    let before = w.devs[0].session.clone().unwrap();
+    assert_eq!(before.sign_key, None);
+    let rings = w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true]).await;
+    let id = w.devs[0].store.device_id();
+    assert!(w.server.revoke_device(w.tenant, account, id).await.unwrap());
+
+    w.devs[0].store.write(space, |x| x.create("note", [("body", "late".into())])).unwrap();
+    let cs = w.devs[0].store.pending(space, 1).unwrap().remove(0);
+    let sealed = seal(cs, rings[0].as_ref(), &Schema::from_toml(SCHEMA).unwrap()).unwrap();
+    let out = w.server.push(&before, space, vec![sealed]).await.unwrap();
+    let Incoming::PushResult { results, .. } = out.reply else { panic!() };
+    let PushOutcome::Rejected { kind, message, retryable } = &results[0].1 else { panic!("{results:?}") };
+    assert_eq!((*kind, message.as_str(), *retryable), (ErrorKind::Forbidden, "this device was removed", false));
+    assert_eq!(w.server.store().space_head(w.tenant, space).await.unwrap().seq, Seq(0));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tampered_or_misplaced_envelopes_are_refused() {
     let account = AccountId::new_random();

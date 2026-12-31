@@ -172,6 +172,7 @@ mod tests {
             device,
             spaces: Vec::new(),
             sign_key: None,
+            removed: false,
             schema: 1,
             asleep: None,
         };

@@ -106,7 +106,7 @@ impl Store {
         // The records are as the server holds them at `upto` or later.
         let cover = crate::unknown::SnapshotCover::of(&tx, space, upto.seq)?;
         for r in records {
-            save_base(&tx, space, r)?;
+            crate::asof::save(&tx, space, r, Some(upto.seq))?;
             cover.saved(&tx, space, (r.coll, r.id), upto.seq)?;
         }
         let pending = pending_of(&tx, space)?;

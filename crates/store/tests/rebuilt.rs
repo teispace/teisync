@@ -1,9 +1,10 @@
 //! A private space's record made again from the changes of its month (load by recency, design §6.3) equals one never
-//! let go: the same merge state byte for byte, and the same series, for every merge kind and op.
+//! let go: the same merge state byte for byte, and the same series, for every merge kind and op. So does a readable
+//! space's, which comes back as the server holds it, from before a restore or past where the device's log is.
 //!
 //! Case count: `TEISYNC_PROP_CASES` (default 64; run thousands locally). The random schedules: `SEEDS` of them (default
 //! 2, from `SEED`), of `STEPS` steps each (default 40); run hundreds with `--release`.
-#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, missing_docs)]
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use teisync_foundation::{
     AccountId, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, Points, RecordId, Seq, SpaceGrant,
     SpaceId, SpaceMode, SpaceStatus, Value,
 };
-use teisync_merge::{ChangeSet, Op, SeriesChunk};
+use teisync_merge::{ChangeSet, Op, Record, SeriesChunk};
 use teisync_schema::Schema;
 use teisync_store::{Opened, Quarantined, Store};
 
@@ -109,13 +110,17 @@ fn op(rec: RecordId, which: u8, tag: u32, v: u8, seen: &[ChangeId]) -> Op {
 
 /// A device of the private space; `keeps`: its schema doesn't load rides by recency, so it never lets one go.
 fn device(keeps: bool) -> (Store, Arc<Wall>, SpaceId) {
+    device_in(SpaceMode::Private, keeps)
+}
+
+/// [`device`] of a space of that mode.
+fn device_in(mode: SpaceMode, keeps: bool) -> (Store, Arc<Wall>, SpaceId) {
     let load = "load = { instant_within = \"90d\", by = \"started\" }\n";
     let schema = if keeps { SCHEMA.replace(load, "") } else { SCHEMA.to_owned() };
     let wall = Arc::new(Wall(AtomicU64::new(START)));
     let mut s = Store::open_in_memory(Arc::new(Schema::from_toml(&schema).unwrap()), wall.clone()).unwrap();
     let space = SpaceId::from_bytes([5; 16]);
-    let (kind, mode) = ("team".into(), SpaceMode::Private);
-    let g = SpaceGrant { space, kind, mode, status: SpaceStatus::Active, role: 2, parent: None };
+    let g = SpaceGrant { space, kind: "team".into(), mode, status: SpaceStatus::Active, role: 2, parent: None };
     s.set_grants(AccountId::new_random(), &[g]).unwrap();
     s.note_backend_epoch([1; 16]).unwrap();
     (s, wall, space)
@@ -395,6 +400,8 @@ impl Rng {
 #[derive(Clone, Copy, Debug)]
 #[allow(clippy::struct_excessive_bools)]
 struct May {
+    /// The space is readable: its server merges the records and hands back their states.
+    readable: bool,
     /// The server is restored, and what it lost is pushed again in another order.
     restores: bool,
     /// Changes this device can't open yet.
@@ -433,8 +440,9 @@ struct World {
 
 impl World {
     fn new(seed: u64, may: May) -> Self {
-        let (a, wall, space) = device(false);
-        let (b, bwall, _) = device(true);
+        let mode = if may.readable { SpaceMode::Readable } else { SpaceMode::Private };
+        let (a, wall, space) = device_in(mode, false);
+        let (b, bwall, _) = device_in(mode, true);
         bwall.0.store(START, Ordering::Relaxed);
         let mut w = Self {
             rng: Rng(seed),
@@ -511,7 +519,12 @@ impl World {
             }
         }
         for s in [&mut self.a, &mut self.b] {
-            s.apply_remote_months(self.space, &run, &held).unwrap();
+            if self.may.readable {
+                let run: Vec<_> = run.iter().map(|(seq, o)| (*seq, o.change.clone())).collect();
+                s.apply_remote(self.space, &run).unwrap();
+            } else {
+                s.apply_remote_months(self.space, &run, &held).unwrap();
+            }
         }
         self.trace.push(format!(
             "read {}..{to}, held {:?}",
@@ -544,7 +557,17 @@ impl World {
 
     fn fetch(&mut self, honest: bool) {
         let before = self.away();
+        // Opened, a record stays while changes come; otherwise the next one that writes it lets it go again.
+        let opened = self.rng.one_in(2);
         let as_of = if self.may.ahead { self.log.len() } else { self.read };
+        if self.may.readable {
+            // Those that are away, as a device asks: a state would replace what it holds of the others.
+            let (mut records, chunks) = self.merged(as_of);
+            records.retain(|r| self.a.is_evicted(self.space, "ride", r.id).unwrap());
+            self.a.fetched(self.space, Seq(as_of as u64), &records, &[], &chunks, opened).unwrap();
+            self.trace.push(format!("answer as of {as_of}, opened {opened}: away {before:?} then {:?}", self.away()));
+            return;
+        }
         let mut answer: Vec<_> = self.log[..as_of]
             .iter()
             .enumerate()
@@ -564,14 +587,30 @@ impl World {
             }
         }
         let wanted: Vec<_> = self.recs.iter().map(|r| (RIDE, *r)).collect();
-        self.a.fetched_changes(self.space, Seq(as_of as u64), &answer, &wanted, false).unwrap();
+        self.a.fetched_changes(self.space, Seq(as_of as u64), &answer, &wanted, opened).unwrap();
         let after = self.away();
-        self.trace.push(format!("answer as of {as_of} without {left:?}: away {before:?} then {after:?}"));
+        self.trace
+            .push(format!("answer as of {as_of}, opened {opened}, without {left:?}: away {before:?} then {after:?}"));
         if self.may.ahead {
             // Asked for at the log's head, a record comes back or waits for another change: it isn't asked for in a loop.
             assert!(self.a.due_fetches(9).unwrap().is_empty(), "{}", self.trace.join("\n"));
             assert!(!honest || self.may.restores || !after.contains(&true), "{}", self.trace.join("\n"));
         }
+    }
+
+    /// The records and chunks of a readable space's server, which merges the first `to` changes of its log as a device
+    /// does that reads it from the start.
+    fn merged(&self, to: usize) -> (Vec<Record>, Vec<Op>) {
+        let (mut server, _, _) = device_in(SpaceMode::Readable, true);
+        let log: Vec<_> = self.log[..to].iter().zip(1..).map(|((c, _), n)| (Seq(n), c.clone())).collect();
+        server.apply_remote(self.space, &log).unwrap();
+        let states = server.query("SELECT state FROM _ts_base WHERE coll = 1", &[]).unwrap();
+        let state = |row: &Vec<Value>| match &row[0] {
+            Value::Bytes(b) => postcard::from_bytes::<Record>(b).unwrap(),
+            v => panic!("{v:?}"),
+        };
+        let ops = log.iter().flat_map(|(_, c)| &c.ops);
+        (states.iter().map(state).collect(), ops.filter(|op| op.collection() == TRACK).cloned().collect())
     }
 
     fn own_write(&mut self) {
@@ -629,6 +668,21 @@ impl World {
         self.trace.push(format!("restored to {cut}"));
     }
 
+    /// The records come back while the log here lags, with as many likes as a counter forgets the first of.
+    fn written_while_away(&mut self) {
+        self.evict();
+        self.like(self.may.burst, true);
+        self.others_write();
+        self.fetch(true);
+    }
+
+    /// The records come back from a restored server that lost changes they had here.
+    fn restored_while_away(&mut self) {
+        self.evict();
+        self.restore();
+        self.fetch(true);
+    }
+
     fn restore_whole(&mut self) {
         self.epoch += 1;
         self.read = 0;
@@ -645,12 +699,14 @@ impl World {
                 self.pull(to);
             }
             7 | 8 => self.evict(),
+            10 if self.may.ahead => self.written_while_away(),
             9 | 10 => self.fetch(true),
             11 if self.may.short => self.fetch(false),
             12 if self.may.own => self.own_write(),
             13 if self.may.own => self.push(),
             14 if self.may.quarantine => self.unlock(),
             15 if self.may.restores && self.rng.one_in(2) => self.restore(),
+            15 if self.may.restores => self.restored_while_away(),
             _ => {
                 let n = 1 + self.rng.next(self.may.burst);
                 self.push_again(n);
@@ -685,10 +741,15 @@ fn failures(may: May, seeds: std::ops::Range<u64>, steps: u64) -> Vec<(u64, u64,
         // The shortest schedule that fails with this seed.
         for n in [steps / 4, steps / 2, steps] {
             let mut w = World::new(seed, may);
-            for _ in 0..n {
+            let mut end = Ok(());
+            for step in 1..=n {
                 w.step();
+                // A readable server's next answer would put right what is wrong here.
+                if may.readable && step % 8 == 0 && end.is_ok() {
+                    end = w.settle();
+                }
             }
-            if let Err(e) = w.settle() {
+            if let Err(e) = end.and_then(|()| w.settle()) {
                 out.push((seed, n, format!("{}\n{e}", w.trace.join("\n"))));
                 break;
             }
@@ -712,8 +773,18 @@ fn check(may: May) {
     );
 }
 
-const NONE: May =
-    May { restores: false, quarantine: false, own: false, burst: 4, ahead: false, likes: true, short: false };
+const NONE: May = May {
+    readable: false,
+    restores: false,
+    quarantine: false,
+    own: false,
+    burst: 4,
+    ahead: false,
+    likes: true,
+    short: false,
+};
+/// A readable space: its changes open, and its server's states hold them all.
+const READABLE: May = May { readable: true, ..NONE };
 
 #[test]
 fn schedules_plain() {
@@ -778,6 +849,36 @@ fn schedules_many_ahead_no_likes() {
 #[test]
 fn schedules_many_restores_ahead_no_likes() {
     check(May { burst: 300, restores: true, ahead: true, likes: false, ..NONE });
+}
+
+#[test]
+fn schedules_readable() {
+    check(READABLE);
+}
+
+#[test]
+fn schedules_readable_ahead_own() {
+    check(May { ahead: true, own: true, ..READABLE });
+}
+
+#[test]
+fn schedules_readable_restores() {
+    check(May { restores: true, ..READABLE });
+}
+
+#[test]
+fn schedules_readable_restores_ahead_own() {
+    check(May { restores: true, ahead: true, own: true, ..READABLE });
+}
+
+#[test]
+fn schedules_readable_many_ahead() {
+    check(May { burst: 300, ahead: true, ..READABLE });
+}
+
+#[test]
+fn schedules_readable_many_restores_ahead_own() {
+    check(May { burst: 300, restores: true, ahead: true, own: true, ..READABLE });
 }
 
 /// A device that let its ride go, and then read `n` changes of it.

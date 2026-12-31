@@ -21,14 +21,35 @@ id = 1
 fields = { body = { tag = 1, type = "text" } }
 "#;
 
-async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+async fn eventually(what: &str, f: impl FnMut() -> bool) {
+    eventually_or(what, f, String::new).await;
+}
+
+/// [`eventually`], whose failure says `state` too.
+async fn eventually_or(what: &str, mut f: impl FnMut() -> bool, state: impl Fn() -> String) {
     for _ in 0..750 {
         if f() {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("timed out: {what}");
+    panic!("timed out: {what}\n{}", state());
+}
+
+/// Where a device is in `space`: positions, counts and reasons, no keys and no contents.
+fn state(name: &str, c: &Client, space: SpaceId) -> String {
+    let info = c.sync_info();
+    c.read(|s| {
+        let refused: Vec<(String, String)> = s.couldnt_sync()?.into_iter().map(|(_, code, why)| (code, why)).collect();
+        let held: Vec<_> = s.quarantined()?.into_iter().map(|q| (q.space == space, q.seq, q.reason)).collect();
+        let (applied, keys, holds) = (s.applied_seq(space)?, s.key_cursor(space)?, s.key_holds()?);
+        let pending = s.pending(space, 10)?.len();
+        Ok(format!(
+            "{name}: {info:?}; applied {applied:?}, key cursor {keys:?}, key holds {holds:?}, pending {pending}, \
+             couldn't sync {refused:?}, quarantined (here, seq, why) {held:?}\n",
+        ))
+    })
+    .unwrap_or_else(|e| format!("{name}: {e}\n"))
 }
 
 fn body(c: &Client, space: SpaceId, note: teisync::RecordId) -> Option<Value> {
@@ -133,8 +154,12 @@ async fn a_private_personal_space_takes_sealed_writes_before_the_first_connectio
     eventually("the second device reads the note", || body(&a2, mine, note) == Some(Value::from(text))).await;
     assert_eq!(a2.members(mine).unwrap().len(), 1, "one log: the second device's start was a conflict");
     let (back, _) = a2.write(mine, |w| w.create("note", [("body", "and from the second device".into())])).unwrap();
-    eventually("the first device reads it", || body(&a, mine, back) == Some(Value::from("and from the second device")))
-        .await;
+    eventually_or(
+        "the first device reads it",
+        || body(&a, mine, back) == Some(Value::from("and from the second device")),
+        || state("the first", &a, mine) + &state("the second", &a2, mine),
+    )
+    .await;
 
     // The server holds ciphertext only (on SQLite, where the test can read its file).
     assert_eq!(a.read(|s| s.pending(held, 10)).unwrap().len(), 1, "still on the device");

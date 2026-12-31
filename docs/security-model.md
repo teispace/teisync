@@ -43,7 +43,8 @@ operator.
    - Sync sends the token in `Hello` (`server/gateway/src/lib.rs`), never in the URL.
    - Changes to a private space are `SealedChange`s (`crates/crypto/src/sealed.rs`). The server checks the
      signature with the device's registered key (`check_sealed` in `server/core/src/lib.rs`; `require_device_keys`
-     defaults to true). It also checks the device and space in the header against the session, and that the
+     defaults to true). A device that hasn't registered one yet is told to try again, and one that was removed is
+     refused. It also checks the device and space in the header against the session, and that the
      account is an active member (`check` there). It never sees a key.
 2. **Device ↔ device, through the server.** Key events go in a per-space key log the server orders but can't forge:
    - signed membership entries (`crates/crypto/src/membership.rs`, hash-chained);
