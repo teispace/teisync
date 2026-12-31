@@ -90,7 +90,10 @@ impl Store {
     /// [`teisync_merge::MAX_CHANGE_OPS`] ops, or more bytes than a server takes in a change by default (1 MiB), it
     /// writes several changes, each record after those its strict refs point at. When writing one fails, those before
     /// it stay written, and calling again writes the rest. A record too large for a change goes in one of its own: a
-    /// server that refuses it (`too_large` in [`Store::couldnt_sync`]) leaves the others alone. Fails with
+    /// server that refuses it (`too_large` in [`Store::couldnt_sync`]) leaves the others alone. A circle of strict refs
+    /// that is too large in bytes and can't be written in steps goes as it is, and is refused as a whole. The records
+    /// refused stay live in `from`, and `to` keeps what it had; [`Store::move_records`] marks them moved all the same,
+    /// which leaves those new to `to` live in neither space. Fails with
     /// [`StoreError::Invalid`] when the two spaces are the same, [`StoreError::Unknown`] for a collection the schema
     /// lacks, and [`StoreError::TooLarge`], with nothing written, when more records than one change holds point strict
     /// refs at each other in a circle that can't be written in steps.
