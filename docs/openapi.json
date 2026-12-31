@@ -16169,7 +16169,7 @@
           "version": {
             "type": "integer",
             "format": "int64",
-            "description": "The window's new version.",
+            "description": "The window's new version: the time in Unix milliseconds for its first publish, one more for each later one. It\nneeds 64 bits.",
             "minimum": 0
           }
         }

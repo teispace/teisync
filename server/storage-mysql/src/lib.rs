@@ -38,8 +38,8 @@ use teisync_storage::{
     SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
     SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError,
     StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
-    SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv, reindex_plan,
-    storage_size,
+    SupportRequest, SyncStore, WINDOW_VERSIONS_FROM, expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit,
+    plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -88,6 +88,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0047_record_redirects.sql"),
     include_str!("migrations/0048_change_months.sql"),
     include_str!("migrations/0049_refusal_messages.sql"),
+    include_str!("migrations/0050_window_versions.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -861,9 +862,27 @@ fn statements(sql: &str) -> impl Iterator<Item = String> + '_ {
 type IdentityRow = (Vec<u8>, Vec<u8>, Vec<u8>, bool, i64);
 type DeviceRow = (Vec<u8>, Vec<u8>, i64, Option<i64>);
 
-/// Marks every stored device sequence as restored and notes when (design §6.5).
+/// Raises the windows that readers of deleted ones are sent next above them, so their devices take them (design §6.4):
+/// everyone's window of the stream, and the accounts' too when a deleted one had a key of the app's. `gone` holds the
+/// deleted windows' highest version for each stream, and whether they were accounts'.
+async fn raise_windows<Q: Queryable>(q: &mut Q, t: TenantId, gone: &[(String, bool, i64)]) -> Result<(), StoreError> {
+    for (stream, accounts, version) in gone {
+        q.exec_drop(
+            "UPDATE windows SET version = ? WHERE tenant_id = ? AND stream = ? AND version <= ?
+               AND (`key` = '' OR (NOT ? AND `key` LIKE 'account:%'))",
+            (int(*version + 1), b(t.as_bytes()), stream, int(*version), *accounts),
+        )
+        .await
+        .my()?;
+    }
+    Ok(())
+}
+
+/// Marks every stored device sequence as restored, raises every window's version to the time of the restore, above
+/// what the lost publishes gave (design §6.4), and notes when (design §6.5).
 async fn mark_restored<Q: Queryable>(q: &mut Q, now_ms: i64) -> Result<(), StoreError> {
     q.query_drop("UPDATE device_seqs SET restored = TRUE").await.my()?;
+    q.exec_drop("UPDATE windows SET version = ? WHERE version < ?", (int(now_ms), int(now_ms))).await.my()?;
     // The epoch it replaced belongs to this restore only (`new_epoch` notes it again).
     q.query_drop("DELETE FROM meta WHERE `key` = 'restored_from'").await.my()?;
     q.exec_drop(
@@ -3513,6 +3532,14 @@ impl SyncStore for MyStore {
                 .my()?;
                 n += tx.affected_rows();
             }
+            let gone: Vec<(String, bool, i64)> = tx
+                .exec(
+                    "SELECT stream, TRUE, version FROM windows WHERE tenant_id = ? AND `key` = ? ORDER BY stream",
+                    (b(t.as_bytes()), window_key.as_str()),
+                )
+                .await
+                .my()?;
+            raise_windows(&mut tx, t, &gone).await?;
             tx.exec_drop("DELETE FROM windows WHERE tenant_id = ? AND `key` = ?", (b(t.as_bytes()), window_key))
                 .await
                 .my()?;
@@ -4051,12 +4078,34 @@ impl SyncStore for MyStore {
         retried("window_put", || async {
             let mut tx = self.write_tx().await?;
             let list = teisync_storage::window_ids(ids);
+            // Read first: MySQL refuses a subquery on the table a statement writes.
+            let everyones: Option<i64> = if key.is_empty() {
+                None
+            } else {
+                tx.exec_first(
+                    "SELECT version FROM windows WHERE tenant_id = ? AND stream = ? AND `key` = ''",
+                    (b(t.as_bytes()), stream),
+                )
+                .await
+                .my()?
+            };
+            let first = now_ms.max(everyones.unwrap_or(0) + 1);
             tx.exec_drop(
                 "INSERT INTO windows (tenant_id, stream, `key`, space_id, version, ids, updated_ms)
-                 VALUES (?, ?, ?, ?, 1, ?, ?) AS new
-                 ON DUPLICATE KEY UPDATE space_id = new.space_id, version = windows.version + 1, ids = new.ids,
-                     updated_ms = new.updated_ms",
-                (b(t.as_bytes()), stream, key, b(s.as_bytes()), Value::Bytes(list), int(now_ms)),
+                 VALUES (?, ?, ?, ?, ?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE space_id = new.space_id, ids = new.ids, updated_ms = new.updated_ms,
+                     version = CASE WHEN windows.version < ? THEN greatest(windows.version + 1, new.version)
+                                    ELSE windows.version + 1 END",
+                (
+                    b(t.as_bytes()),
+                    stream,
+                    key,
+                    b(s.as_bytes()),
+                    int(first),
+                    Value::Bytes(list),
+                    int(now_ms),
+                    int(WINDOW_VERSIONS_FROM),
+                ),
             )
             .await
             .my()?;
@@ -4387,6 +4436,16 @@ impl SyncStore for MyStore {
                  ON DUPLICATE KEY UPDATE at_ms = d.at_ms"
             );
             tx.exec_drop(depart, (b(t.as_bytes()), b(s.as_bytes()), b(s.as_bytes()))).await.my()?;
+            let gone: Vec<(String, bool, i64)> = tx
+                .exec(
+                    "SELECT stream, `key` LIKE 'account:%' AS accounts, max(version) FROM windows
+                     WHERE tenant_id = ? AND space_id = ? AND `key` <> '' GROUP BY stream, accounts
+                     ORDER BY stream, accounts",
+                    key.clone(),
+                )
+                .await
+                .my()?;
+            raise_windows(&mut tx, t, &gone).await?;
             for table in SPACE_TABLES {
                 tx.exec_drop(format!("DELETE FROM {table} WHERE tenant_id = ? AND space_id = ?"), key.clone())
                     .await

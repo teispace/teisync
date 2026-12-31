@@ -43,6 +43,34 @@ and refusals from before the upgrade, still come back as the code. So do refusal
 handler or access policy when the schema has `server_encrypt` fields: the wording may quote such a value, so it isn't
 stored. Messages are at most 1,024 bytes; a longer one is cut in the first answer too.
 
+### Window versions jump once to about 1.8 trillion (#469)
+
+A window's version now starts at the time of its first publish in Unix milliseconds instead of 1, and every later
+publish still adds one. So `listVersion` on devices and the `version` in the answer to `PUT /v1/admin/windows/{stream}`
+jump once, from small numbers to about 1,800,000,000,000. **They need 64 bits:** the SDKs, the C ABI, Swift, Kotlin and
+the API's description already have them, and a JSON number holds them exactly in JavaScript. Check only your own code: a
+backend that keeps the answer's `version` in a 32-bit column or integer must widen it before the upgrade. Treat the
+number as an order, not as a count of publishes.
+
+Devices need no update. One that kept an old list (everyone's feed after its account got its own, an account's feed
+after its space was deleted) takes the right one the next time it asks: on pull to refresh or when it connects.
+
+**The migration** (`0054_window_versions` on Postgres and SQLite, `0050_window_versions` on MySQL) moves every
+published window to the time of its last publish, never down. It changes existing data, unlike the additive ones: one
+update of the whole `windows` table, a number in each row. The table has a row for each published stream and key, so
+usually this is short; with a row for each of millions of accounts, run it in a quiet hour. Reads go on meanwhile.
+A publish of a window waits until the migration has committed (on SQLite every write does).
+
+**Old and new nodes side by side** work, but an old node still counts as before. A window it publishes for the first
+time gets version 1, which devices that show everyone's window ignore until a new node publishes it again. When
+an old node deletes a space that held a window, devices may go on showing that window. So upgrade all nodes in one
+rolling restart, delete no such space until every node is new, and publish again any window first published meanwhile.
+
+**Rolling back** by swapping the binary works, without restoring a backup: the older server adds one to the high
+versions, so devices keep taking them. The two limits of an old node above apply while it runs, and the migration
+doesn't run a second time after you upgrade again: a window with version 1 moves up with its next publish by a new
+node.
+
 ### Sign-out and local spaces on Swift and Kotlin (#213)
 
 Additive, nothing to change. Apps on the bindings can now do the whole sign-out of design §8b, not just the wipe:

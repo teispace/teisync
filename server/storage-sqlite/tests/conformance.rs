@@ -66,6 +66,45 @@ async fn sqlite_backend_epoch_survives_reopen() {
     assert_eq!(marked, 0, "every sequence is marked");
 }
 
+/// The windows of an older server, counted from 1, move up to the time of their last publish once, and never down. A
+/// window an older server still adds beside a newer one is moved up by its next publish.
+#[tokio::test]
+async fn windows_of_the_older_build_move_up() {
+    let db = TempDb::new();
+    let store = SqliteStore::open(&db.0).await.unwrap();
+    store.migrate().await.unwrap();
+    drop(store);
+    let (t, s) = (TenantId::new_random(), SpaceId::new_v7(1));
+    let old_node = |key: &str, version: i64, updated_ms: i64| {
+        let conn = rusqlite::Connection::open(&db.0).unwrap();
+        conn.execute(
+            "INSERT INTO windows (tenant_id, stream, key, space_id, version, ids, updated_ms)
+             VALUES (?1, 'feed', ?2, ?3, ?4, x'', ?5)",
+            rusqlite::params![t.as_bytes(), key, s.as_bytes(), version, updated_ms],
+        )
+        .unwrap();
+    };
+    let at = 1_765_000_000_000;
+    old_node("", 7, at);
+    old_node("account:x", 1, at + 10);
+    old_node("account:ahead", at + 99, at);
+    // The database as it was before the last migration, `0054_window_versions`.
+    let conn = rusqlite::Connection::open(&db.0).unwrap();
+    let last: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    conn.pragma_update(None, "user_version", last - 1).unwrap();
+    drop(conn);
+    let store = SqliteStore::open(&db.0).await.unwrap();
+    store.migrate().await.unwrap();
+    let version = async |key: &str| store.window_get(t, "feed", key).await.unwrap().unwrap().version;
+    assert_eq!(version("").await, at as u64);
+    assert_eq!(version("account:x").await, at as u64 + 10);
+    assert_eq!(version("account:ahead").await, at as u64 + 99);
+    // The older node publishes an account's first window beside the newer one.
+    old_node("account:y", 1, at + 20);
+    assert_eq!(store.window_put(t, "feed", "account:y", s, &[], at - 5).await.unwrap(), at as u64 + 1);
+    assert_eq!(store.window_put(t, "feed", "account:y", s, &[], at + 30).await.unwrap(), at as u64 + 2);
+}
+
 /// A refusal stored before the server kept messages, or by a node of the older build beside a newer one, reads as
 /// its code alone.
 #[tokio::test]
@@ -89,7 +128,8 @@ async fn refusals_of_the_older_build_have_no_message() {
     let conn = rusqlite::Connection::open(&db.0).unwrap();
     conn.execute("ALTER TABLE dedupe DROP COLUMN message", []).unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    conn.pragma_update(None, "user_version", version - 1).unwrap();
+    // `0053_refusal_messages` is the one before the last; the last runs again.
+    conn.pragma_update(None, "user_version", version - 2).unwrap();
     drop(conn);
     old_node(ids[0], 1);
     let store = SqliteStore::open(&db.0).await.unwrap();

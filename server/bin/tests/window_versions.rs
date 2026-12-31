@@ -138,7 +138,9 @@ async fn a_restored_servers_next_window_shows() {
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
     common::restore_db(&server.dir, &backup);
     server.restart(&sqlite).await;
-    publish(&server.addr, "feed", None, space, &[&ids[2]]).await;
+    // The restored feed first, though the device had a later one.
     let c = open(&server, &me, "device.db");
+    assert!(eventually(|| shown(&c, id) == [Value::from("before")]).await, "{:?}", c.window(id));
+    publish(&server.addr, "feed", None, space, &[&ids[2]]).await;
     assert!(eventually(|| shown(&c, id) == [Value::from("after")]).await, "{:?}", c.window(id));
 }

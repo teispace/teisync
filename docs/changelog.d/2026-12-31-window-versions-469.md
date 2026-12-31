@@ -1,0 +1,2 @@
+change: §6.4: a window's version starts at the time of its first publish, or one above everyone's window of the stream if that is higher, and still adds one with each publish; the windows readers fall back to go above a deleted one, and `new-epoch` raises every window to the time of the restore
+why: versions counted from 1 for each window, so a device kept everyone's feed when its account got its own, an account's feed after it was deleted, and the lost feed after a restore, until the other window had been published more often (#469)
