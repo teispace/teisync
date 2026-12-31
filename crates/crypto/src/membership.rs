@@ -349,7 +349,11 @@ impl Log {
             author: author.identity_public(),
         };
         let bytes = postcard::to_stdvec(&body).map_err(|_| CryptoError::Malformed("entry"))?;
-        Ok(Entry { sig: author.sign("member", &bytes), body })
+        // Two devices of an account may start the same epoch, or the same space, when a restored server lost the first
+        // start; each makes a key of its own. Signed anew the second start is another entry, so the log shows a fork.
+        let starts = body.index == 0 || matches!(body.action, Action::Rotate { .. } | Action::Follow { .. });
+        let sig = if starts { author.sign_fresh("member", &bytes)? } else { author.sign("member", &bytes) };
+        Ok(Entry { body, sig })
     }
 
     /// Whether the entry's author may take its action, given the log so far.
@@ -892,6 +896,39 @@ mod tests {
         assert!(Log::replay(space, dropped).is_err());
         let last_admin_leaves = log.sign(&alice, Action::Remove { account: alice.identity_public() }).unwrap();
         assert!(log.apply(last_admin_leaves).is_err());
+    }
+
+    #[test]
+    fn an_entry_that_starts_an_epoch_is_another_each_time() {
+        let space = SpaceId::new_v7(1);
+        let alice = AccountKeys::generate().unwrap();
+        let (one, two) = (Log::genesis(space, &alice).unwrap(), Log::genesis(space, &alice).unwrap());
+        assert_ne!(one.entries()[0], two.entries()[0]);
+        assert_eq!(one.entries()[0].body, two.entries()[0].body, "only the signature differs");
+        let twice = |a: Action| (one.sign(&alice, a.clone()).unwrap(), one.sign(&alice, a).unwrap());
+        for start in [Action::Rotate { epoch: 1 }, Action::Follow { epoch: 1, parent_epoch: 0 }] {
+            let (a, b) = twice(start);
+            assert!(a != b && a.hash() != b.hash());
+        }
+        let bob = AccountKeys::generate().unwrap().identity_public();
+        for other in [
+            Action::Add { account: bob, boxk: alice.box_public(), role: 2 },
+            Action::Remove { account: bob },
+            Action::SetBox { boxk: alice.box_public() },
+            Action::Leave,
+        ] {
+            let (a, b) = twice(other);
+            assert_eq!(a, b);
+        }
+        // Each goes on in its own log only.
+        let (a, b) = twice(Action::Rotate { epoch: 1 });
+        let mut log = one.clone();
+        log.apply(a).unwrap();
+        let next = log.sign(&alice, Action::Rotate { epoch: 2 }).unwrap();
+        log.apply(next.clone()).unwrap();
+        let mut other = one.clone();
+        other.apply(b).unwrap();
+        assert!(other.apply(next).is_err());
     }
 
     #[test]

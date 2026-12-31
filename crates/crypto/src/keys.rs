@@ -15,6 +15,7 @@
 //!
 //! The ML-KEM keys derive from seeds the host already keeps, so the key store holds nothing new.
 
+use ed25519_dalek::hazmat::{ExpandedSecretKey, raw_sign};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hpke::kem::X25519HkdfSha256;
 use hpke::{Deserializable, Kem, Serializable};
@@ -23,7 +24,7 @@ use teisync_foundation::{DeviceId, SpaceId};
 
 use crate::CryptoError;
 use crate::pq::{PqKeys, PqPublic};
-use crate::prim::{Secret32, derive, hmac16, sha256};
+use crate::prim::{Secret32, derive, hmac16, random, sha256};
 use crate::wrap::Holder;
 
 pub use crate::prim::Secret32 as Secret;
@@ -103,6 +104,24 @@ fn box_pair(seed: &Secret32) -> (BoxSecret, BoxPublic) {
 /// Signs `msg` with domain separation: `"teisync/v1/sig/" ‖ purpose ‖ 0 ‖ msg`.
 fn sign(key: &SigningKey, purpose: &str, msg: &[u8]) -> [u8; 64] {
     key.sign(&tagged(purpose, msg)).to_bytes()
+}
+
+/// [`sign`] with a nonce that `fresh` (32 random bytes) goes into, so that two signatures over the same bytes differ.
+/// They are ordinary Ed25519 signatures: [`verify`] takes both.
+///
+/// Ed25519 makes its nonce from the message and a secret prefix; here the prefix is
+/// `SHA-256("teisync/v1/fresh-nonce" ‖ 0 ‖ prefix ‖ fresh)`. It stays secret, and the message still goes into the nonce:
+/// random bytes that repeat or can be guessed give a signature that repeats, never one nonce for two messages. The
+/// public key comes from the same signing key: another one would give the secret away.
+fn sign_fresh(
+    key: &SigningKey,
+    purpose: &str,
+    msg: &[u8],
+    fresh: impl FnOnce() -> Result<[u8; 32], CryptoError>,
+) -> Result<[u8; 64], CryptoError> {
+    let mut esk = ExpandedSecretKey::from(key.as_bytes());
+    esk.hash_prefix = sha256(&[b"teisync/v1/fresh-nonce\0", &esk.hash_prefix, &fresh()?]);
+    Ok(raw_sign::<sha2::Sha512>(&esk, &tagged(purpose, msg), &key.verifying_key()).to_bytes())
 }
 
 pub(crate) fn tagged(purpose: &str, msg: &[u8]) -> Vec<u8> {
@@ -187,6 +206,11 @@ impl AccountKeys {
     /// Signs with the account identity for `purpose`.
     pub fn sign(&self, purpose: &str, msg: &[u8]) -> [u8; 64] {
         sign(&self.identity, purpose, msg)
+    }
+
+    /// [`Self::sign`] with a fresh random nonce: signing the same bytes again gives another signature.
+    pub(crate) fn sign_fresh(&self, purpose: &str, msg: &[u8]) -> Result<[u8; 64], CryptoError> {
+        sign_fresh(&self.identity, purpose, msg, random::<32>)
     }
 
     /// Certifies a device of this account: format 2, which signs its ML-KEM key with the rest, when `keys` has
@@ -545,6 +569,34 @@ mod tests {
         assert_ne!(a.blind_month(654), a.blind_month(655));
         assert_ne!(a.blind_month(654), b.blind_month(654), "a new epoch blinds anew");
         assert_ne!(a.blind_month(654), a.blind_kv(654, b""), "its own purpose");
+    }
+
+    #[test]
+    fn a_fresh_nonce_gives_another_signature_that_verifies_as_any() {
+        let a = AccountKeys::generate().unwrap();
+        let (one, two) = (a.sign_fresh("member", b"entry").unwrap(), a.sign_fresh("member", b"entry").unwrap());
+        assert_ne!(one, two);
+        assert_eq!(a.sign("member", b"entry"), a.sign("member", b"entry"), "the others are signed as before");
+        let vk = VerifyingKey::from_bytes(&a.identity_public().0).unwrap();
+        for sig in [one, two] {
+            verify(&a.identity_public(), "member", b"entry", &sig).unwrap();
+            ed25519_dalek::Verifier::verify(&vk, &tagged("member", b"entry"), &Signature::from_bytes(&sig)).unwrap();
+            assert_eq!(verify(&a.identity_public(), "member", b"other", &sig), Err(CryptoError::Signature));
+            assert_eq!(verify(&a.identity_public(), "epoch-wrap", b"entry", &sig), Err(CryptoError::Signature));
+        }
+    }
+
+    #[test]
+    fn a_fresh_nonce_needs_random_bytes_and_survives_bad_ones() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        assert_eq!(sign_fresh(&key, "member", b"entry", || Err(CryptoError::Random)), Err(CryptoError::Random));
+        // The same "random" bytes each time: one message repeats its signature, and two never share a nonce (the
+        // signature's first half is the nonce's point).
+        let bad = |msg: &[u8]| sign_fresh(&key, "member", msg, || Ok([0; 32])).unwrap();
+        assert_eq!(bad(b"entry"), bad(b"entry"));
+        assert_ne!(bad(b"entry")[..32], bad(b"other")[..32]);
+        assert_ne!(bad(b"entry")[..32], sign(&key, "member", b"entry")[..32]);
+        SignPublic(key.verifying_key().to_bytes()).verify(&tagged("member", b"entry"), &bad(b"entry")).unwrap();
     }
 
     #[test]

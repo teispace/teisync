@@ -711,6 +711,52 @@ impl StoreKeyring {
         })
     }
 
+    /// This device takes a restored server's branch of `space`'s log, which `lineage`, the epochs its own log started
+    /// after the fork, isn't on: forgets what those brought, so that the branch's epochs of the same numbers count. A
+    /// group that took one of their commits can't follow the branch: it is out of step, and the device joins again.
+    pub(crate) fn mls_leave_lineage(
+        &self,
+        store: &mut Store,
+        space: SpaceId,
+        lineage: &BTreeSet<u32>,
+    ) -> Result<(), StoreError> {
+        let Some(&first) = lineage.first() else { return Ok(()) };
+        self.mls_change(store, space, |store| {
+            let mut inner = self.mls.lock();
+            let Inner { spaces, uploads, .. } = &mut *inner;
+            let Some(sp) = spaces.get_mut(&space) else { return Ok(()) };
+            // The commits posted with an entry of its own log after the fork: the server never takes them now.
+            sp.drop_made(store, space, |_, _| true)?;
+            let mut clear = Vec::new();
+            let mut rows: Vec<MlsWrite> =
+                lineage.iter().flat_map(|e| [LINK, UPLOAD].map(|kind| (kind, epoch_id(*e), None))).collect();
+            sp.links.retain(|e, _| !lineage.contains(e));
+            uploads.retain(|(s, e)| *s != space || !lineage.contains(e));
+            if sp.info.as_ref().is_some_and(|(e, _)| lineage.contains(e)) {
+                sp.info = None;
+                clear.push(INFO);
+            }
+            if sp.welcome.as_ref().is_some_and(|(e, _, _)| lineage.contains(e)) {
+                sp.welcome = None;
+                sp.queue.clear();
+                sp.meta.stale = true;
+                clear.extend([WELCOME, QUEUE]);
+            }
+            sp.queue.retain(|(ev, _)| !lineage.contains(&ev.epoch()));
+            rows.extend(lineage.iter().map(|e| (QUEUE, epoch_id(*e), None)));
+            let meta = &mut sp.meta;
+            meta.committed.retain(|e| !lineage.contains(e));
+            meta.phase1 = meta.phase1.filter(|(e, _)| !lineage.contains(e));
+            meta.tried = None;
+            if lineage.contains(&meta.group_epoch) {
+                meta.stale = true;
+                meta.group_epoch = first.saturating_sub(1);
+            }
+            rows.push((META, Vec::new(), Some(meta.to_row()?)));
+            store.mls_write(space, &clear, &rows)
+        })
+    }
+
     fn save_meta(store: &mut Store, space: SpaceId, meta: &Meta) -> Result<(), StoreError> {
         store.mls_write(space, &[], &[(META, Vec::new(), Some(meta.to_row()?))])
     }
@@ -2730,7 +2776,10 @@ mod tests {
                 if restarts {
                     restart(d, account);
                 }
+                let entry =
+                    w.log.iter().rfind(|e| matches!(KeyPayload::from_bytes(e), Ok(KeyPayload::Member(_)))).cloned();
                 let again = build(d);
+                assert!(!again.contains(&entry.unwrap()), "built again, its `Rotate` is another entry");
                 let next = d.ring.log(space).unwrap().epoch() + 1;
                 assert_eq!(d.ring.mls_unsettled(&mut d.store, space, &again).unwrap(), Some(next));
                 assert!(d.ring.mls_keep(&mut d.store, space, &again).unwrap());
@@ -3666,6 +3715,73 @@ mod tests {
             let e = a1.ring.log(space).unwrap().epoch();
             assert!(key(&b1, space, e).is_some(), "left: {left}");
             assert_eq!(key(&b1, space, e), key(&a1, space, e));
+        }
+    }
+
+    /// The space's list has it, and the server says it was restored: `d` reads its log again.
+    fn restored(w: &mut World, d: &mut Dev) {
+        let g = teisync_foundation::SpaceGrant {
+            space: w.space,
+            kind: "notes".into(),
+            mode: teisync_foundation::SpaceMode::Private,
+            status: teisync_foundation::SpaceStatus::Active,
+            role: 1,
+            parent: None,
+        };
+        d.store.set_grants(teisync_foundation::AccountId::from_bytes([1; 16]), &[g]).unwrap();
+        d.ring.restore(&mut d.store).unwrap();
+        for _ in 0..3 {
+            w.catch_up(d);
+            d.ring.caught_up(&mut d.store, w.space).unwrap();
+        }
+    }
+
+    /// Alice's phone started `epochs` MLS epochs, a restore lost them, and her laptop started the first again. The phone's
+    /// group took commits the server doesn't have: it takes the server's log and joins the group again at once, from
+    /// the laptop's group info. Not for lost phase-1 epochs, which leave the group as it was. The laptop's key of the
+    /// epoch started twice doesn't reach the phone: it wasn't in the group then, and its own commit can't link back to
+    /// a key it doesn't hold.
+    #[test]
+    fn a_device_joins_again_when_a_restore_lost_the_epochs_its_group_took() {
+        for (epochs, phase1, restarts) in [(1, false, false), (3, false, true), (1, true, false)] {
+            let [alice, bob] = [(); 2].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+            let (mut w, [mut phone, mut laptop, mut b1, _]) = switched(&alice, &bob);
+            let space = w.space;
+            let n = phone.ring.log(space).unwrap().epoch();
+            let (backup, trees) = (w.log.len(), w.trees.clone());
+            for _ in 0..epochs {
+                let lost = rotate(&phone, space, phase1);
+                w.post(&mut [&mut phone], lost);
+            }
+            w.log.truncate(backup);
+            w.trees = trees;
+            let again = rotate(&laptop, space, false);
+            w.post(&mut [&mut laptop, &mut b1], again);
+
+            restored(&mut w, &mut phone);
+            if restarts {
+                restart(&mut phone, &alice);
+            }
+            let joins = w.fetch(&mut [&mut phone]);
+            assert_eq!(joins.is_empty(), phase1);
+            w.post(&mut [&mut phone, &mut laptop, &mut b1], joins);
+            let newest = laptop.ring.log(space).unwrap().epoch();
+            assert_eq!(newest, if phase1 { n + 1 } else { n + 2 });
+            for d in [&phone, &b1] {
+                assert_eq!(key(d, space, newest), key(&laptop, space, newest));
+                assert_eq!(d.ring.current(space).unwrap().epoch, newest, "it seals again");
+            }
+            assert_eq!(phone.ring.mls_uploads(), vec![], "it owes no tree of a lost epoch");
+            assert_eq!(key(&phone, space, n + 1).is_some(), phase1);
+            // And the group goes on, whoever commits.
+            let next = rotate(&phone, space, false);
+            w.log.extend(next);
+            for d in [&mut phone, &mut laptop, &mut b1] {
+                w.catch_up(d);
+                assert_eq!(d.ring.current(space).unwrap().epoch, newest + 1);
+            }
+            assert_eq!(key(&phone, space, newest + 1), key(&laptop, space, newest + 1));
+            assert_eq!(key(&b1, space, newest + 1), key(&laptop, space, newest + 1));
         }
     }
 }

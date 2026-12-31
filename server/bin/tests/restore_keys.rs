@@ -247,3 +247,119 @@ async fn a_write_in_a_space_the_account_left_before_a_restore_is_listed() {
     drop((a, b));
     drop(server);
 }
+
+/// A restore lost the start of an epoch, or of a private space with a fixed id (the account's personal space), after
+/// one of Alice's devices sealed with its key. Her other device starts it again, with another key. The first one takes
+/// that key when it is back, and what it had written goes up again under it: every device reads every note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_epoch_started_again_after_a_restore_reads_everywhere() {
+    for personal in [false, true] {
+        let opts = common::Options {
+            sqlite: true,
+            extra: if personal { "[personal_space]\nmode = \"private\"" } else { "" },
+            ..common::Options::default()
+        };
+        let mut server = common::start_with(SCHEMA, &opts).await;
+        let dir = server.dir.clone();
+        let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+        let tenant: TenantId = TENANT.parse().unwrap();
+        let subs = [common::subject("alice"), common::subject("bob"), common::subject("carol")];
+        let ids = [0, 1, 2].map(|i| teisync_auth::account_id(tenant, "https://auth.test", &subs[i]));
+        let roots = [(); 3].map(|()| *AccountKeys::generate().unwrap().root().expose());
+        let open = |i: usize, name: &str, addr: &str| {
+            let c = Client::open(
+                Config::new(schema.clone())
+                    .path(dir.join(name))
+                    .token(token(&subs[i]))
+                    .account(Arc::new(AccountKeys::from_root(Secret::from_bytes(roots[i]))))
+                    .server(format!("http://{addr}")),
+                WsTransport::new(format!("ws://{addr}/v1/sync")),
+            )
+            .unwrap();
+            c.start();
+            c
+        };
+        let write = |c: &Client, space: SpaceId, text: &str| {
+            c.write(space, |w| w.create("note", [("body", text.into())])).unwrap().0
+        };
+        let sent = async |c: &Client, space: SpaceId| {
+            eventually("its notes are stored", || c.read(|s| s.pending(space, 10)).unwrap().is_empty()).await;
+        };
+
+        // Before the backup: a space with Bob and Carol in it, or none yet.
+        let mut notes = Vec::new();
+        let space = if personal {
+            SpaceId::personal(tenant, ids[0])
+        } else {
+            let all = [open(0, "phone.db", &server.addr), open(1, "b.db", &server.addr), open(2, "c.db", &server.addr)];
+            for d in &all {
+                live(d).await;
+            }
+            let space = all[0].create_private_space("notes").await.unwrap();
+            eventually("alice holds the key", || all[0].has_key(space).unwrap()).await;
+            for who in &ids[1..] {
+                for _ in 0..200 {
+                    match all[0].add_account(space, *who, ROLE_WRITER).await {
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        r => {
+                            r.unwrap();
+                            break;
+                        }
+                    }
+                }
+            }
+            notes.push(write(&all[0], space, "before"));
+            let laptop = open(0, "laptop.db", &server.addr);
+            eventually("all read it", || all.iter().chain([&laptop]).all(|d| body(d, space, notes[0]).is_some())).await;
+            space
+        };
+        assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+        let backup = dir.join("backup.db");
+        common::copy_db(&dir.join("data.db"), &backup);
+        server.restart(&opts).await;
+
+        // Alice's phone starts an epoch (it removes Bob), or the space, and writes.
+        let start = async |d: &Client| {
+            live(d).await;
+            if personal {
+                d.open_private_space(space).unwrap();
+            } else {
+                d.remove_account(space, ids[1]).await.unwrap();
+            }
+        };
+        let phone = open(0, "phone.db", &server.addr);
+        start(&phone).await;
+        notes.push(write(&phone, space, "lost by the restore"));
+        sent(&phone, space).await;
+        assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+        drop(phone);
+        common::restore_db(&dir, &backup);
+        server.restart(&opts).await;
+
+        // Her laptop starts it again while the phone is away.
+        let laptop = open(0, "laptop.db", &server.addr);
+        start(&laptop).await;
+        notes.push(write(&laptop, space, "from the laptop"));
+        sent(&laptop, space).await;
+
+        let phone = open(0, "phone.db", &server.addr);
+        live(&phone).await;
+        notes.push(write(&phone, space, "from the phone, back"));
+        let fresh = open(0, "new.db", &server.addr);
+        let mut all = vec![("phone", phone), ("laptop", laptop), ("new device", fresh)];
+        if !personal {
+            all.push(("carol", open(2, "c.db", &server.addr)));
+        }
+        for (name, d) in &all {
+            eventually(&format!("{name} reads every note (personal: {personal})"), || {
+                notes.iter().all(|n| body(d, space, *n).is_some())
+            })
+            .await;
+            assert!(d.read(teisync::Store::quarantined).unwrap().is_empty(), "{name} holds nothing back");
+        }
+        drop(all);
+        drop(server);
+    }
+}

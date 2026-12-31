@@ -1796,14 +1796,18 @@ impl StoreKeyring {
         }
         let from = usize::try_from(fork).unwrap_or(usize::MAX).min(local.len());
         // The keys of the epochs this device's own branch started after the fork are of a lineage the space left:
-        // they are set aside (kept, never sealed with), so the branch's keys of those numbers count.
+        // they are set aside (kept, never sealed with), so the branch's keys of those numbers count. The first entry
+        // starts epoch 0.
         let lineage: BTreeSet<u32> = local[from..]
             .iter()
             .filter_map(|e| match e.action() {
                 Action::Rotate { epoch } | Action::Follow { epoch, .. } => Some(*epoch),
                 _ => None,
             })
+            .chain((from == 0).then_some(0))
             .collect();
+        #[cfg(feature = "mls")]
+        self.mls_leave_lineage(store, space, &lineage)?;
         let aside: Vec<u32> = self
             .read(|s| {
                 s.epochs
@@ -3092,6 +3096,14 @@ impl Keyring for StoreKeyring {
                 .then(|| Applied::Claim([&(at as u64).to_be_bytes()[..], payload].concat()))
         } else {
             match KeyPayload::from_bytes(payload) {
+                // On a restored server's branch this device hasn't taken: the group stays on its own log. Taking the
+                // branch reads it again from the start.
+                #[cfg(feature = "mls")]
+                Ok(KeyPayload::Mls(_))
+                    if self.read(|s| s.resync.get(&space).is_some_and(|r| r.fork.is_some())).unwrap_or(false) =>
+                {
+                    None
+                }
                 #[cfg(feature = "mls")]
                 Ok(KeyPayload::Mls(ev)) => {
                     self.mls_receive(store, space, ev, || self.read(|s| s.logs.get(&space).cloned()).flatten())?
@@ -3444,6 +3456,100 @@ mod tests {
         assert!(
             bob.epoch(space, 1).is_none() && bob.log(space).unwrap().member(&bob.account.identity_public()).is_none()
         );
+    }
+
+    /// Reads the server's log as the engine does after a restore: up to its head, and once more when it asks to.
+    fn read_again(k: &StoreKeyring, store: &mut Store, space: SpaceId, log: &[Vec<u8>]) {
+        grant_private(store, space);
+        k.restore(store).unwrap();
+        for _ in 0..3 {
+            while let Some(e) = log.get(usize::try_from(k.key_cursor(space).unwrap().0).unwrap()) {
+                let at = k.key_cursor(space).unwrap().0;
+                k.receive(store, space, Seq(at + 1), e).unwrap();
+            }
+            k.caught_up(store, space).unwrap();
+        }
+    }
+
+    fn same_key(a: &StoreKeyring, b: &StoreKeyring, space: SpaceId) -> bool {
+        let (a, b) = (a.current(space).unwrap(), b.current(space).unwrap());
+        a.epoch == b.epoch && a.secret() == b.secret()
+    }
+
+    /// Alice's phone started an epoch (`start` false) or the space itself, which has a fixed id (`start` true), and
+    /// Carol read it. A restore lost it, and Alice's laptop started it again with a key of its own. The phone and Carol's
+    /// device see that the server has the other start, and take its key; the lost one is kept, never sealed with.
+    #[test]
+    fn an_epoch_started_again_after_a_restore_has_one_key() {
+        for start in [false, true] {
+            let alice = Arc::new(AccountKeys::generate().unwrap());
+            let (mut s1, mut s2, mut sc) = (store(), store(), store());
+            let phone = StoreKeyring::open(&mut s1, alice.clone()).unwrap();
+            let laptop = StoreKeyring::open(&mut s2, alice.clone()).unwrap();
+            let carol = StoreKeyring::open(&mut sc, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+            let space = SpaceId::new_v7(3);
+            let begin = |k: &StoreKeyring, s: &mut Store| {
+                let mut log = k.create_events(space, 1).unwrap();
+                catch_up(k, s, space, &log);
+                log.extend(k.add_events(space, &carol.card().unwrap(), 2).unwrap());
+                catch_up(k, s, space, &log);
+                log
+            };
+            let rotate = |k: &StoreKeyring| k.start_epoch(space, &mut k.log(space).unwrap()).unwrap().unwrap();
+            let mut log = begin(&phone, &mut s1);
+            let server = if start {
+                begin(&laptop, &mut s2)
+            } else {
+                catch_up(&laptop, &mut s2, space, &log);
+                let mut server = log.clone();
+                log.extend(rotate(&phone));
+                catch_up(&phone, &mut s1, space, &log);
+                server.extend(rotate(&laptop));
+                catch_up(&laptop, &mut s2, space, &server);
+                server
+            };
+            catch_up(&carol, &mut sc, space, &log);
+            assert!(same_key(&phone, &carol, space) && !same_key(&phone, &laptop, space));
+            read_again(&phone, &mut s1, space, &server);
+            read_again(&carol, &mut sc, space, &server);
+            let epoch = u32::from(!start);
+            for (k, s, account) in [(&phone, &mut s1, alice.clone()), (&carol, &mut sc, carol.account.clone())] {
+                assert!(same_key(k, &laptop, space), "start: {start}");
+                assert_eq!(k.read(|s| s.set_aside.len()).unwrap(), 1, "the lost key is kept");
+                let again = StoreKeyring::open(s, account).unwrap();
+                assert!(same_key(&again, &laptop, space), "also after a restart");
+                assert_eq!(again.current(space).unwrap().epoch, epoch);
+            }
+        }
+    }
+
+    /// Entries a restored server lost go back as they were signed, the one that starts an epoch among them: nothing
+    /// signs it again, so the devices that have it see no fork.
+    #[test]
+    fn an_entry_posted_back_after_a_restore_is_the_one_that_was_lost() {
+        let (mut sa, mut sb) = (store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(3);
+        let mut log = alice.create_events(space, 1).unwrap();
+        catch_up(&alice, &mut sa, space, &log);
+        log.extend(alice.add_events(space, &bob.card().unwrap(), 2).unwrap());
+        catch_up(&alice, &mut sa, space, &log);
+        let mut server = log.clone();
+        let rotate = alice.start_epoch(space, &mut alice.log(space).unwrap()).unwrap().unwrap();
+        log.extend(rotate.clone());
+        catch_up(&alice, &mut sa, space, &log);
+        catch_up(&bob, &mut sb, space, &log);
+
+        read_again(&bob, &mut sb, space, &server);
+        let back = bob.relay_events(space).unwrap().unwrap();
+        assert_eq!(back, rotate[..1], "Alice's `Rotate`, byte for byte");
+        server.extend(back);
+        catch_up(&bob, &mut sb, space, &server);
+        server.extend(bob.wrap_events(space));
+        read_again(&alice, &mut sa, space, &server);
+        assert!(same_key(&alice, &bob, space));
+        assert!(alice.read(|s| s.set_aside.is_empty()).unwrap() && bob.read(|s| s.set_aside.is_empty()).unwrap());
     }
 
     /// After a restore the server's log forks from the device's where Alice had removed Bob: Dan got there first
@@ -5515,5 +5621,47 @@ title = { tag = 1, type = "text" }
             "he takes the family's writes on trust"
         );
         assert_eq!(dave.ring.members(bike).len(), 2, "the family's members aren't his to list any more");
+    }
+
+    /// The same for a space under a parent: the epoch its `Follow` starts, lost and started again. Bob is in the bike
+    /// only through the family, and takes the key sealed for its members.
+    #[test]
+    fn a_childs_epoch_started_again_after_a_restore_has_one_key() {
+        let keys = Arc::new(AccountKeys::generate().unwrap());
+        let [mut phone, mut laptop] = [(); 2].map(|()| {
+            let mut store = store();
+            Dev { ring: StoreKeyring::open(&mut store, keys.clone()).unwrap(), store }
+        });
+        let [mut bob, carol] = [(); 2].map(|()| Dev::new());
+        let (family, bike) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+        let both = [family, bike];
+        let mut logs = Logs::default();
+        for s in both {
+            logs.post(s, phone.ring.create_events(s, 1).unwrap());
+        }
+        phone.sync(&logs, &both);
+        logs.post(bike, phone.ring.attach_events(bike, family).unwrap());
+        phone.sync(&logs, &both);
+        for who in [&bob, &carol] {
+            logs.post(family, phone.ring.add_events(family, &who.ring.card().unwrap(), 2).unwrap());
+            phone.sync(&logs, &both);
+        }
+        // Carol goes; the bike owes an epoch under the family's new one.
+        logs.post(family, phone.ring.remove_events(family, carol.id()).unwrap());
+        for d in [&mut phone, &mut laptop, &mut bob] {
+            d.sync(&logs, &both);
+        }
+        let mut lost = Logs::default();
+        lost.post(bike, [&logs.0[&bike][..], &phone.ring.rotate_events(bike).unwrap().unwrap()].concat());
+        phone.sync(&lost, &[bike]);
+        bob.sync(&lost, &[bike]);
+        assert!(same_key(&phone.ring, &bob.ring, bike));
+        logs.post(bike, laptop.ring.rotate_events(bike).unwrap().unwrap());
+        laptop.sync(&logs, &both);
+        assert!(!same_key(&phone.ring, &laptop.ring, bike));
+        for d in [&mut phone, &mut bob] {
+            read_again(&d.ring, &mut d.store, bike, &logs.0[&bike]);
+            assert!(same_key(&d.ring, &laptop.ring, bike));
+        }
     }
 }
