@@ -148,8 +148,10 @@ fn seeds_converge_without_losing_writes() {
 ///   applied seq past changes of the log read again (a missing create; a stale `first_wins` claim);
 /// - 229, 1400510: devices that posted their certificate on every pass while it couldn't come back to them yet, so
 ///   the key log grew faster than they read it;
-/// - 369, 765, 2500745, 2504422: restores that lost the second account's addition to the private space, whose device
-///   came back before the first account's posted it again.
+/// - 369, 765, 2504422: restores that lost the second account's addition to the private space, whose device came back
+///   before the first account's posted it again;
+/// - 2500745: the same, but the first device had posted the addition before its first handshake (skipped: it can't tell
+///   the server was restored).
 #[test]
 fn restore_seeds_of_423() {
     let seeds = [939, 1_402_301, 370, 1_402_096, 229, 1_400_510, 369, 765, 2_500_745, 2_504_422];
