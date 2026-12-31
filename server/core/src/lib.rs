@@ -72,7 +72,7 @@ use tokio::sync::oneshot;
 
 pub use access::{Access, MemberAccess, ROLE_ADMIN, ROLE_READER, ROLE_WRITER};
 pub use budget::{
-    PAGE_ROOM, ROOM_PAGES, ReadBudget, ReadBy, ReadLimits, ReadObserver, ReadRoom, ReadsFull, WINDOW_ROOM,
+    PAGE_ROOM, ROOM_PAGES, ReadBudget, ReadBy, ReadLimits, ReadObserver, ReadPlace, ReadRoom, ReadsFull, WINDOW_ROOM,
     retry_after_ms, spread_ms,
 };
 pub use contacts::{ASK_TTL_MS, AskSide, CONTACTS_METHOD, MAX_ASK_ANSWER_BYTES, MAX_CONTACT_SET_BYTES, MAX_OPEN_ASKS};

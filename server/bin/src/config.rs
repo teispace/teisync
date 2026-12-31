@@ -676,6 +676,7 @@ impl Connection {
             slow_send: Duration::from_secs(self.slow_send_secs),
             receive_frames: self.receive_queue_frames,
             max_subscriptions: self.max_subscriptions,
+            ..teisync_gateway::Bounds::default()
         })
     }
 }

@@ -327,11 +327,11 @@ struct Subs<'a> {
 impl Subs<'_> {
     /// Stops following subscription `id`: its window's announcements, its rule buckets, and a provider's answer
     /// still on the way.
-    fn forget(&mut self, id: u64) {
+    fn forget(&mut self, waits: &mut Waits, id: u64) {
         if let Some((_, _, h, _)) = self.windows.0.remove(&id) {
             h.abort();
         }
-        self.windows.1.forget(id);
+        waits.forget(id);
         self.rules.forget(id);
         let mut asks = self.provided.asks();
         asks.asking.remove(&id);
@@ -379,9 +379,9 @@ impl Provided {
 /// it showing an error.
 const MAX_PROVIDED_IN_FLIGHT: usize = 4;
 
-/// A connection's live windows: subscription id → (stream, params, the bus forwarder); and those that wait for room to be
-/// read.
-struct LiveWindows(HashMap<u64, LiveWindow>, Waits);
+/// A connection's live windows: subscription id → (stream, params, the bus forwarder).
+#[derive(Default)]
+struct LiveWindows(HashMap<u64, LiveWindow>);
 
 /// A subscription's stream, its parameters, the task forwarding its announcements, and the fingerprints of the
 /// records the device holds for it (so a new list sends only what changed).
@@ -455,6 +455,8 @@ struct Conn {
     stop: tokio::sync::watch::Receiver<bool>,
     /// When the token expires, once signed in.
     expires: Option<Instant>,
+    /// Its windows that wait for room to be read.
+    waits: Waits,
 }
 
 /// What ends a connection while it reads.
@@ -472,8 +474,12 @@ pub(crate) enum Ended {
 const ROUTINE_CLOSES: [&str; 5] = ["idle", "expired", "renew", "reauth", "devices"];
 
 impl Conn {
-    /// Room for a read of at most `bytes`, unless the connection ends while it waits.
+    /// Room for a read of at most `bytes`, unless the connection ends while it waits. Its windows step aside meanwhile.
     async fn room(&mut self, reads: &ReadBudget, by: ReadBy, bytes: u64) -> Result<Result<ReadRoom, ReadsFull>, Ended> {
+        let now = reads.reserve_now(by, bytes);
+        if now.is_none() {
+            self.waits.step_aside();
+        }
         let expires = self.expires;
         let over = async {
             match expires {
@@ -481,12 +487,20 @@ impl Conn {
                 None => std::future::pending().await,
             }
         };
-        tokio::select! {
+        let room = async {
+            match now {
+                Some(room) => Ok(room),
+                None => reads.reserve(by, bytes).await,
+            }
+        };
+        let room = tokio::select! {
             biased;
             Ok(_) = self.stop.wait_for(|stop| *stop) => Err(Ended::Stopping),
             () = over => Err(Ended::Expired),
-            room = reads.reserve(by, bytes) => Ok(room),
-        }
+            room = room => Ok(room),
+        };
+        self.waits.step_back();
+        room
     }
 
     /// Sends messages; `false` when the device is gone.
@@ -547,7 +561,13 @@ impl Conn {
         if let Some(c) = &self.cell {
             c.sent(self.ins.now());
         }
-        match self.tx.send_held(frame, held).await {
+        // A device that takes its messages slowly keeps no room from the account's others meanwhile.
+        if !self.tx.has_room(frame.len()) {
+            self.waits.step_aside();
+        }
+        let sent = self.tx.send_held(frame, held).await;
+        self.waits.step_back();
+        match sent {
             Ok(()) => true,
             Err(queue::SendError::Slow) => {
                 self.reason = "slow";
@@ -902,6 +922,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             since_ms: self.clock.now_ms(),
             stop: self.drain.watch(),
             expires: None,
+            waits: Waits::default(),
         };
 
         // 1. Hello.
@@ -1014,8 +1035,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return;
         }
         let (win_tx, mut win_rx) = mpsc::channel::<u64>(self.bounds.send_frames);
-        let (waited_tx, mut waited_rx) = mpsc::channel(1);
-        let mut windows = LiveWindows(HashMap::new(), Waits::new(waited_tx));
+        let mut windows = LiveWindows::default();
         let (provided_tx, mut provided_rx) = mpsc::channel::<ProvidedAnswer>(MAX_PROVIDED_IN_FLIGHT);
         let provided = Provided { tx: provided_tx, asks: std::sync::Mutex::default() };
         let (rule_tx, mut rule_rx) = mpsc::channel::<RulePoke>(self.bounds.send_frames);
@@ -1053,7 +1073,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return self.go_elsewhere(&mut conn).await;
         }
         loop {
-            let again = rules.2.next(|id| windows.1.has(id));
+            let again = rules.2.next(|id| conn.waits.has(id));
             tokio::select! {
                 frame = rx.recv() => {
                     let Some(bytes) = frame else { return };
@@ -1104,7 +1124,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         return;
                     }
                 }
-                Some(waited) = waited_rx.recv() => {
+                waited = conn.waits.next(self.server.reads(), reads_as(&session), self.bounds.window_wait) => {
                     if !self.window_waited(&mut conn, &session, waited, &mut windows, &win_tx, &mut rules.2).await {
                         return;
                     }
@@ -1553,9 +1573,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             let new = |i: &u64| !subs.windows.0.contains_key(i);
             let ranking = asks.asking.iter().filter(|i| new(i)).count()
                 + asks.waiting.iter().filter(|w| new(&w.id)).count()
-                + subs.windows.1.ids().filter(new).count();
+                + conn.waits.ids().filter(new).count();
             let held =
-                |i: &u64| asks.asking.contains(i) || asks.waiting.iter().any(|w| w.id == *i) || subs.windows.1.has(*i);
+                |i: &u64| asks.asking.contains(i) || asks.waiting.iter().any(|w| w.id == *i) || conn.waits.has(*i);
             (if let Outgoing::Subscribe { id, .. } = &msg { held(id) } else { false }, ranking)
         };
         if let Outgoing::Subscribe { id, .. } = &msg
@@ -1574,7 +1594,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             || subs.windows.0.get(&id).is_some_and(|(s, p, ..)| other(s, p))
         {
             // The id stands for something else from now on.
-            subs.forget(id);
+            subs.forget(&mut conn.waits, id);
         }
         {
             let before = subs.rules.0.get(&id).map(|live| live.positions.clone()).unwrap_or_default();
@@ -1585,7 +1605,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                 return self.ended(conn, why).await;
             }
             if matches!(ruled, Ok(Some(_))) {
-                subs.windows.1.forget(id);
+                conn.waits.forget(id);
                 let (stream, params) = (stream.clone(), params.clone());
                 subs.rules.0.entry(id).or_insert_with(|| LiveRule::new(stream, params));
             }
@@ -1667,7 +1687,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     ) -> bool {
         let ranked = ranked.unwrap_or(Ok(Ranked::Published));
         // What it waited for before is answered by this.
-        windows.1.forget(ask.id);
+        conn.waits.forget(ask.id);
         let (reads, by) = (self.server.reads(), reads_as(session));
         let room = match &ranked {
             Ok(Ranked::Refused(_)) | Err(_) => None,
@@ -1675,15 +1695,15 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         };
         match ranked {
             Ok(ranked) if room.is_none() && !matches!(ranked, Ranked::Refused(_)) => {
-                windows.1.wait(reads.clone(), by, ask.id, WindowRead::Ask(Box::new((ask, ranked))));
+                conn.waits.wait(ask.id, WindowRead::Ask(Box::new((ask, ranked))));
                 true
             }
             ranked => self.asked_window(conn, session, (ask, ranked), room, windows, win_tx).await,
         }
     }
 
-    /// Goes on with a window whose wait for room ended. Without any however often it was tried, the connection closes;
-    /// `false` ends it.
+    /// Goes on with a window whose wait for room ended. Without any in all that time, the connection closes; `false` ends
+    /// it.
     async fn window_waited(
         &self,
         conn: &mut Conn,
@@ -1693,9 +1713,6 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         win_tx: &mpsc::Sender<u64>,
         failed: &mut FailedReads,
     ) -> bool {
-        if !windows.1.ended(&waited) {
-            return true;
-        }
         match (waited.read, waited.room) {
             (WindowRead::Ask(asked), Ok(room)) => {
                 let (ask, ranked) = *asked;
@@ -1829,18 +1846,39 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             return self.on_subscribe(conn, session, msg, subs, op, start).await;
         }
         if let Outgoing::Unsubscribe { id } = &msg {
-            subs.forget(*id);
+            subs.forget(&mut conn.waits, *id);
         }
+        self.request(conn, session, msg, op, start).await
+    }
+
+    /// Answers a push, a pull or a ping, in room of its own when it reads a page; `false` ends the connection.
+    async fn request(
+        &self,
+        conn: &mut Conn,
+        session: &Session,
+        msg: Outgoing,
+        op: &'static str,
+        start: Instant,
+    ) -> bool {
         let about = msg.about();
-        let mut room = None;
+        let (mut room, mut over) = (None, None);
         let result = async {
             if let Some(bytes) = self.server.room_for(&msg) {
-                room = Some(self.server.reads().reserve(reads_as(session), bytes).await?);
+                match conn.room(self.server.reads(), reads_as(session), bytes).await {
+                    Ok(got) => room = Some(got?),
+                    Err(why) => {
+                        over = Some(why);
+                        return Err(CoreError::Refused(ErrorKind::Retry, "the connection ends".into()));
+                    }
+                }
             }
             self.server.handle_in(session, msg, room.as_mut()).await
         }
         .await;
         metrics().request(op, result.is_ok(), start.elapsed());
+        if let Some(why) = over {
+            return self.ended(conn, why).await;
+        }
         match result {
             Ok((replies, pushed)) => {
                 if let Some(p) = &pushed {
@@ -1874,12 +1912,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         failed: &mut FailedReads,
     ) -> bool {
         // One that waits is read as it is then.
-        if windows.1.has(id) {
+        if conn.waits.has(id) {
             return true;
         }
         let (reads, by) = (self.server.reads(), reads_as(session));
         let Some(room) = reads.reserve_now(by, WINDOW_ROOM) else {
-            windows.1.wait(reads.clone(), by, id, WindowRead::Again);
+            conn.waits.wait(id, WindowRead::Again);
             return true;
         };
         self.published_again(conn, session, id, room, windows, failed).await

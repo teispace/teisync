@@ -1,16 +1,17 @@
-//! Reads of windows that wait for room ([`ReadBudget`]) beside the connection's loop, which goes on meanwhile. One read
-//! of a connection waits at a time, in the order asked; one refused is tried again after a pause, as other reads of the
-//! connection are.
+//! Reads of windows that wait for room ([`ReadBudget`]) beside whatever else their connection does. They wait one at a
+//! time, in the order asked.
+//!
+//! Nobody may hold room while waiting for somebody who needs room. A window's room is taken by the connection's loop, so
+//! the loop waits for it itself, and whenever something else holds the loop up (a pull that waits for room of its own, a
+//! device that takes its messages slowly) the window steps aside: room that came goes back, and it keeps its place.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::VecDeque;
 use std::time::Duration;
 
-use teisync_server_core::{Ranked, ReadBudget, ReadBy, ReadRoom, ReadsFull, WINDOW_ROOM};
-use tokio::sync::{Semaphore, mpsc};
-use tokio::task::JoinHandle;
+use teisync_server_core::{Ranked, ReadBudget, ReadBy, ReadPlace, ReadRoom, ReadsFull, WINDOW_ROOM};
+use tokio::time::Instant;
 
-use crate::{MAX_FAILED_READS, WindowAsk};
+use crate::WindowAsk;
 
 /// What a window is read for.
 pub(crate) enum WindowRead {
@@ -20,92 +21,90 @@ pub(crate) enum WindowRead {
     Again,
 }
 
-/// The end of a wait: the room, or that there was none however often it was tried.
+/// The end of a wait: the room, or that there was none in time.
 pub(crate) struct Waited {
     pub(crate) id: u64,
     pub(crate) read: WindowRead,
     pub(crate) room: Result<ReadRoom, ReadsFull>,
-    /// Which wait of its subscription it was.
-    wait: u64,
 }
 
-/// A connection's waiting reads, by subscription. Dropping it gives their places up.
+/// A connection's waiting reads, by subscription. Dropping it gives its place up.
+#[derive(Default)]
 pub(crate) struct Waits {
-    tx: mpsc::Sender<Waited>,
-    waiting: HashMap<u64, (u64, JoinHandle<()>)>,
-    turn: Arc<Semaphore>,
-    last: u64,
+    waiting: VecDeque<(u64, WindowRead)>,
+    /// Where the first of them waits, once asked for.
+    line: Option<Line>,
+}
+
+struct Line {
+    place: ReadPlace,
+    until: Instant,
+    /// Since when it is aside.
+    aside: Option<Instant>,
 }
 
 impl Waits {
-    /// None yet; ended waits arrive on `tx`'s channel.
-    pub(crate) fn new(tx: mpsc::Sender<Waited>) -> Self {
-        Self { tx, waiting: HashMap::new(), turn: Arc::new(Semaphore::new(1)), last: 0 }
-    }
-
     /// Has `read` wait for room, in place of what subscription `id` waited for.
-    pub(crate) fn wait(&mut self, reads: ReadBudget, by: ReadBy, id: u64, read: WindowRead) {
+    pub(crate) fn wait(&mut self, id: u64, read: WindowRead) {
         self.forget(id);
-        self.last += 1;
-        let (wait, tx, turn) = (self.last, self.tx.clone(), self.turn.clone());
-        let task = tokio::spawn(async move {
-            let room = room(&reads, by, &turn).await;
-            let _ = tx.send(Waited { id, read, room, wait }).await;
-        });
-        self.waiting.insert(id, (wait, task));
+        self.waiting.push_back((id, read));
     }
 
-    /// Whether `waited` is what its subscription waits for; not when it was let go of or asked again meanwhile.
-    pub(crate) fn ended(&mut self, waited: &Waited) -> bool {
-        let current = self.waiting.get(&waited.id).is_some_and(|(wait, _)| *wait == waited.wait);
-        if current {
-            self.waiting.remove(&waited.id);
+    /// The end of the first one's wait, `limit` at most; pending while none waits. It loses nothing when the future is dropped.
+    pub(crate) async fn next(&mut self, reads: &ReadBudget, by: ReadBy, limit: Duration) -> Waited {
+        if self.waiting.is_empty() {
+            std::future::pending::<()>().await;
         }
-        current
+        let Line { place, until, .. } = self.line.get_or_insert_with(|| Line {
+            place: reads.wait(by, WINDOW_ROOM),
+            until: Instant::now() + limit,
+            aside: None,
+        });
+        let room = tokio::select! {
+            biased;
+            room = place.room() => Ok(room),
+            () = tokio::time::sleep_until(*until) => Err(place.refuse()),
+        };
+        self.line = None;
+        match self.waiting.pop_front() {
+            Some((id, read)) => Waited { id, read, room },
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Something holds the connection's loop up: no window has room until [`Waits::step_back`].
+    pub(crate) fn step_aside(&mut self) {
+        if let Some(line) = self.line.as_mut().filter(|l| l.aside.is_none()) {
+            line.place.step_aside();
+            line.aside = Some(Instant::now());
+        }
+    }
+
+    /// The loop goes on.
+    pub(crate) fn step_back(&mut self) {
+        if let Some(line) = &mut self.line
+            && let Some(since) = line.aside.take()
+        {
+            line.until += since.elapsed();
+            line.place.step_back();
+        }
     }
 
     /// The subscriptions that wait.
     pub(crate) fn ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.waiting.keys().copied()
+        self.waiting.iter().map(|(id, _)| *id)
     }
 
     /// Whether subscription `id` waits.
     pub(crate) fn has(&self, id: u64) -> bool {
-        self.waiting.contains_key(&id)
+        self.ids().any(|w| w == id)
     }
 
     /// Subscription `id` waits no more.
     pub(crate) fn forget(&mut self, id: u64) {
-        if let Some((_, task)) = self.waiting.remove(&id) {
-            task.abort();
+        if self.waiting.front().is_some_and(|(first, _)| *first == id) {
+            self.line = None;
         }
-    }
-}
-
-impl Drop for Waits {
-    fn drop(&mut self) {
-        for (_, task) in self.waiting.values() {
-            task.abort();
-        }
-    }
-}
-
-/// Room for a window, tried [`MAX_FAILED_READS`] times.
-async fn room(reads: &ReadBudget, by: ReadBy, turn: &Semaphore) -> Result<ReadRoom, ReadsFull> {
-    let mut failed = 0;
-    loop {
-        let full = {
-            // Never closed.
-            let _turn = turn.acquire().await;
-            match reads.reserve(by, WINDOW_ROOM).await {
-                Ok(room) => return Ok(room),
-                Err(full) => full,
-            }
-        };
-        failed += 1;
-        if failed == MAX_FAILED_READS {
-            return Err(full);
-        }
-        tokio::time::sleep(Duration::from_secs(1 << (failed - 1))).await;
+        self.waiting.retain(|(w, _)| *w != id);
     }
 }

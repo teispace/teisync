@@ -77,12 +77,26 @@ async fn fixture(bounds: Bounds) -> Fixture {
 
 /// One with a space of `kind`: `team` syncs by rules, `notes` in full.
 async fn fixture_of(kind: &str, bounds: Bounds, config: teisync_server_core::Config) -> Fixture {
+    ranked_fixture(kind, bounds, config, None).await
+}
+
+/// [`fixture_of`] with an app's backend that ranks windows.
+async fn ranked_fixture(
+    kind: &str,
+    bounds: Bounds,
+    config: teisync_server_core::Config,
+    ranker: Option<Arc<Ranker>>,
+) -> Fixture {
     let path = std::env::temp_dir().join(format!("teisync-gw-{}.db", uuid::Uuid::new_v4()));
     let store = SqliteStore::open(&path).await.unwrap();
     store.migrate().await.unwrap();
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let server = Arc::new(Server::new(Arc::new(store), Some(schema.clone()), clock.clone()).with_config(config));
+    let server = Server::new(Arc::new(store), Some(schema.clone()), clock.clone()).with_config(config);
+    let server = Arc::new(match ranker {
+        Some(ranker) => server.with_window_provider(ranker),
+        None => server,
+    });
     let tenant = TenantId::new_random();
     let keys = KeySource::Static(vec![StaticKey::Hs256DevOnly { kid: None, secret: SECRET.to_vec() }]);
     let auth = TenantAuthenticator::new(vec![TenantConfig::new(tenant, ISS, vec!["teisync".into()], keys)]).unwrap();
@@ -111,6 +125,31 @@ async fn fixture_of(kind: &str, bounds: Bounds, config: teisync_server_core::Con
     });
     let token = token("rider-1", clock.now_ms() / 1000 + 3600);
     Fixture { gw, tenant, space, schema, url, token, path, http }
+}
+
+/// An app's backend that ranks the stream `ranked` in this space; asked for `slow`, it says after a while that there is
+/// none.
+#[derive(Default)]
+struct Ranker(std::sync::OnceLock<SpaceId>);
+
+impl teisync_server_core::WindowProvider for Ranker {
+    fn ranks(&self, stream: &str) -> bool {
+        stream == "ranked"
+    }
+
+    fn window<'a>(&'a self, ask: teisync_server_core::WindowAsk<'a>) -> teisync_server_core::Provided<'a> {
+        Box::pin(async move {
+            if ask.params.contains_key("slow") {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                return Ok(None);
+            }
+            Ok(Some(teisync_server_core::ProvidedWindow {
+                space: *self.0.get().unwrap(),
+                ids: Vec::new(),
+                next_cursor: Vec::new(),
+            }))
+        })
+    }
 }
 
 type Raw = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -369,6 +408,149 @@ async fn windows_wait_for_memory_beside_the_connection() {
     assert_eq!(held(&f).await, 0);
 }
 
+/// The ask for `stream` with `params` as subscription `id`.
+fn ask(id: u64, stream: &str, params: &[&str]) -> Outgoing {
+    let params = params.iter().map(|p| ((*p).to_owned(), teisync::Value::from("x"))).collect();
+    let (have, have_filter, positions) = (Vec::new(), Vec::new(), Vec::new());
+    Outgoing::Subscribe { id, stream: stream.into(), params, have, have_filter, positions }
+}
+
+/// Waits until the connection has answered all it was sent.
+async fn settled(ws: &mut Raw, codec: &mut ClientCodec) {
+    send(ws, codec, Outgoing::Ping).await;
+    while !matches!(next(ws, codec).await.unwrap(), Incoming::Pong { .. }) {}
+}
+
+/// Windows and pulls of one account's devices wait for memory that holds one window at a time: whatever is granted
+/// first, each device gets all of it soon after there is some.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_windows_room_never_waits_for_a_pull_that_needs_it() {
+    let mut config = teisync_server_core::Config::default();
+    config.limits.reads.account_bytes = teisync_server_core::WINDOW_ROOM;
+    config.limits.reads.wait = Duration::from_secs(4);
+    let f = fixture_of("notes", Bounds::default(), config).await;
+    f.gw.publish_window(f.tenant, "feed", "", f.space, &[]).await.unwrap();
+    let account = ReadBy::Account(f.tenant, account_id(f.tenant, ISS, "rider-1"));
+    let mut devices = Vec::new();
+    for _ in 0..2 {
+        let (mut ws, mut codec) = raw(&f).await;
+        settled(&mut ws, &mut codec).await;
+        devices.push((ws, codec));
+    }
+    let taken = f.gw.server.reads().reserve(account, u64::MAX).await.unwrap();
+    for (ws, codec) in &mut devices {
+        for id in 1..=3 {
+            send(ws, codec, ask(id, "feed", &[])).await;
+        }
+        send(ws, codec, Outgoing::Pull { space: f.space, after: Seq::ZERO }).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(taken);
+    let start = tokio::time::Instant::now();
+    for (ws, codec) in &mut devices {
+        let (mut windows, mut pulled) = (0, false);
+        while windows < 3 || !pulled {
+            match next(ws, codec).await.unwrap() {
+                Incoming::Window { .. } => windows += 1,
+                Incoming::Changes { .. } => pulled = true,
+                m => assert!(!matches!(m, Incoming::Error { .. }), "{m:?} after {:?}", start.elapsed()),
+            }
+        }
+    }
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    assert_eq!(held(&f).await, 0);
+}
+
+/// An account's ten devices follow four feeds in six spaces. The app publishes the feeds and writes to every space at
+/// once: all of it reaches every device, and none loses its connection, at the default limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accounts_devices_stay_connected_through_a_burst() {
+    const DEVICES: usize = 10;
+    const FEEDS: usize = 4;
+    const SPACES: u64 = 6;
+    const NOTES: u64 = 5;
+    let f = fixture(Bounds::default()).await;
+    let account = account_id(f.tenant, ISS, "rider-1");
+    let mut spaces = vec![f.space];
+    for n in 1..SPACES {
+        let ns = NewSpace {
+            account: None,
+            capped: false,
+            id: SpaceId::new_v7(100 + n),
+            kind: "notes".into(),
+            mode: SpaceMode::Readable,
+            parent: None,
+            created_ms: 1,
+            members: vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }],
+        };
+        spaces.push(ns.id);
+        f.gw.server.store().create_space(f.tenant, ns).await.unwrap();
+    }
+    let publish = async || {
+        futures_util::future::join_all((0..FEEDS).map(|n| {
+            let (f, space) = (&f, spaces[n]);
+            async move { f.gw.publish_window(f.tenant, &format!("feed{n}"), "", space, &[]).await.unwrap() }
+        }))
+        .await
+    };
+    publish().await;
+    let mut devices = Vec::new();
+    for _ in 0..DEVICES {
+        let c = Client::open(Config::new(f.schema.clone()).token(f.token.clone()), WsTransport::new(&f.url)).unwrap();
+        let ids: Vec<u64> = (0..FEEDS).map(|n| c.subscribe(&format!("feed{n}"), &BTreeMap::new()).unwrap()).collect();
+        c.start();
+        devices.push((c, ids));
+    }
+    let all = async |is: &dyn Fn(&Client, &[u64]) -> bool| {
+        let start = tokio::time::Instant::now();
+        while !devices.iter().all(|(c, ids)| is(c, ids)) {
+            assert!(start.elapsed() < Duration::from_secs(60), "not every device has it");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        start.elapsed()
+    };
+    let has = |c: &Client, id: &u64| c.window(*id).unwrap().is_some_and(|w| w.updated_ms > 0);
+    all(&|c, ids| *c.status().borrow() == SyncStatus::Live && ids.iter().all(|id| has(c, id))).await;
+
+    let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let watches: Vec<_> = devices
+        .iter()
+        .map(|(c, _)| {
+            let (mut status, lost) = (c.status(), lost.clone());
+            tokio::spawn(async move {
+                if status.wait_for(|s| *s != SyncStatus::Live).await.is_ok() {
+                    lost.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+    for round in 0..3 {
+        let writes = futures_util::future::join_all(spaces.iter().map(|&space| {
+            let f = &f;
+            async move {
+                for _ in 0..NOTES {
+                    let create = Op::Create {
+                        coll: CollectionId(1),
+                        rec: RecordId::new_v7(f.gw.clock.now_ms()),
+                        fields: vec![(FieldTag(1), noise(20_000).into())],
+                    };
+                    let pushed = f.gw.server.write_as_server(f.tenant, space, vec![create]).await.unwrap();
+                    f.gw.publish(f.tenant, pushed).await;
+                }
+            }
+        }));
+        futures_util::future::join(publish(), writes).await;
+        let notes = usize::try_from((round + 1) * NOTES).unwrap();
+        let took =
+            all(&|c, _| spaces.iter().all(|s| c.read(|r| r.list(*s, "note", false)).unwrap().len() == notes)).await;
+        let lost = lost.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(lost, 0, "of {DEVICES} connections lost, all caught up after {took:?}");
+    }
+    for w in watches {
+        w.abort();
+    }
+}
+
 /// With its account's memory for reads taken, a device's requests are refused with a time to come back, about the pull
 /// or the connection. A live update it can't be sent is tried again, and closes the connection when memory stays taken.
 /// With memory free, all is as ever.
@@ -376,7 +558,8 @@ async fn windows_wait_for_memory_beside_the_connection() {
 async fn a_read_with_no_memory_free_is_told_when_to_come_back() {
     let mut config = teisync_server_core::Config::default();
     config.limits.reads.wait = Duration::from_millis(200);
-    let f = fixture_of("notes", Bounds::default(), config).await;
+    let bounds = Bounds { window_wait: Duration::from_secs(5), ..Bounds::default() };
+    let f = fixture_of("notes", bounds, config).await;
     let (coll, rec) = (teisync_foundation::CollectionId(1), teisync_foundation::RecordId::new_v7(1));
     let op = teisync_merge::Op::Create { coll, rec, fields: vec![(teisync_foundation::FieldTag(1), "x".into())] };
     f.gw.server.write_as_server(f.tenant, f.space, vec![op]).await.unwrap();
@@ -400,7 +583,7 @@ async fn a_read_with_no_memory_free_is_told_when_to_come_back() {
     let taken = take().await;
     send(&mut ws, &mut codec, Outgoing::Pull { space: f.space, after: Seq::ZERO }).await;
     assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, Some(About::Pull(f.space))));
-    // The device asks for a window once: that is tried again here.
+    // The device asks for a window once: that goes on waiting.
     send(&mut ws, &mut codec, subscribe(2)).await;
     tokio::time::sleep(Duration::from_millis(700)).await;
     drop(taken);
@@ -414,10 +597,10 @@ async fn a_read_with_no_memory_free_is_told_when_to_come_back() {
     for _ in 0..2 {
         assert!(matches!(answer(&mut ws, &mut codec).await, Incoming::Window { list_version: 2, .. }));
     }
-    // Now for longer than it is tried again (15 s and the waits).
+    // Now for longer than a window waits.
     let taken = take().await;
     f.gw.publish_window(f.tenant, "feed", "", f.space, &[key]).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(14)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(refusal(&mut ws, &mut codec).await, (ErrorKind::Quota, None));
     while next(&mut ws, &mut codec).await.is_some() {}
 

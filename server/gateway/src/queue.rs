@@ -29,6 +29,10 @@ pub struct Bounds {
     pub receive_frames: usize,
     /// Live subscriptions (windows) per connection; more are refused with `quota`.
     pub max_subscriptions: usize,
+    /// How long a window waits for room to be read before the connection is closed. It holds up nothing meanwhile. What
+    /// its account's clients take slowest is taken or cut by then: two answers of the HTTP API, 60 s for each started
+    /// 8 MiB of them.
+    pub window_wait: Duration,
 }
 
 impl Default for Bounds {
@@ -39,6 +43,7 @@ impl Default for Bounds {
             slow_send: Duration::from_secs(15),
             receive_frames: 8,
             max_subscriptions: 128,
+            window_wait: Duration::from_secs(300),
         }
     }
 }
@@ -118,6 +123,11 @@ impl OutTx {
             Ok(Err(_)) => Err(SendError::Closed),
             Err(_) => Err(self.slow()),
         }
+    }
+
+    /// Whether a frame of `len` bytes is queued at once.
+    pub(crate) fn has_room(&self, len: usize) -> bool {
+        self.tx.capacity() > 0 && self.bytes.available_permits() >= cost(len, self.budget) as usize
     }
 
     /// Whether either end found the device too slow.

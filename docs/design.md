@@ -2557,16 +2557,19 @@ given up. So what a node holds for answers follows neither how many are asked fo
 - An answer over HTTP has 60 s to go out for each started 8 MiB, after which its connection closes and its room goes
   back. The SDK gives up on a request after 60 s in all, so no app that uses it loses an answer to this. A download of
   a file or an export takes as long as it takes.
-- A read reserves once, before its first query: it never waits for room while it holds a database connection, nor
-  while it holds room that only it can give back.
+- Nobody holds room while waiting for somebody who may need some: a read reserves once, before its first query, and
+  holds neither other room nor a database connection while it waits. A window waits beside its connection, one of a
+  connection at a time, so what else the device sends is answered meanwhile. When that has to wait itself (a pull for
+  its room, a message for a device that takes them slowly), the window steps aside: room that came goes back, and it
+  keeps its place in line.
 - A handshake's catch-up, a stream's pages and an export are read and sent a page at a time, each in room of its own. A
   device refused on the way comes back after the wait and goes on from the last page it got. A live update that can't be
   read, for want of room or for another reason, is tried again after 1, 2, 4 and 8 s, from the last page sent; then its
-  connection closes, so nothing is missed silently. The same goes for a device's ask for a stream or a window. A window
-  waits for its room beside the connection, one of a connection at a time, so what else the device sends is answered
-  meanwhile. A catch-up or a stream that goes on for longer than a second asks storage, once a second at most, whether
-  the device is still its account's (and a stream, whether the account's place in the space is what it was), and ends
-  when it isn't, the token expires or the server shuts down.
+  connection closes, so nothing is missed silently. The same goes for a device's ask for a stream. A window waits for
+  its room up to 5 min, longer than answers over HTTP may keep it out, before its connection closes. A catch-up or a
+  stream that goes on for longer than a second asks storage, once a second at most, whether the device is still its
+  account's (and a stream, whether the account's place in the space is what it was), and ends when it isn't, the token
+  expires or the server shuts down.
 - A fetch by id whose first record's series don't fit an answer sends them in parts of one message, after its length:
   an answer cut short is an error to the device, never a record without the rest of its series.
 - A single record larger than a page counts in full once it is read, and other reads wait for it. Background work
