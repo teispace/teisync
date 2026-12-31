@@ -408,9 +408,10 @@ impl Store {
         space: SpaceId,
         mutation: &str,
         args: &teisync_foundation::Value,
-        ops: Vec<Op>,
+        mut ops: Vec<Op>,
         records: usize,
     ) -> Result<(), StoreError> {
+        crate::write::complete_groups(&self.conn, &self.schema, space, &mut ops)?;
         // The server can't read a private space, so it checks no refs there.
         let strict = grant_mode(&self.conn, space)? != Some(SpaceMode::Private);
         let redirect = |(coll, rec): (CollectionId, RecordId)| {

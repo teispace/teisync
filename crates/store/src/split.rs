@@ -60,13 +60,14 @@ pub(crate) fn strict_target(schema: &Schema, coll: CollectionId, tag: FieldTag, 
 }
 
 /// The changes `ops` go as: one when they fit, and otherwise several of at most [`MAX_CHANGE_OPS`] ops and what `room`
-/// says (more records or bytes only for one record, or a circle of strict refs), in the order to write them. Fails with
+/// says (more records or bytes only for one record, or a circle of strict refs), in the order to write them. The merge
+/// groups `ops` write are whole ([`crate::write::complete_groups`]), and each goes in one change. Fails with
 /// [`StoreError::TooLarge`] when no order of changes would pass.
 pub(crate) fn split(schema: &Schema, ops: Vec<Op>, room: Room<'_>) -> Result<Vec<Vec<Op>>, StoreError> {
     if ops.is_empty() {
         return Ok(Vec::new());
     }
-    let all = Part::of(schema, ops)?;
+    let all = Part::of(ops)?;
     if Part::default().takes(&all, room) {
         return Ok(vec![all.ops]);
     }
@@ -101,8 +102,8 @@ pub(crate) fn split(schema: &Schema, ops: Vec<Op>, room: Room<'_>) -> Result<Vec
         .collect::<Vec<_>>();
     let mut out = Vec::new();
     let mut part = Part::default();
-    for ops in together.into_iter().chain(rest.into_iter().map(|op| vec![op])) {
-        let more = Part::of(schema, ops)?;
+    for ops in together.into_iter().chain(by_group(schema, rest)) {
+        let more = Part::of(ops)?;
         if !part.takes(&more, room) && !part.ops.is_empty() {
             out.push(std::mem::take(&mut part).ops);
         }
@@ -116,16 +117,13 @@ pub(crate) fn split(schema: &Schema, ops: Vec<Op>, room: Room<'_>) -> Result<Vec
 #[derive(Default)]
 struct Part {
     ops: Vec<Op>,
-    /// The ops it can come to once each merge group it writes part of is completed.
-    count: usize,
     bytes: usize,
     records: BTreeSet<Key>,
 }
 
 impl Part {
-    fn of(schema: &Schema, ops: Vec<Op>) -> Result<Self, StoreError> {
+    fn of(ops: Vec<Op>) -> Result<Self, StoreError> {
         Ok(Self {
-            count: ops.iter().map(|op| written(schema, op)).sum(),
             bytes: ops.iter().map(op_bytes).sum::<Result<usize, _>>()?,
             records: ops.iter().filter_map(key).collect(),
             ops,
@@ -134,25 +132,36 @@ impl Part {
 
     /// Whether `more` fits in it as well.
     fn takes(&self, more: &Self, room: Room<'_>) -> bool {
-        self.count + more.count <= MAX_CHANGE_OPS
+        self.ops.len() + more.ops.len() <= MAX_CHANGE_OPS
             && self.bytes + more.bytes <= room.bytes
             && self.records.len() + more.records.difference(&self.records).count() <= room.records
     }
 
     fn add(&mut self, more: Self) {
-        self.count += more.count;
         self.bytes += more.bytes;
         self.records.extend(more.records);
         self.ops.extend(more.ops);
     }
 }
 
-/// How many ops the store writes for `op` at most: a set of a field in a merge group may write the whole group.
-fn written(schema: &Schema, op: &Op) -> usize {
-    match op {
-        Op::Set { coll, tag, .. } => schema.by_id(*coll).map_or(1, |c| c.merge_group(*tag).len().max(1)),
-        _ => 1,
+/// `ops` in order, with the sets of a record's merge group (design §4.2) together: a change that carried some of them
+/// would write the others too, as the space shows them by then.
+fn by_group(schema: &Schema, ops: Vec<Op>) -> Vec<Vec<Op>> {
+    let mut out: Vec<Vec<Op>> = Vec::with_capacity(ops.len());
+    let mut at: BTreeMap<(Key, FieldTag), usize> = BTreeMap::new();
+    for op in ops {
+        if let Op::Set { coll, rec, tag, .. } = &op
+            && let Some(first) = schema.by_id(*coll).and_then(|c| c.merge_group(*tag).first().copied())
+        {
+            let i = *at.entry(((*coll, *rec), first)).or_insert(out.len());
+            if let Some(group) = out.get_mut(i) {
+                group.push(op);
+                continue;
+            }
+        }
+        out.push(vec![op]);
     }
+    out
 }
 
 fn key(op: &Op) -> Option<Key> {
@@ -426,10 +435,13 @@ fields = { next = { tag = 1, type = "ref<signed>", strict = true }, sig = { tag 
         assert!(taken(&s, &parts).0);
         let parts = cut(&s, creates(1, 150, |i| Some((i + 1) % 150)), 100, true).unwrap();
         assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [150]);
-        // A set of a field in a group of two may write both.
-        let set = |i| Op::Set { coll: CollectionId(4), rec: rec(i), tag: FieldTag(2), value: Value::I64(1) };
-        let parts = cut(&s, (0..MAX_CHANGE_OPS).map(set).collect(), usize::MAX, true).unwrap();
-        assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [MAX_CHANGE_OPS / 2, MAX_CHANGE_OPS / 2]);
+        // The sets of a merge group go in one, wherever they stand: one more set before them leaves them no room.
+        let set = |coll, i, tag| Op::Set { coll: CollectionId(coll), rec: rec(i), tag: FieldTag(tag), value: at(0) };
+        let n = MAX_CHANGE_OPS / 2;
+        let ops: Vec<_> = (0..n).map(|i| set(4, i, 1)).chain((0..n).map(|i| set(4, i, 2))).collect();
+        let parts = cut(&s, [vec![set(1, 0, 2)], ops].concat(), usize::MAX, false).unwrap();
+        assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [MAX_CHANGE_OPS - 1, 2]);
+        assert_eq!(parts[1], [set(4, n - 1, 1), set(4, n - 1, 2)]);
         assert_eq!(cut(&s, vec![], 100, true).unwrap(), Vec::<Vec<Op>>::new());
     }
 
