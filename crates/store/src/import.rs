@@ -104,7 +104,7 @@ impl Store {
         }
         out.records = writes.len();
         let ops = writes.into_iter().flat_map(|r| r.ops).collect();
-        self.write_ops(into, IMPORT_MUTATION, &Value::Null, ops, IMPORT_BATCH)?;
+        self.write_ops(into, (IMPORT_MUTATION, &Value::Null), ops, IMPORT_BATCH, None)?;
         Ok(out)
     }
 
@@ -163,7 +163,7 @@ impl Store {
         // A collection that keeps only its latest entries takes one key per write.
         let per_write = if c.latest() { 1 } else { IMPORT_BATCH };
         for batch in ops.chunks(per_write) {
-            self.write_ops(into, IMPORT_MUTATION, &Value::Null, batch.to_vec(), IMPORT_BATCH)?;
+            self.write_ops(into, (IMPORT_MUTATION, &Value::Null), batch.to_vec(), IMPORT_BATCH, None)?;
         }
         Ok(())
     }

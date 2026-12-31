@@ -445,6 +445,7 @@ pub(crate) enum Cmd {
     Watch(SpaceId, String),
     Unwatch(SpaceId, String),
     Wake(SpaceId),
+    CatchUp(SpaceId),
 }
 
 /// The keyring the engine uses: wakes the keys task when keys change (to announce this device in new spaces).

@@ -68,6 +68,10 @@ pub enum Event {
     /// The app opened a space that sleeps (an archived space, design §6.3): its log and key log are pulled now, or on
     /// connecting, and kept up while the engine runs. Does nothing for a space that syncs by rules.
     Wake(SpaceId),
+    /// Asks the server for what the space's log has past this device now, on a live connection: a host that waits for
+    /// this device to catch up ([`Store::is_behind`]) needn't wait for the next poke. Does nothing for a space that
+    /// syncs by rules, or while its log is being read.
+    CatchUp(SpaceId),
     /// This device shows an ephemeral channel (a map that is open): told to the server now and on every connection
     /// until [`Event::Unwatch`], so devices sending on it learn someone watches.
     Watch {
@@ -385,6 +389,12 @@ impl SyncEngine {
                 }
             }
             Event::Wake(space) => self.wake(store, space, &mut out)?,
+            Event::CatchUp(space) => {
+                if self.conn == Conn::Live && !self.resnapshot.contains(&space) && !store.syncs_by_rules(space)? {
+                    let have = store.applied_seq(space)?;
+                    self.pull(space, have, &mut out);
+                }
+            }
         }
         self.update_status(&mut out);
         Ok(out)

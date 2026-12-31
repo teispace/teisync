@@ -46,6 +46,10 @@ already refused are written by the next `leave_with` or `import_local`, which al
 refs an older build cleared because the record they point at moved in a later change. That needs the source space: once
 an older build has left a private space, or the app has deleted the local one, there is nothing to restore from.
 
+`leave_with` now writes nothing until the device is connected and has caught up: offline it returns with `pending`
+above 0 (the records to move) and no copies in the outbox. Call it again when it is above 0, as before. While it leaves
+a private space, writes in that space fail with `invalid`.
+
 A push that changes many large records takes more round trips: the server takes changes to 8 MiB of stored records a
 push (`[sync] max_push_stored_bytes`), and devices send the rest at once. An app build from before this upgrade waits
 2 seconds first when the answer starts with a change refused for good.

@@ -2195,10 +2195,22 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
       on the next one without writing anything twice. That holds for a call an older build began, too: it wrote null
       for a strict ref to a record of a later change, and the next call writes the ref, unless someone cleared the
       field in `to` since.
+    - Nothing is written before the device is connected and has read both logs up to the head the handshake listed:
+      a copy made without what the account's other devices moved and wrote would win over it. What a copy already in
+      `to` lacks goes with the stamp it has in `from`, so a later edit in `to` that this device hasn't heard of yet
+      still wins.
     - The copies go first, and the server takes them, before the tombstones; a refused copy (the leaver may not
       write `to`, or one record is too large for a change) stops it with the records still in `from`. A refusal stops
-      later calls only while its records are missing in `to`. It then leaves `from` when it is private and nothing
-      was refused. A readable space's membership belongs to the app's backend.
+      later calls only while its records are missing in `to`.
+    - The app may go on writing in `from`. A record gets its tombstone only while copying it again would add nothing,
+      both looked at under one lock, so what was edited since is copied again and what is new comes along, in up to 20
+      rounds; what was written to a record after it left is brought over too (fields and map keys, not counters and
+      sets). An app that keeps writing faster than that stops the call with work left (`pending`).
+    - It then leaves `from` when it is private and nothing was refused. The check that nothing of the account's own is
+      left there also closes the space to writes on this device until it is out. What another device of the account
+      writes there and this one hasn't heard of by then stays behind, or is refused and shown on that device. So does
+      an edit from before a record was copied that arrives after it. A readable space's membership belongs to the app's
+      backend.
     - Files attached to moved records stay held by `from` alone: once out of it, the leaver can't download them until
       `to` holds them, which nothing does yet.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
@@ -2788,10 +2800,10 @@ export class TeisyncEvents {
     - Series chunks the target lacks are appended in order, one change each.
     The writes are ordinary changes named `space.import` v1, at most 100 records and 1 MiB each (more only for one
     record, or records whose strict refs point at each other). The handshake doesn't say how large a change the server
-    takes. So when it refuses a part of an import or a move as `too_large`, the device writes the part's records again
-    in changes half as large, down to one record, and after them those a strict ref made wait (`missing_ref`), unless
-    something else wrote the records since. A record too large by itself is listed in "Couldn't sync" and stays in the
-    local space. The result lists likely duplicates: target records with the same synced values under another id. A
+    takes. So when it refuses a part of an import or a move as `too_large`, the device writes the part again in
+    changes half as large, down to one record, and after them those a strict ref made wait (`missing_ref`). They keep
+    the refused change's stamp, so they do what it would have done, and what was written since on any device wins as
+    ever (§4.2). A record too large by itself is listed in "Couldn't sync" and stays in the local space. The result lists likely duplicates: target records with the same synced values under another id. A
     batch move is an import followed by `delete_local_space`, once the import has synced: a record the server refused
     is then only in "Couldn't sync".
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.

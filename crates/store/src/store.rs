@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{
-    ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, HlcClock, RecordId, Seq, SpaceId, SpaceMode, Stamp,
+    ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, Hlc, HlcClock, RecordId, Seq, SpaceId, SpaceMode, Stamp,
 };
-use teisync_merge::{ChangeSet, Counted, KvEntry, MAX_CHANGE_OPS, Op, Record};
+use teisync_merge::{ChangeSet, Counted, KvEntry, MAX_CHANGE_OPS, MutationCall, Op, Record};
 use teisync_schema::{CollectionKind, Schema, sqlite};
 
 use crate::codec::{dec, enc, to_column};
@@ -54,6 +54,11 @@ pub struct Store {
     pub(crate) signer: Option<Arc<dyn crate::RecordSigner>>,
     /// Writes that would go to the server are refused ([`Store::close_outbox`]).
     pub(crate) outbox_closed: bool,
+    /// Spaces whose writes that would go to the server are refused ([`Store::close_space`]), and whether the account has
+    /// left them.
+    pub(crate) closed: BTreeMap<SpaceId, bool>,
+    /// Per space, the highest seq the server gave a change of this device since the store was opened.
+    pub(crate) acked: BTreeMap<SpaceId, Seq>,
 }
 
 impl std::fmt::Debug for Store {
@@ -118,6 +123,8 @@ impl Store {
             window_ttl_ms: WINDOW_TTL_MS,
             signer: None,
             outbox_closed: false,
+            closed: BTreeMap::new(),
+            acked: BTreeMap::new(),
         };
         store.follow_visibility()?;
         Ok(store)
@@ -295,6 +302,33 @@ impl Store {
         self.outbox_closed = closed;
     }
 
+    /// Refuses (`true`) or takes again (`false`) writes in `space` that would go to the server, as
+    /// [`Store::close_outbox`] does for all: a device about to leave the space closes it with the check that nothing of
+    /// its own is left there.
+    pub fn close_space(&mut self, space: SpaceId, closed: bool) {
+        if closed {
+            self.closed.insert(space, false);
+        } else {
+            self.closed.remove(&space);
+        }
+    }
+
+    /// The account left `space`, which [`Store::close_space`] closed: it stays closed until the server lists the
+    /// account's spaces again, and with that this device drops it ([`Store::left_spaces`]).
+    pub fn space_left(&mut self, space: SpaceId) {
+        self.closed.insert(space, true);
+    }
+
+    /// Whether the server's log of `space` is known to be past what this device has read of it: past the head the last
+    /// handshake listed ([`Store::noted_heads`]), or past a change of this device the server took since the store was
+    /// opened. `false` for a space that syncs by rules, whose log no device reads.
+    pub fn is_behind(&self, space: SpaceId) -> Result<bool, StoreError> {
+        let head = self.conn.row("SELECT head FROM _ts_head WHERE space = ?1", [space.as_bytes()], |r| r.get(0));
+        let head = Seq(u64::try_from(head.optional()?.unwrap_or(0_i64)).unwrap_or(0));
+        let head = head.max(self.acked.get(&space).copied().unwrap_or_default());
+        Ok(head > self.applied_seq(space)? && !self.syncs_by_rules(space)?)
+    }
+
     /// Runs one local transaction in `space`. Every op `f` makes is applied and appended to the outbox in one commit,
     /// except local-only data (a local space, a `sync = false` collection), which is applied and never uploaded.
     /// Returns `f`'s result and the change id (`None` when nothing goes to the server). A write of more than
@@ -305,8 +339,23 @@ impl Store {
         space: SpaceId,
         f: impl FnOnce(&mut Writer<'_>) -> Result<R, StoreError>,
     ) -> Result<(R, Option<ChangeId>), StoreError> {
+        self.write_at(space, None, f)
+    }
+
+    /// [`Store::write`] with the change's stamp given: that of an earlier write it takes the place of, so whatever was
+    /// written after that one still wins (design §4.2). A server takes any stamp that isn't ahead of its time (§3).
+    fn write_at<R>(
+        &mut self,
+        space: SpaceId,
+        at: Option<Hlc>,
+        f: impl FnOnce(&mut Writer<'_>) -> Result<R, StoreError>,
+    ) -> Result<(R, Option<ChangeId>), StoreError> {
         let wall = self.wall.now_ms();
-        let hlc = self.clock.now(wall);
+        // This device's next stamp comes after `at` too, so no two writes of it share one by chance.
+        if let Some(at) = at {
+            let _ = self.clock.observe(at, wall);
+        }
+        let hlc = at.unwrap_or_else(|| self.clock.now(wall));
         let stamp = Stamp::new(hlc, self.device);
         let change = ChangeId::new_random();
         let tx = self.conn.transaction()?;
@@ -364,6 +413,9 @@ impl Store {
                 "this device is leaving its account: writes that would sync are refused".into(),
             ));
         }
+        if self.closed.contains_key(&space) {
+            return Err(StoreError::Invalid("this account is leaving the space: writes there are refused".into()));
+        }
         tx.exec("INSERT INTO _ts_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [space.as_bytes()])?;
         let (device_seq, applied): (i64, i64) = tx.row(
             "UPDATE _ts_space SET device_seq = device_seq + 1 WHERE space = ?1 RETURNING device_seq, applied_seq",
@@ -402,17 +454,18 @@ impl Store {
     /// Writes `ops` into `space` in the name of `mutation`, in as many changes as it takes ([`crate::split`]) with at
     /// most `records` records and [`PART_BYTES`] each. Writes nothing when they can't be cut into changes a server
     /// takes; a record too large for a change goes in one of its own, for the server to judge. Each change is a
-    /// transaction of its own: when one fails, those before it stay written.
+    /// transaction of its own: when one fails, those before it stay written. `at`: their stamp, when it isn't now.
     pub(crate) fn write_ops(
         &mut self,
         space: SpaceId,
-        mutation: &str,
-        args: &teisync_foundation::Value,
+        (mutation, args): (&str, &teisync_foundation::Value),
         ops: Vec<Op>,
         records: usize,
+        at: Option<Hlc>,
     ) -> Result<(), StoreError> {
+        let call = MutationCall { name: mutation.into(), version: 1, args: args.clone() };
         for ops in self.parts(space, ops, records, PART_BYTES)? {
-            self.write_part(space, mutation, args, ops)?;
+            self.write_part(space, Some(&call), ops, at)?;
         }
         Ok(())
     }
@@ -421,12 +474,14 @@ impl Store {
     pub(crate) fn write_part(
         &mut self,
         space: SpaceId,
-        mutation: &str,
-        args: &teisync_foundation::Value,
+        call: Option<&MutationCall>,
         ops: Vec<Op>,
+        at: Option<Hlc>,
     ) -> Result<(), StoreError> {
-        self.write(space, |w| {
-            w.mutation(mutation, 1, args.clone());
+        self.write_at(space, at, |w| {
+            if let Some(call) = call {
+                w.mutation(&call.name, call.version, call.args.clone());
+            }
             ops.into_iter().try_for_each(|op| w.push_op(op))
         })?;
         Ok(())
@@ -584,7 +639,12 @@ impl Store {
 
     /// The server accepted one of our changes at `seq` (from `PushResult`).
     pub fn ack(&mut self, change: ChangeId, seq: Seq) -> Result<(), StoreError> {
-        let Some((space, cs)) = outbox_get(&self.conn, change)? else {
+        let found = outbox_get(&self.conn, change)?;
+        if let Some((space, _)) = &found {
+            let acked = self.acked.entry(*space).or_default();
+            *acked = seq.max(*acked);
+        }
+        let Some((space, cs)) = found else {
             let tx = self.conn.transaction()?;
             let tags = crate::restore::repush_taken(&tx, &self.schema, change, seq, None, self.wall.now_ms())?;
             tx.commit()?;
@@ -625,8 +685,8 @@ impl Store {
 
     /// The server refused one of our changes for good: it moves to "Couldn't sync" and its effects are undone. A part
     /// of a move or an import that was too large goes again in smaller ones instead ([`Store::copy_records`],
-    /// [`Store::import_local`]), as far as records can be parted; so does one whose strict refs point at records of a
-    /// part that went again.
+    /// [`Store::import_local`]), as far as records can be parted; so does any change whose strict refs point at records
+    /// of a part that went again. They keep their stamps.
     pub fn reject(&mut self, change: ChangeId, code: &str, message: &str) -> Result<ChangeTags, StoreError> {
         let tx = self.conn.transaction()?;
         let Some((cs, mut tags)) = unpend(&tx, &self.schema, change, false)? else {

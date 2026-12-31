@@ -247,3 +247,146 @@ async fn leaving_goes_on_after_a_refused_record_is_made_smaller() {
     assert_eq!((out.moved, out.pending, out.refused, out.left), (2, 0, 0, false));
     assert_eq!((live_notes(&a, team).len(), live_notes(&a, mine).len()), (0, 2));
 }
+
+/// Two clients, Alice and Bob, both admins of a private group with a note of hers in it, and a private space of her own.
+async fn a_group_to_leave() -> (common::Running, Client, Client, SpaceId, SpaceId, RecordId) {
+    let server = common::start(SCHEMA).await;
+    let addr = server.addr.clone();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let tenant: TenantId = common::TENANT.parse().unwrap();
+    let open = |name: &str| {
+        let c = Client::open(
+            Config::new(schema.clone())
+                .path(server.dir.join(format!("{name}.db")))
+                .token(common::token(name))
+                .account(Arc::new(AccountKeys::generate().unwrap()))
+                .server(format!("http://{addr}")),
+            WsTransport::new(format!("ws://{addr}/v1/sync")),
+        )
+        .unwrap();
+        c.start();
+        c
+    };
+    let names = ["alice", "bob"].map(common::subject);
+    let (a, b) = (open(&names[0]), open(&names[1]));
+    for c in [&a, &b] {
+        live(c).await;
+    }
+    let group = a.create_private_space("notes").await.unwrap();
+    let own = a.create_private_space("notes").await.unwrap();
+    eventually("alice holds both keys", || a.has_key(group).unwrap() && a.has_key(own).unwrap()).await;
+    let bob = teisync_auth::account_id(tenant, "https://auth.test", &names[1]);
+    for _ in 0..100 {
+        match a.add_account(group, bob, ROLE_WRITER).await {
+            Err(e) if e.kind() == teisync::ErrorKind::NotFound => tokio::time::sleep(Duration::from_millis(50)).await,
+            r => {
+                r.unwrap();
+                break;
+            }
+        }
+    }
+    eventually("bob holds the group's key", || b.has_key(group).unwrap()).await;
+    a.set_account_role(group, bob, teisync::keys::ROLE_ADMIN).await.unwrap();
+    let (n, _) = a.write(group, |w| w.create("note", [("body", "first".into())])).unwrap();
+    eventually("bob sees it", || note(&b, group, n).is_some()).await;
+    (server, a, b, group, own, n)
+}
+
+/// What the app writes in the space while its records move comes along before the person is out: an edit of a record
+/// already copied, and a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_made_while_leaving_come_along() {
+    let (_server, a, _b, group, own, n) = a_group_to_leave().await;
+    let (out, late) = tokio::join!(a.leave_with(group, own, Duration::from_secs(20)), async {
+        while note(&a, own, n).is_none() {
+            tokio::task::yield_now().await;
+        }
+        a.write(group, |w| w.set("note", n, "body", "typed while leaving")).unwrap();
+        a.write(group, |w| w.create("note", [("body", "new while leaving".into())])).unwrap().0
+    });
+    let out = out.unwrap();
+    assert_eq!((out.moved, out.pending, out.refused, out.left), (2, 0, 0, true));
+    let body = |id| note(&a, own, id).map(|(deleted, body, _)| (deleted, body));
+    assert_eq!(body(n), Some((false, "typed while leaving".into())));
+    assert_eq!(body(late), Some((false, "new while leaving".into())));
+}
+
+/// An app that never stops writing keeps the person in the space, and the call says that there is more to do. Once it
+/// stops, the next call takes everything along: no write that succeeded is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_app_that_never_stops_writing_is_not_left_behind() {
+    let (_server, a, _b, group, own, n) = a_group_to_leave().await;
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let write = |i: usize| a.write(group, |w| w.set("note", n, "body", format!("edit {i}")));
+    let (out, last) = tokio::join!(
+        async {
+            let out = a.leave_with(group, own, Duration::from_secs(120)).await;
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            out.unwrap()
+        },
+        async {
+            // As soon as an edit is copied there is the next one: no round finds the copy up to date.
+            let mut i = 0;
+            let mut copied = Value::from("first");
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if note(&a, own, n).is_some_and(|n| n.1 == copied) {
+                    i += 1;
+                    write(i).unwrap();
+                    copied = format!("edit {i}").into();
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            i
+        }
+    );
+    assert_eq!((out.moved, out.pending, out.refused, out.left), (0, 1, 0, false), "the note is still to move");
+    assert!(last >= 5, "{last} edits");
+    assert!(a.spaces().unwrap().iter().any(|g| g.space == group), "she is still in it");
+    let out = a.leave_with(group, own, Duration::from_secs(20)).await.unwrap();
+    assert_eq!((out.moved, out.pending, out.refused, out.left), (1, 0, 0, true));
+    assert_eq!(note(&a, own, n).map(|n| n.1), Some(format!("edit {last}").into()));
+}
+
+/// Between the check that nothing is left and the end of the leave, writes in the space are refused rather than taken
+/// and lost: every write that succeeded is in the person's own space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_succeeds_while_leaving_is_never_lost() {
+    let (_server, a, _b, group, own, n) = a_group_to_leave().await;
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (out, taken) = tokio::join!(
+        async {
+            let out = a.leave_with(group, own, Duration::from_secs(120)).await;
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            out.unwrap()
+        },
+        async {
+            let mut taken = vec![n];
+            // Up to ten more, each a little later after the last one left.
+            for i in 0..10 {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) && !live_notes(&a, group).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(i * 9)).await;
+                let gone = || !a.spaces().unwrap().iter().any(|g| g.space == group);
+                if done.load(std::sync::atomic::Ordering::Relaxed) || gone() {
+                    break;
+                }
+                match a.write(group, |w| w.create("note", [("body", format!("note {i}").into())])) {
+                    Ok((id, _)) => taken.push(id),
+                    Err(e) => {
+                        assert!(e.to_string().contains("is leaving the space"), "{e}");
+                        break;
+                    }
+                }
+            }
+            taken
+        }
+    );
+    assert!(out.left, "{out:?}");
+    assert!(taken.len() > 1, "some came while it was leaving");
+    assert_eq!(live_notes(&a, own), {
+        let mut taken = taken;
+        taken.sort();
+        taken
+    });
+}

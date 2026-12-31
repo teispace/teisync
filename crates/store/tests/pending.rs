@@ -247,3 +247,25 @@ fn a_write_of_too_many_ops_is_refused_at_once() {
     let local = s.create_local_space("t").unwrap();
     names(&mut s, local, MAX_CHANGE_OPS + 1).unwrap();
 }
+
+/// A space the account is about to leave takes no writes that would sync, whatever others do, until it is opened again or
+/// the server lists the account's spaces after the leave.
+#[test]
+fn a_closed_space_refuses_writes_until_it_is_opened_or_dropped() {
+    let mut s = device();
+    let (left, other) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let account = teisync_foundation::AccountId::new_random();
+    let write = |s: &mut teisync_store::Store, space| s.write(space, |w| w.create("task", [("name", "a".into())]));
+    s.close_space(left, true);
+    s.set_grants(account, &[]).unwrap();
+    assert!(matches!(write(&mut s, left), Err(teisync_store::StoreError::Invalid(_))), "a list before the leave");
+    write(&mut s, other).unwrap();
+    s.close_space(left, false);
+    write(&mut s, left).unwrap();
+
+    s.close_space(left, true);
+    s.space_left(left);
+    assert!(write(&mut s, left).is_err());
+    s.set_grants(account, &[]).unwrap();
+    write(&mut s, left).unwrap();
+}

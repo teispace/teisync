@@ -99,6 +99,10 @@ impl Store {
             crate::claims::unsequence(&tx, &self.schema)?;
         }
         tx.commit()?;
+        if restored {
+            // Seqs of the old log.
+            self.acked.clear();
+        }
         Ok(restored)
     }
 

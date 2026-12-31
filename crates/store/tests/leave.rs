@@ -320,7 +320,7 @@ fn a_half_done_move_gets_the_strict_refs_it_lost_back() {
     for chunk in s.move_chunks(team, mine, &own).unwrap() {
         s.copy_records(team, mine, &chunk).unwrap();
     }
-    assert_eq!(s.restore_moved_refs(team, mine, Author::Account(alice)).unwrap(), 1);
+    assert_eq!(s.finish_moved(team, mine, Author::Account(alice)).unwrap(), 1);
     let next = |s: &Store, id| s.get(mine, "note", id).unwrap().unwrap().get("next");
     assert_eq!([next(&s, ids[0]), next(&s, ids[1]), next(&s, ids[2])], [at(last), Value::Null, at(last)]);
 
@@ -329,7 +329,7 @@ fn a_half_done_move_gets_the_strict_refs_it_lost_back() {
     for chunk in s.move_chunks(team, mine, &own).unwrap() {
         s.copy_records(team, mine, &chunk).unwrap();
     }
-    assert_eq!(s.restore_moved_refs(team, mine, Author::Account(alice)).unwrap(), 0);
+    assert_eq!(s.finish_moved(team, mine, Author::Account(alice)).unwrap(), 0);
     assert_eq!(s.pending(mine, 100).unwrap(), before);
 }
 
@@ -459,31 +459,26 @@ fn a_refused_copy_counts_until_its_records_are_there() {
     assert!(s.get(mine, "note", shown).unwrap().is_some_and(|r| !r.deleted));
 }
 
-/// A part refused as too large goes again only while nothing else wrote its records: an edit made since stays.
+/// A part refused as too large goes again in smaller ones with the stamp it had, so what was written since stays:
+/// edits made here, and ones another device made that arrive only later.
 #[test]
-fn a_refused_part_does_not_go_again_over_an_edit() {
-    for edited in [false, true] {
-        let (mut s, _, _, mine) = linked();
-        let ids: Vec<_> = (0..4).map(RecordId::new_v7).collect();
-        let ((), change) = s
-            .write(mine, |w| {
-                w.mutation(LEAVE_MUTATION, 1, Value::Null);
-                ids.iter().try_for_each(|id| w.create_with_id("note", *id, [("body", "x".repeat(100).into())]))
-            })
-            .unwrap();
-        if edited {
-            s.write(mine, |w| w.set("note", ids[1], "body", "newer")).unwrap();
-        }
-        s.reject(change.unwrap(), "too_large", "").unwrap();
-        let sent: Vec<_> = s.pending(mine, 100).unwrap().iter().map(|cs| cs.ops.len()).collect();
-        if edited {
-            assert_eq!((sent, s.couldnt_sync().unwrap().len()), (vec![1], 1));
-            assert_eq!(s.get(mine, "note", ids[1]).unwrap().unwrap().get("body"), Value::from("newer"));
-        } else {
-            assert_eq!((sent.iter().sum::<usize>(), s.couldnt_sync().unwrap()), (4, vec![]));
-            assert!(sent.len() >= 2, "{sent:?}");
-        }
-    }
+fn a_refused_part_goes_again_with_its_stamp() {
+    let (mut s, _, _, mine) = linked();
+    let ids: Vec<_> = (0..4).map(RecordId::new_v7).collect();
+    let ((), change) = s
+        .write(mine, |w| {
+            w.mutation(LEAVE_MUTATION, 1, Value::Null);
+            ids.iter().try_for_each(|id| w.create_with_id("note", *id, [("body", "x".repeat(100).into())]))
+        })
+        .unwrap();
+    let hlc = s.pending(mine, 1).unwrap()[0].hlc;
+    s.write(mine, |w| w.set("note", ids[1], "body", "newer")).unwrap();
+    s.reject(change.unwrap(), "too_large", "").unwrap();
+    let sent = s.pending(mine, 100).unwrap();
+    assert!(sent.len() >= 3 && sent[1..].iter().all(|cs| cs.hlc == hlc), "{sent:?}");
+    assert_eq!((sent.iter().map(|cs| cs.ops.len()).sum::<usize>(), s.couldnt_sync().unwrap()), (5, vec![]));
+    let body = |s: &Store, i: usize| s.get(mine, "note", ids[i]).unwrap().unwrap().get("body");
+    assert_eq!((body(&s, 1), body(&s, 0)), ("newer".into(), "x".repeat(100).into()));
 }
 
 /// The same long after, when the device no longer notes which changes it had applied: the copy itself tells.
