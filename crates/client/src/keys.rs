@@ -1586,7 +1586,7 @@ impl StoreKeyring {
     /// dropped; nothing is sealed in those spaces until the server's log extends this device's again.
     pub fn restore(&self, store: &mut Store) -> Result<Vec<SpaceId>, StoreError> {
         // The spaces the account is in, by the last handshake or by the log as this device has it: one it left long
-        // ago keeps its log here, and is left out.
+        // ago keeps its log here, and is left out. A log that never named the account wasn't read to that entry yet.
         let granted: BTreeSet<SpaceId> = store.grants()?.into_iter().map(|g| g.space).collect();
         let me = self.account.identity_public();
         let spaces: Vec<SpaceId> = self
@@ -1594,7 +1594,10 @@ impl StoreKeyring {
                 let mut all: BTreeSet<SpaceId> = s.logs.keys().copied().collect();
                 all.extend(s.private.iter().copied().filter(|sp| s.cursors.contains_key(sp)));
                 let named = |sp: &SpaceId| {
-                    s.logs.get(sp).is_some_and(|l| l.member(&me).is_some() || l.invitation(&me).is_some())
+                    s.logs.get(sp).is_some_and(|l| {
+                        let ever = l.entries().iter().any(|e| e.names(&me));
+                        l.member(&me).is_some() || l.invitation(&me).is_some() || !ever
+                    })
                 };
                 all.into_iter().filter(|sp| granted.contains(sp) || named(sp)).collect()
             })
@@ -3630,6 +3633,30 @@ mod tests {
         alice.key_refused(&mut sa, space).unwrap();
         assert_eq!((alice.settling_spaces(), alice.resyncing()), (vec![], vec![space]));
         assert!(alice.current(space).is_none());
+    }
+
+    /// A device was reading the key log of a space its account had just been added to when the server was restored: the
+    /// entry that names the account hadn't come yet, nor a handshake that lists the space. The log is read again from
+    /// the start too: the restored server may have other events at the seqs the device is past.
+    #[test]
+    fn a_restore_reads_a_log_again_that_doesnt_name_the_account_yet() {
+        let (mut sa, mut sb) = (store(), store());
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let bob = StoreKeyring::open(&mut sb, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(3);
+        let mut log = alice.create_events(space, 1).unwrap();
+        feed(&alice, &mut sa, space, &log, 0);
+        let lost = alice.device_event(1).unwrap();
+        feed(&bob, &mut sb, space, &[&log[..], &[lost]].concat(), 0);
+        assert!(bob.log(space).unwrap().member(&bob.account.identity_public()).is_none());
+
+        // The server lost the certificate, and has the entry that adds Bob in its place.
+        log.extend(alice.add_events(space, &bob.card().unwrap(), 2).unwrap());
+        assert_eq!(bob.restore(&mut sb).unwrap(), vec![space]);
+        catch_up(&bob, &mut sb, space, &log);
+        bob.caught_up(&mut sb, space).unwrap();
+        assert!(bob.log(space).unwrap().member(&bob.account.identity_public()).is_some());
+        assert!(bob.current(space).is_some() && !bob.resyncing().contains(&space));
     }
 
     #[test]
