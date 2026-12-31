@@ -307,6 +307,8 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         };
         e.call::<pb::OpenSealedReply>(Method::OpenSealed, &req)
     };
+    // When another event reached the log just before her add, she seals nothing until her own events are applied here.
+    eventually("alice has the key again", || has_key(&alice));
     let sealed = seal(&alice, b"r1", b"flat tyre");
     assert_eq!((sealed.epoch, sealed.sealed.len()), (0, 9 + 124));
     let opened = open(&bob, b"r1", &sealed.sealed).unwrap();
