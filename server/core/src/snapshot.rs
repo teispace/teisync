@@ -20,7 +20,7 @@ use teisync_client::{Incoming, SnapshotPos};
 use teisync_foundation::{CollectionId, ErrorKind, Hlc, RecordId, Seq, SpaceId, TenantId};
 use teisync_storage::{KvLatestRow, Limit, PAGE_BYTES, SpaceInfo, SpaceMode, StoredChange, SyncStore};
 
-use crate::{CoreError, PAGE_ROOM, ReadBy, ReadRoom, Server, Session, decode_body, kv_latest};
+use crate::{CoreError, PageIn, ROOM_PAGES, ReadBy, Server, Session, decode_body, kv_latest};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Tombstones read per page while looking for expired ones.
@@ -169,29 +169,35 @@ impl<S: SyncStore> Server<S> {
         self.pull_snapshot_in(session, space, upto, after, None).await
     }
 
-    /// [`Server::pull_snapshot`] in the `room` reserved for it ([`Server::pull_room`]). The page holds what other pages a
-    /// device pulls do, and up to [`PAGE_BYTES`] when there is room for that at once: `room` then becomes that room.
+    /// [`Server::pull_snapshot`] in the room reserved for it ([`Server::pull_room`]). The page holds what other pages a
+    /// device pulls do, or up to [`PageIn::snapshot`] when there is room for that at once: that becomes its room then.
     pub async fn pull_snapshot_in(
         &self,
         session: &Session,
         space: SpaceId,
         upto: Seq,
         after: SnapshotPos,
-        room: Option<&mut ReadRoom>,
+        page: Option<PageIn<'_>>,
     ) -> Result<Vec<Incoming>, CoreError> {
         let info = self.readable_log(session, space).await?;
-        let bytes = self.snapshot_bytes(session, room);
+        let bytes = self.snapshot_bytes(session, page);
         self.snapshot(session.tenant, &info, Some(upto), after, bytes).await
     }
 
-    /// The bytes the next page of a snapshot holds; `room` is what is held for it from now on.
-    pub(crate) fn snapshot_bytes(&self, session: &Session, room: Option<&mut ReadRoom>) -> u32 {
+    /// The bytes the next page of a snapshot holds; the room of `page` is what is held for it from now on.
+    pub(crate) fn snapshot_bytes(&self, session: &Session, page: Option<PageIn<'_>>) -> u32 {
         let by = ReadBy::Account(session.tenant, session.account);
-        if let Some(room) = room
-            && let Some(large) = self.reads.reserve_now(by, PAGE_ROOM).filter(|r| r.bytes() >= PAGE_ROOM)
-        {
-            *room = large;
-            return PAGE_BYTES;
+        if let Some(PageIn { room, snapshot }) = page.filter(|p| p.snapshot > self.config.pull_bytes) {
+            let bytes = snapshot.min(PAGE_BYTES);
+            let needs = ROOM_PAGES * u64::from(bytes);
+            // One that fits what is held already.
+            if needs <= room.bytes() {
+                return bytes;
+            }
+            if let Some(large) = self.reads.reserve_now(by, needs).filter(|r| r.bytes() >= needs) {
+                *room = large;
+                return bytes;
+            }
         }
         self.config.pull_bytes
     }

@@ -36,6 +36,7 @@ mod links;
 mod members;
 pub mod openapi;
 mod ops;
+mod pace;
 mod push;
 mod queue;
 mod reads;
@@ -87,13 +88,13 @@ pub use tls::{HANDSHAKE_TIMEOUT, MAX_HANDSHAKES, TlsFiles, TlsListener, server_c
 use reads::{RulePages, SentTo};
 use teisync_auth::Authenticator;
 use teisync_bus::{Bus, BusEvent, Delivery, Topic};
-use teisync_client::{About, Incoming, Outgoing, PushOutcome};
+use teisync_client::{About, Incoming, Outgoing, PushOutcome, SnapshotPos};
 use teisync_foundation::{
     AccountId, BucketId, BucketPos, Clock, DeviceId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceStatus, TenantId, Value,
 };
 use teisync_server_core::{
-    CatchUp, ConnBuckets, CoreError, GoOn, Greeting, KeyPosted, Limited, Pushed, Ranked, ReadBudget, ReadBy, ReadRoom,
-    ReadsFull, RuleAnswer, Server, Session, SpaceErased, WINDOW_ROOM, Who, WindowHeld, retry_after_ms,
+    CatchUp, ConnBuckets, CoreError, GoOn, Greeting, KeyPosted, Limited, PageIn, Pushed, Ranked, ReadBudget, ReadBy,
+    ReadRoom, ReadsFull, RuleAnswer, Server, Session, SpaceErased, WINDOW_ROOM, Who, WindowHeld, retry_after_ms,
 };
 use teisync_storage::{Member, MemberState, SyncStore};
 use teisync_telemetry::{metrics, next_id};
@@ -479,6 +480,8 @@ struct Conn {
     expires: Option<Instant>,
     /// Its windows that wait for room to be read.
     waits: Waits,
+    /// How large its snapshots' pages may be.
+    pace: pace::Pace,
 }
 
 /// What ends a connection while it reads.
@@ -535,10 +538,18 @@ impl Conn {
         for m in &msgs {
             self.note(m);
         }
+        let paged = pace::Pace::paged(&msgs);
         let mut frames = Vec::with_capacity(msgs.len());
+        let mut bytes = 0;
         for m in msgs {
             let Ok(frame) = self.codec.encode(m, self.epoch) else { continue };
+            if paged.is_some() {
+                bytes += prost::Message::encoded_len(&frame);
+            }
             frames.push(encode_frame(&frame));
+        }
+        if let Some(space) = paged {
+            self.pace.sent(space, bytes, frames.iter().map(Vec::len).sum());
         }
         if let Some(room) = &mut room {
             room.settle(frames.iter().map(Vec::len).sum());
@@ -945,6 +956,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
             stop: self.drain.watch(),
             expires: None,
             waits: Waits::default(),
+            pace: pace::Pace::default(),
         };
 
         // 1. Hello.
@@ -1308,7 +1320,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         Err(e) => return self.catch_up_failed(conn, &e).await,
                     }
                 }
-                match self.server.pull_in(session, space, after, Some(&mut room)).await {
+                let page = PageIn { room: &mut room, snapshot: conn.pace.page() };
+                match self.server.pull_in(session, space, after, Some(page)).await {
                     Ok(msgs) => (msgs, Some(room)),
                     // Left or deleted since the handshake listed it: the account's own topic says so next.
                     Err(e) if matches!(e.kind(), ErrorKind::Forbidden | ErrorKind::NotFound) => return true,
@@ -1887,6 +1900,12 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         start: Instant,
     ) -> bool {
         let about = msg.about();
+        if let Outgoing::PullSnapshot { space, after, .. } = &msg
+            && *after != SnapshotPos::START
+        {
+            conn.pace.asked(*space, self.bounds.slow_send);
+        }
+        let snapshot = conn.pace.page();
         let (mut room, mut over) = (None, None);
         let result = async {
             if let Some(bytes) = self.server.room_for(&msg) {
@@ -1898,7 +1917,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                     }
                 }
             }
-            self.server.handle_in(session, msg, room.as_mut()).await
+            self.server.handle_in(session, msg, room.as_mut().map(|room| PageIn { room, snapshot })).await
         }
         .await;
         metrics().request(op, result.is_ok(), start.elapsed());

@@ -17,8 +17,8 @@ use teisync_merge::Op;
 use teisync_proto::MAX_FRAME_BYTES;
 use teisync_schema::Schema;
 use teisync_server_core::{
-    Config, FetchedRecords, Have, PAGE_ROOM, ROLE_READER, ReadBy, Reader, RecordsQuery, SearchQuery, SeriesRange,
-    Server, Session,
+    Config, FetchedRecords, Have, PAGE_ROOM, PageIn, ROLE_READER, ReadBy, Reader, RecordsQuery, SearchQuery,
+    SeriesRange, Server, Session,
 };
 use teisync_storage::{Member, MemberState, NewSpace, PAGE_BYTES, RecordKey, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
@@ -557,7 +557,12 @@ async fn a_pull_behind_the_log_reads_no_more_than_it_reserves() {
         let (mut got, mut sizes) = (Vec::new(), Vec::new());
         loop {
             let mut room = reads.reserve(by(w.account), w.server.room_for(&ask).unwrap()).await.unwrap();
-            let page = w.server.handle_in(&session, ask, Some(&mut room)).await.unwrap().0;
+            let page = w
+                .server
+                .handle_in(&session, ask, Some(PageIn { room: &mut room, snapshot: PAGE_BYTES }))
+                .await
+                .unwrap()
+                .0;
             let [Incoming::Snapshot { upto, next, records, more, .. }] = &page[..] else { panic!("{page:?}") };
             let bytes: usize = records.iter().map(|r| postcard::to_stdvec(r).unwrap().len()).sum();
             assert!(3 * bytes as u64 <= room.bytes(), "{bytes} bytes read in {}", room.bytes());
@@ -582,7 +587,8 @@ async fn a_pull_behind_the_log_reads_no_more_than_it_reserves() {
     let held = reads.held();
     let small = Outgoing::Pull { space: w.space, after: Seq::ZERO };
     let mut room = reads.reserve(by(w.account), w.server.room_for(&small).unwrap()).await.unwrap();
-    let page = w.server.handle_in(&session, small, Some(&mut room)).await.unwrap().0;
+    let page =
+        w.server.handle_in(&session, small, Some(PageIn { room: &mut room, snapshot: PAGE_BYTES })).await.unwrap().0;
     let [Incoming::Snapshot { records, more: true, .. }] = &page[..] else { panic!("{page:?}") };
     assert_eq!((records.len(), reads.held()), (2, held + w.server.pull_room()));
     w.close();

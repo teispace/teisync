@@ -278,6 +278,16 @@ impl Default for Config {
     }
 }
 
+/// What a page a device pulls is read in.
+#[derive(Debug)]
+pub struct PageIn<'a> {
+    /// The room reserved for it ([`Server::room_for`]).
+    pub room: &'a mut ReadRoom,
+    /// The most bytes of records a snapshot's page may hold, when there is room for more than other pages have
+    /// ([`Config::pull_bytes`]): what the device's link takes in time.
+    pub snapshot: u32,
+}
+
 /// One authenticated connection.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Session {
@@ -741,21 +751,21 @@ impl<S: SyncStore> Server<S> {
         self.handle_in(session, msg, None).await
     }
 
-    /// [`Server::handle`] in the `room` reserved for it ([`Server::room_for`]), which becomes what the answer holds.
+    /// [`Server::handle`] in the room reserved for it ([`Server::room_for`]), which becomes what the answer holds.
     pub async fn handle_in(
         &self,
         session: &Session,
         msg: Outgoing,
-        room: Option<&mut ReadRoom>,
+        page: Option<PageIn<'_>>,
     ) -> Result<(Vec<Incoming>, Option<Pushed>), CoreError> {
         match msg {
             Outgoing::Push { space, changes, again } => {
                 let pushed = self.push_again(session, space, changes, again).await?;
                 Ok((vec![pushed.reply.clone()], Some(pushed)))
             }
-            Outgoing::Pull { space, after } => Ok((self.pull_in(session, space, after, room).await?, None)),
+            Outgoing::Pull { space, after } => Ok((self.pull_in(session, space, after, page).await?, None)),
             Outgoing::PullSnapshot { space, upto, after } => {
-                Ok((self.pull_snapshot_in(session, space, upto, after, room).await?, None))
+                Ok((self.pull_snapshot_in(session, space, upto, after, page).await?, None))
             }
             Outgoing::PullKeys { space, after } => Ok((self.pull_keys(session, space, after).await?, None)),
             Outgoing::Ping => Ok((vec![Incoming::Pong { server_ms: self.clock.now_ms() }], None)),
@@ -1164,13 +1174,13 @@ impl<S: SyncStore> Server<S> {
         self.pull_in(session, space, after, None).await
     }
 
-    /// [`Server::pull`] in the `room` reserved for it ([`Server::pull_room`]), which becomes what the page holds.
+    /// [`Server::pull`] in the room reserved for it ([`Server::pull_room`]), which becomes what the page holds.
     pub async fn pull_in(
         &self,
         session: &Session,
         space: SpaceId,
         after: Seq,
-        room: Option<&mut ReadRoom>,
+        page: Option<PageIn<'_>>,
     ) -> Result<Vec<Incoming>, CoreError> {
         let info = self.readable_log(session, space).await?;
         let mut limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
@@ -1178,7 +1188,7 @@ impl<S: SyncStore> Server<S> {
             let page = match self.store.changes_after(session.tenant, space, after, limit).await {
                 // Behind the floor: the space's records instead, then the log after them (§6.5).
                 Err(StoreError::Pruned { .. }) if self.keeps_records(&info) => {
-                    let bytes = self.snapshot_bytes(session, room);
+                    let bytes = self.snapshot_bytes(session, page);
                     return self.snapshot(session.tenant, &info, None, SnapshotPos::START, bytes).await;
                 }
                 r => r?,

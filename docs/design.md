@@ -1182,14 +1182,14 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   changes stamped before `history_days` (90), at most `max_changes_per_space` (10 000) per pass, and raises the
   floor (`first_seq_since` finds the cut from the floor up, so a pass reads only what it drops). A device that pulls
   from below the floor gets `SnapshotPage`s on the whole-space scope instead of `Changes`: one page a request
-  (`pull_rows` records and `pull_bytes` at most, or 8 MiB while there is room for that (§8.4), empty collections
-  skipped, tombstones included), each naming the snapshot's seq and the next position, which the device sends back in
-  `Fetch.page_token` (`'S'`, seq, position) for the next. The device takes each page as its confirmed base with its
-  outbox on top, so offline writes stay and are pushed again; a page that doesn't follow on is refused and the snapshot
-  starts over, unless it is of a run that a later one took the place of, which goes on. Changes that arrive meanwhile
-  start no other run. After the last page it drops the records no page named (Trash the server emptied) unless its
-  outbox still changes them, sets its applied seq to the snapshot's and pulls the log after it. A brand-new device
-  bootstraps the same way, and so does a device whose schema lifted a
+  (`pull_rows` records and `pull_bytes` at most, or up to 8 MiB once the connection has shown to take them in time,
+  while there is room for that (§8.4), empty collections skipped, tombstones included), each naming the snapshot's seq
+  and the next position, which the device sends back in `Fetch.page_token` (`'S'`, seq, position) for the next. The
+  device takes each page as its confirmed base with its outbox on top, so offline writes stay and are pushed again; a
+  page that doesn't follow on is refused and the snapshot starts over, unless it is of a run that a later one took the
+  place of, which goes on. Changes that arrive meanwhile start no other run. After the last page it drops the records no
+  page named (Trash the server emptied) unless its outbox still changes them, sets its applied seq to the snapshot's and
+  pulls the log after it. A brand-new device bootstraps the same way, and so does a device whose schema lifted a
   visibility restriction (§6.3.2), which asks for the snapshot itself. kv collections with `log = "latest"` (§5)
   take their turn in collection order as the change each key keeps (`SnapshotPage.kv_changes`, field 11, by key
   digest; a prune leaves those changes below the floor, §8.2), plain in readable and server spaces and sealed in
@@ -2523,7 +2523,7 @@ buffers.
 | Bus fan-out per topic and node (memory and Valkey) | 1024 events | A subscriber that far behind gets `Lagged` and pokes its device, which pulls from storage; the publisher never waits | `[bus] capacity` |
 | A connection's bus and window forwarders | as the outbound queue (frames) | The forwarder waits, so the bus channel above lags instead | `[connection] send_queue_frames` |
 | Changes per push (server) | 1000 | The first 1000 are judged in one transaction; the rest are answered `rejected { kind: quota, retryable }` and the device sends them again after its pause | `[sync] max_push_changes` |
-| A pull page (changes, key events, and a snapshot's records) | 500 rows and 1 MiB; a snapshot's 8 MiB while the memory for reads has room for it at once | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
+| A pull page (changes, key events, and a snapshot's records) | 500 rows and 1 MiB; a snapshot's up to 8 MiB: what the device's link takes in a quarter of `slow_send_secs`, as the page before it showed, while the memory for reads has room for it at once | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
 | A page of stored rows a read of the HTTP API returns (records, feed events, search hits) | 8 MiB of bodies, and at least one row | A short page; the caller asks for the rest (a search names only its best hits) | fixed |
 | A page or a window sent to a device | 16 MiB as a frame before compression, the most a device takes | A page of several rows (changes, a snapshot, a bucket) is cut where the frame is full, and the rest follows; a window is refused with `StreamError { kind: too_large }`, and a smaller one published later arrives on its own. Records the device already holds don't count | fixed |
 | Memory for reads, per node | 512 MiB: three quarters for accounts, one for the admin API and exports; 64 MiB per account | A read waits its turn up to 10 s and is then refused, for 5 to 15 s: `Error { kind: quota, retry_after_ms }` over sync, `429` (the account's share) or `503` (the node's) with `Retry-After` over HTTP (`teisync_read_refused_total{scope}`) | `[limits] read_memory_bytes`, `account_read_memory_bytes`, `read_wait_ms` |
@@ -2553,7 +2553,8 @@ given up. So what a node holds for answers follows neither how many are asked fo
 - An eighth of the accounts' part (48 MiB) is only for the pages a sync connection pulls (changes, key events, a
   snapshot's records: 3 MiB each), which have a line of their own: a device catches up while windows and pages of the
   HTTP API fill the rest. While one of those waits, pulls keep to that eighth. A page of a snapshot trades its 3 MiB for
-  24 MiB, and holds up to 8 MiB of records instead of 1 MiB, when nobody waits and those are free at once.
+  24 MiB, and holds up to 8 MiB of records instead of 1 MiB, when the device's link is known to take that in time,
+  nobody waits and those are free at once.
 - An answer over HTTP has 60 s to go out for each started 8 MiB, after which its connection closes and its room goes
   back. The SDK gives up on a request after 60 s in all, so no app that uses it loses an answer to this. A download of
   a file or an export takes as long as it takes.

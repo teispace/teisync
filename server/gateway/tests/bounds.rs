@@ -1231,25 +1231,97 @@ async fn a_bucket_waits_for_memory_and_comes() {
     assert_eq!(held(&f).await, 0);
 }
 
-/// A device behind the log gets the records of a space of a few MiB in one page, at its handshake and when it asks.
+/// A device behind the log gets the records of a space of a few MiB in two pages, the second as large as its link has shown
+/// to take; and in one when it starts over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_small_spaces_snapshot_is_one_page() {
+async fn a_small_spaces_snapshot_is_two_pages() {
     let f = fixture_of("notes", Bounds::default(), teisync_server_core::Config::default()).await;
-    notes(&f, 1..6, 700 << 10).await;
+    for _ in 0..5 {
+        let fields = vec![(FieldTag(1), noise(700 << 10).into())];
+        let create = Op::Create { coll: CollectionId(1), rec: RecordId::new_v7(1), fields };
+        f.gw.server.write_as_server(f.tenant, f.space, vec![create]).await.unwrap();
+    }
     let head = f.gw.server.store().space_head(f.tenant, f.space).await.unwrap().seq;
     f.gw.server.store().prune(f.tenant, f.space, Seq(head.0 + 1)).await.unwrap();
     let (mut ws, mut codec) = raw(&f).await;
-    for _ in 0..2 {
-        let (upto, records) = loop {
-            if let Incoming::Snapshot { upto, records, more, .. } = next(&mut ws, &mut codec).await.unwrap() {
-                assert!(!more);
-                break (upto, records);
+    for size in [1, 4, 5] {
+        let (upto, next, records, more) = loop {
+            if let Incoming::Snapshot { upto, next, records, more, .. } = next(&mut ws, &mut codec).await.unwrap() {
+                break (upto, next, records, more);
             }
         };
-        assert_eq!(records.len(), 5);
-        let ask = Outgoing::PullSnapshot { space: f.space, upto, after: SnapshotPos::START };
-        send(&mut ws, &mut codec, ask).await;
+        assert_eq!((records.len(), more), (size, size == 1));
+        let after = if more { next } else { SnapshotPos::START };
+        send(&mut ws, &mut codec, Outgoing::PullSnapshot { space: f.space, upto, after }).await;
     }
+}
+
+/// A link of `rate` bytes a second between a device and the server at `url`, which counts the connections made; its own
+/// URL.
+async fn link(url: &str, rate: u32) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    const PIECE: u32 = 16 << 10;
+    let server: std::net::SocketAddr = url.trim_start_matches("ws://").split('/').next().unwrap().parse().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mine = format!("ws://{}/v1/sync", listener.local_addr().unwrap());
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let made = count.clone();
+    tokio::spawn(async move {
+        while let Ok((device, _)) = listener.accept().await {
+            made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tokio::spawn(async move {
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.set_recv_buffer_size(PIECE).unwrap();
+                let (mut from_server, mut to_server) = socket.connect(server).await.unwrap().into_split();
+                let (mut from_device, mut to_device) = device.into_split();
+                let up = tokio::io::copy(&mut from_device, &mut to_server);
+                let down = async {
+                    let mut piece = vec![0; PIECE as usize];
+                    loop {
+                        let n = from_server.read(&mut piece).await.unwrap_or(0);
+                        if n == 0 || to_device.write_all(&piece[..n]).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs(1).mul_f64(n as f64 / f64::from(rate))).await;
+                    }
+                };
+                tokio::select! {
+                    _ = up => {}
+                    () = down => {}
+                }
+            });
+        }
+    });
+    (mine, count)
+}
+
+/// How long a new device takes to have a space of `notes` notes of 500 KiB whose log is gone, over a link of `rate` bytes a
+/// second, and how many connections it needs.
+async fn bootstrap_over(rate: u32, notes: u64, slow_send: Duration) -> (Duration, usize) {
+    let f = fixture(Bounds { slow_send, ..Bounds::default() }).await;
+    for _ in 0..notes {
+        let fields = vec![(FieldTag(1), noise(500 << 10).into())];
+        let create = Op::Create { coll: CollectionId(1), rec: RecordId::new_v7(1), fields };
+        f.gw.server.write_as_server(f.tenant, f.space, vec![create]).await.unwrap();
+    }
+    f.gw.server.store().prune(f.tenant, f.space, Seq(notes + 1)).await.unwrap();
+    let (url, made) = link(&f.url, rate).await;
+    let c = Client::open(Config::new(f.schema.clone()).token(f.token.clone()), WsTransport::new(&url)).unwrap();
+    let start = tokio::time::Instant::now();
+    c.start();
+    while c.read(|r| r.list(f.space, "note", false)).unwrap().len() as u64 != notes {
+        assert!(start.elapsed() < Duration::from_secs(120), "it never has the space whole");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    (start.elapsed(), made.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A space's snapshot comes in pages a slow link takes in time, and in large ones over a fast one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshots_pages_fit_the_devices_link() {
+    // 8 MiB, half of that compressed, in 4 s, of which each message may take 2.
+    let (took, connections) = bootstrap_over(1 << 20, 16, Duration::from_secs(2)).await;
+    assert_eq!(connections, 1, "after {took:?}");
 }
 
 /// A subscription that ends while a read of it waits to be tried again (its space was left) takes that read with it: the
