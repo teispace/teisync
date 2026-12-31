@@ -16,7 +16,7 @@ use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::unknown::Place;
 use crate::write::Writer;
-use crate::{Contents, Opened, StoreError, StoreKey, cipher, engine, local, recent, series};
+use crate::{Contents, Opened, StoreError, StoreKey, asof, cipher, engine, local, recent, series};
 
 type Listener = Box<dyn Fn(&ChangeTags) + Send>;
 
@@ -468,6 +468,9 @@ impl Store {
         let mut tags = ChangeTags::default();
         let any = changes.len() > 0;
         let hears = recent::hears(&tx, &self.schema)?;
+        let again = crate::restore::any_queued(&tx, space)?;
+        // Ops whose records are rebuilt once at the end: each rebuild reads the whole queue.
+        let mut redo = Vec::new();
         for (seq, contents, months) in changes {
             let cs = contents.change();
             // The server already checked drift; a far-ahead stamp just doesn't move our clock.
@@ -479,13 +482,20 @@ impl Store {
                 None => Vec::new(),
             };
             for (coll, id, whole) in missing {
-                apply_missing(&tx, &self.schema, space, seq, cs, (coll, id, whole), &mut tags)?;
+                let missing = Missing { coll, id, whole, counted: Counted::default() };
+                apply_missing(&tx, &self.schema, space, seq, cs, missing, &mut tags)?;
             }
             // Members' devices judge writes in a private space, by which change created each record.
             let creates = recent::creates(&tx, space, &cs.ops)?;
-            tags.merge(apply_one(&tx, &self.schema, space, seq, cs, advance, wall)?);
+            if advance && again {
+                crate::restore::another_there(&tx, space, seq, cs.change_id, &mut redo)?;
+            }
+            tags.merge(apply_one(&tx, &self.schema, space, seq, cs, (advance, wall), &mut redo)?);
             recent::created(&tx, space, &creates, &contents)?;
             tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
+        }
+        if !redo.is_empty() {
+            tags.merge(rebuild(&tx, &self.schema, space, &redo)?);
         }
         if advance && any {
             // Read from the log after a restore: no snapshot replaces what it applied (design §6.5).
@@ -518,7 +528,7 @@ impl Store {
             return self.ack(change, seq);
         }
         let tx = self.conn.transaction()?;
-        let tags = crate::restore::repush_held(&tx, &self.schema, change)?;
+        let tags = crate::restore::repush_held(&tx, &self.schema, change, seq)?;
         tx.commit()?;
         self.notify(&tags);
         Ok(())
@@ -618,7 +628,9 @@ impl Store {
         let cut = crate::rules::Cut::before(&tx, &self.schema, space, seq, &cs.ops)?;
         let all: Vec<&Op> = cs.ops.iter().collect();
         for (idx, op) in cs.ops.iter().enumerate() {
-            if recent::skip(&tx, &self.schema, space, op, (seq, stamp), &mut tags)? {
+            if recent::skip(&tx, &self.schema, space, op, (seq, stamp), &mut tags)?
+                || asof::holds(&tx, &self.schema, space, op, seq)?
+            {
                 continue;
             }
             before.note(&tx, &self.schema, space, op)?;
@@ -787,7 +799,7 @@ pub(crate) fn set_meta(conn: &Connection, k: &str, v: &[u8]) -> Result<(), Store
     Ok(())
 }
 
-fn outbox_get(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet)>, StoreError> {
+pub(crate) fn outbox_get(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet)>, StoreError> {
     let body: Option<Vec<u8>> =
         conn.row("SELECT body FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0)).optional()?;
     body.map(|b| dec::<ChangeSet>(&b).map(|cs| (cs.space_id, cs))).transpose()
@@ -856,13 +868,16 @@ pub(crate) fn mark_applied(
     conn.exec(
         // Applied once more (a change going again after a server restore, at its new seq, perhaps with ops the server
         // re-ran): the row takes the new seq, and stays if either time had a counter.
-        "INSERT INTO _ts_applied (change_id, space, seq, again) VALUES (?1, ?2, ?3, ?4) \
-         ON CONFLICT (change_id) DO UPDATE SET seq = max(seq, excluded.seq), \
-         again = min(coalesce(again, 0), excluded.again)",
-        params![change.as_bytes(), space.as_bytes(), seq.0 as i64, i64::from(again)],
+        "INSERT INTO _ts_applied (change_id, space, seq, again, log) VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT (change_id) DO UPDATE SET \
+         seq = CASE WHEN log < excluded.log THEN excluded.seq ELSE max(seq, excluded.seq) END, \
+         again = min(coalesce(again, 0), excluded.again), log = excluded.log",
+        params![change.as_bytes(), space.as_bytes(), seq.0 as i64, i64::from(again), asof::log(conn)?],
     )?;
     if advance {
         advance_seq(conn, space, seq)?;
+    } else {
+        asof::note_reached(conn, space, seq)?;
     }
     Ok(())
 }
@@ -876,31 +891,38 @@ pub(crate) fn advance_seq(conn: &Connection, space: SpaceId, seq: Seq) -> Result
     Ok(())
 }
 
+/// Applies the change the log has at `seq`. The caller rebuilds the records of the ops it adds to `redo`.
 pub(crate) fn apply_one(
     conn: &Connection,
     schema: &Schema,
     space: SpaceId,
     seq: Seq,
     cs: &ChangeSet,
-    advance: bool,
-    now_ms: u64,
+    (advance, now_ms): (bool, u64),
+    redo: &mut Vec<Op>,
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
-    let seen: bool = conn
-        .row("SELECT 1 FROM _ts_applied WHERE change_id = ?1", [cs.change_id.as_bytes()], |_| Ok(true))
-        .optional()?
-        .unwrap_or(false);
-    if seen {
+    let met: Option<i64> = conn
+        .row("SELECT log FROM _ts_applied WHERE change_id = ?1", [cs.change_id.as_bytes()], |r| r.get(0))
+        .optional()?;
+    if let Some(met) = met {
         for op in &cs.ops {
             recent::seen_again(conn, schema, space, op, seq)?;
         }
+        // Met again (a log read again after a server restore): its row stays until the log is past its new seq.
+        let log = asof::log(conn)?;
+        conn.exec(
+            "UPDATE _ts_applied SET seq = CASE WHEN log < ?3 THEN ?2 ELSE max(seq, ?2) END, log = ?3 \
+             WHERE change_id = ?1",
+            params![cs.change_id.as_bytes(), seq.0 as i64, log],
+        )?;
+        asof::note_reached(conn, space, seq)?;
+        if met < log {
+            crate::unknown::met_again(conn, cs.change_id, seq)?;
+        }
+        tags.merge(asof::apply_lacking(conn, schema, space, seq, cs, met, now_ms)?);
         // Its `first_wins` claims rank by the seq the log gives it now (design §4.2).
         tags.merge(crate::claims::resequence(conn, schema, space, cs, seq, now_ms)?);
-        // Met again at a higher seq (a log read again after a server restore): its row stays until the log is past it.
-        conn.exec(
-            "UPDATE _ts_applied SET seq = max(seq, ?2) WHERE change_id = ?1",
-            params![cs.change_id.as_bytes(), seq.0 as i64],
-        )?;
         if advance {
             advance_seq(conn, space, seq)?;
         }
@@ -914,13 +936,19 @@ pub(crate) fn apply_one(
         Some(m) => Some(m),
         None => crate::restore::queued(conn, cs.change_id)?,
     };
-    // This device wrote it: its history entry, written with it, is redone (also for one going again).
-    let ours = mine.is_some();
+    // This device wrote it: its history entry, written with it, is redone (also for one going again). One the app
+    // discarded, or whose space was left, after it went up is only a kept turn here: it comes like another device's.
+    let ours = mine.as_ref().is_some_and(|(_, m)| !is_discarded(m));
+    // Records it didn't count on top of: it counts there now, or is in their state.
+    let left_out = if ours { asof::maybe_holding(conn, space, cs.change_id, &cs.ops)? } else { asof::Records::new() };
     let own = conn.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [cs.change_id.as_bytes()])? > 0;
     tags.outbox |= own;
     if let Some((_, sent)) = &mine {
         // What was pushed, kept to push again after a server restore (the stream's copy can lack hidden ops).
         crate::restore::keep_acked(conn, space, sent, now_ms)?;
+        if is_discarded(sent) {
+            crate::left::synced_after_all(conn, cs.change_id, space)?;
+        }
     }
     let hidden: Vec<Op> = mine
         .map(|(_, m)| m.ops.into_iter().filter(|op| op.record().is_some() && schema.restricted(op.collection())))
@@ -949,14 +977,23 @@ pub(crate) fn apply_one(
     let claims = crate::claims::Watch::before(conn, schema, space, cs.ops.iter().chain(&hidden))?;
     let all: Vec<&Op> = cs.ops.iter().chain(&hidden).collect();
     let cut = if ours { Some(crate::rules::Cut::before(conn, schema, space, seq, all.iter().copied())?) } else { None };
+    // Records whose state the server sent with this change in it: ahead of the log here.
+    let mut ahead = asof::Records::new();
     for (idx, op) in all.iter().copied().enumerate() {
         // A record this device let go of for its age: the server holds the change, and a fetch brings it back.
         if recent::skip(conn, schema, space, op, (seq, stamp), &mut tags)? {
             continue;
         }
+        if let Some(rec) = asof::record_of(op)
+            && (ahead.contains(&rec) || asof::holds(conn, schema, space, op, seq)?)
+        {
+            ahead.insert(rec);
+            continue;
+        }
         before.note(conn, schema, space, op)?;
         apply_base(conn, schema, space, op, (seq, stamp), (cs.change_id, Place::In(&all, idx)), &mut base)?;
-        if !own {
+        // Our own shows already.
+        if !ours {
             apply_visible(conn, schema, space, op, (Some(seq), stamp), cs.change_id, &mut tags, &mut visible)?;
         }
     }
@@ -965,6 +1002,7 @@ pub(crate) fn apply_one(
     // as pending there), and a claim it lost is noted.
     let recs = claims.records();
     claims.after(conn, space, cs, (ours, false), now_ms, &mut tags)?;
+    let recs: asof::Records = recs.into_iter().chain(ahead).chain(left_out).collect();
     if own && !recs.is_empty() {
         tags.merge(rebuild_records(conn, schema, space, &pending_of(conn, space)?, recs)?);
     }
@@ -973,23 +1011,38 @@ pub(crate) fn apply_one(
     }
     let again = crate::applied::again(schema, cs.ops.iter().chain(&hidden));
     mark_applied(conn, space, cs.change_id, seq, advance, again)?;
+    if ours && !own {
+        // It goes again after a server restore, still queued, but no longer on top of the confirmed state.
+        redo.extend(all.into_iter().cloned());
+    }
     Ok(tags)
 }
 
-/// Applies to record `id` of `coll`, held here, its ops of `cs`: a change this device applied before a server restore,
-/// which the record came back without ([`recent::note`]). Only the chunks of its series unless `whole`. The other
-/// records the change touches have it.
-fn apply_missing(
+/// A record here that a change is to apply to again.
+pub(crate) struct Missing {
+    pub(crate) coll: CollectionId,
+    pub(crate) id: RecordId,
+    /// Its ops too, not only the chunks of its series.
+    pub(crate) whole: bool,
+    /// What of the change the record's counters may hold already.
+    pub(crate) counted: Counted,
+}
+
+/// Applies to a record held here its ops of `cs`: a change this device applied before a server restore,
+/// which the record came back without ([`recent::note`], [`asof::apply_lacking`]). The other records the change touches
+/// have it.
+pub(crate) fn apply_missing(
     conn: &Connection,
     schema: &Schema,
     space: SpaceId,
     seq: Seq,
     cs: &ChangeSet,
-    (coll, id, whole): (CollectionId, RecordId, bool),
+    missing: Missing,
     tags: &mut ChangeTags,
 ) -> Result<(), StoreError> {
     let stamp = Stamp::new(cs.hlc, cs.device_id);
-    let mut counted = CountedIn::new();
+    let Missing { coll, id, whole, counted } = missing;
+    let mut counted = CountedIn::from([((coll, id), counted)]);
     let all: Vec<&Op> = cs.ops.iter().collect();
     for (idx, op) in all.iter().copied().enumerate() {
         if recent::target(schema, op) != Some((coll, id)) || !(whole || op.series_chunk().is_some()) {
@@ -1269,6 +1322,7 @@ pub(crate) fn rebuild_records(
     recs: impl IntoIterator<Item = (CollectionId, RecordId)>,
 ) -> Result<ChangeTags, StoreError> {
     let mut tags = ChangeTags::default();
+    let (mut queued, mut places) = (asof::Queued::default(), asof::Places::default());
     for (coll, id) in recs {
         let base = load_base(conn, space, coll, id)?;
         // An evicted record shows again only once the server sends it whole (a fetch, a snapshot, a window, a
@@ -1281,8 +1335,11 @@ pub(crate) fn rebuild_records(
         }
         let mut rec = base.unwrap_or_else(|| Record::new(coll, id));
         let (kind_of, policy) = kinds(schema, coll);
-        for cs in pending {
-            rec.apply_change(cs, &kind_of, policy);
+        let state = rec.clone();
+        for cs in queued.of(conn, space, (coll, id))?.iter().chain(pending) {
+            if cs.ops.iter().any(|op| op.collection() == coll && op.record() == Some(id)) {
+                rec.apply_change_again(cs, &kind_of, policy, places.counted(conn, space, &state, cs.change_id)?);
+            }
         }
         local::overlay_local_fields(conn, space, &mut rec)?;
         flush_visible(conn, schema, space, &rec)?;

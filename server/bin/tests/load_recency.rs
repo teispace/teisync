@@ -495,14 +495,7 @@ async fn after_a_restore_an_old_ride_its_writer_may_only_create_still_comes_back
 
     // The backup held everything; only the server's epoch is new.
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
-        .arg("new-epoch")
-        .arg(server.dir.join("teisync.toml"))
-        .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
-        .env("RUST_LOG", "warn")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    new_epoch(&server);
     server.restart(&options).await;
     let (ana, bo) = (
         reopen(&server, &schema, &names[0], &accounts[0]).await,
@@ -731,4 +724,82 @@ async fn an_app_update_that_drops_load_brings_a_private_spaces_old_rides_back() 
     eventually("the old ride is back", || field(&bo, space, old, "title").is_some()).await;
     assert_eq!(field(&bo, space, old, "title"), Some("lakeside".into()));
     assert_eq!((field(&bo, space, old, "likes"), points(&bo, space, old)), (Some(Value::I64(2)), 20));
+}
+
+/// The server's database, copied from `from` to `to` in its directory (the server is down).
+fn copy_db(server: &common::Running, from: &str, to: &str) {
+    for suffix in ["", "-wal", "-shm"] {
+        let path = |name: &str| server.dir.join(format!("{name}{suffix}"));
+        let _ = std::fs::remove_file(path(to));
+        if path(from).exists() {
+            std::fs::copy(path(from), path(to)).unwrap();
+        }
+    }
+}
+
+/// Gives the server's own SQLite file a new epoch, as after a restore (the server is down). Not the shared database
+/// `TEISYNC_DATABASE_URL` names in some CI jobs: these tests' servers stay off it, and would keep their old epoch.
+fn new_epoch(server: &common::Running) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
+        .arg("new-epoch")
+        .arg(server.dir.join("teisync.toml"))
+        .env_remove("TEISYNC_DATABASE_URL")
+        .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
+        .env("RUST_LOG", "warn")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Bo opens an old ride of a readable space right after the server was restored to before Ana's last edit of it, which
+/// Bo's device had seen: it comes back without the edit. Ana's device pushes the edit again, and Bo's takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ride_opened_after_a_restore_takes_the_edit_it_lost_when_it_goes_again() {
+    let options = common::Options { sqlite: true, ..common::Options::default() };
+    let mut server = common::start_with(SCHEMA, &options).await;
+    let names = ["ana", "bo"].map(common::subject);
+    let keys = [(); 2].map(|()| Arc::new(teisync::keys::AccountKeys::generate().unwrap()));
+    let body = serde_json::json!({ "tenant": common::TENANT, "kind": "rides", "mode": "readable",
+        "members": names.iter().map(|n| serde_json::json!({ "subject": n, "role": 2 })).collect::<Vec<_>>() });
+    let (status, out) = common::http(&server.addr, "POST", "/v1/admin/spaces", common::ADMIN, &body.to_string()).await;
+    assert_eq!(status, 201, "{out}");
+    let space: SpaceId =
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["id"].as_str().unwrap().parse().unwrap();
+    let synced = |c: &Client| c.read(teisync::Store::push_spaces).unwrap().is_empty();
+
+    let ana = reopen(&server, SCHEMA, &names[0], &keys[0]).await;
+    let bo = reopen(&server, SCHEMA, &names[1], &keys[1]).await;
+    let old = old_ride(&ana, &bo, space).await;
+    drop((ana, bo));
+    assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+    copy_db(&server, "data.db", "backup.db");
+
+    // After the backup: Ana edits the old ride, and Bo's device reads the edit without holding the ride.
+    server.restart(&options).await;
+    let ana = reopen(&server, SCHEMA, &names[0], &keys[0]).await;
+    let bo = reopen(&server, SCHEMA, &names[1], &keys[1]).await;
+    ana.write(space, |w| {
+        w.set("ride", old, "title", "lakeside, edited")?;
+        w.add("ride", old, "likes", 1)
+    })
+    .unwrap();
+    eventually("the edit uploads", || synced(&ana)).await;
+    let head = ana.read(|s| s.applied_seq(space)).unwrap();
+    eventually("bo's device reads the edit", || bo.read(|s| s.applied_seq(space)).unwrap() >= head).await;
+    assert!(bo.read(|s| s.is_evicted(space, "ride", old)).unwrap());
+    drop((ana, bo));
+
+    // The restore, with Ana's device away.
+    assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+    copy_db(&server, "backup.db", "data.db");
+    new_epoch(&server);
+    server.restart(&options).await;
+    let bo = reopen(&server, SCHEMA, &names[1], &keys[1]).await;
+    let row = bo.open_record(space, "ride", old).await.unwrap().unwrap();
+    assert_eq!((row.get("title"), row.get("likes")), (Value::from("lakeside"), Value::Null), "the server lost it");
+
+    let ana = reopen(&server, SCHEMA, &names[0], &keys[0]).await;
+    eventually("the edit goes again", || synced(&ana)).await;
+    eventually("bo's ride takes it", || field(&bo, space, old, "title") == Some(Value::from("lakeside, edited"))).await;
+    assert_eq!(field(&bo, space, old, "likes"), Some(Value::I64(1)));
 }

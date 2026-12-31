@@ -3,12 +3,12 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use teisync_foundation::{
-    AccountId, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, Points, RecordId, Seq, SpaceGrant,
-    SpaceId, SpaceMode, SpaceStatus, Stamp, Value,
+    AccountId, BucketId, BucketPos, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, Points,
+    RecordId, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus, Stamp, Value,
 };
 use teisync_merge::{ChangeSet, DeletePolicy, MergeKind, Op, Record, SeriesChunk};
 use teisync_schema::Schema;
@@ -388,7 +388,7 @@ fn trash_whole_records_and_a_new_by_field_keep_the_markers_true() {
     // A bootstrap snapshot that sends `b` whole (a pending write keeps it from going back to evicted) makes it an
     // ordinary record: later changes apply.
     s.write(space, |w| w.set("ride", b, "title", "mine")).unwrap();
-    s.apply_snapshot(space, Seq(9), true, b"", b"", &[server.records[&b].clone()], false).unwrap();
+    s.apply_snapshot(space, Seq(4), true, b"", b"", &[server.records[&b].clone()], false).unwrap();
     assert!(!s.is_evicted(space, "ride", b).unwrap());
     let like = server.change(space, start, vec![Op::Add { coll: RIDE, rec: b, tag: FieldTag(3), delta: 1 }]);
     s.apply_remote(space, &[like]).unwrap();
@@ -522,6 +522,1029 @@ fn a_snapshot_forgets_evicted_records_the_server_no_longer_has() {
     let records = vec![server.records[&kept].clone()];
     s.apply_snapshot(space, Seq(1), true, b"", b"", &records, false).unwrap();
     assert_eq!(s.evicted(space, "ride", 0).unwrap(), vec![(kept, start as i64)]);
+}
+
+/// Record `id` as a readable space's server holds it once it took `log`.
+fn state(log: &[(Seq, ChangeSet)], id: RecordId) -> Record {
+    let kinds = |t: FieldTag| (t == FieldTag(3)).then_some(MergeKind::Counter);
+    let mut r = Record::new(RIDE, id);
+    for (seq, cs) in log {
+        r.apply_sequenced(cs, *seq, &kinds, DeletePolicy::DeleteWins);
+    }
+    r
+}
+
+/// `changes` at the seqs a restored server gives them: from `first` on.
+fn again_from(first: u64, changes: &[(Seq, ChangeSet)]) -> Vec<(Seq, ChangeSet)> {
+    changes.iter().zip(first..).map(|((_, cs), n)| (Seq(n), cs.clone())).collect()
+}
+
+fn add_like(id: RecordId) -> Op {
+    Op::Add { coll: RIDE, rec: id, tag: FieldTag(3), delta: 1 }
+}
+
+fn write_title(id: RecordId, title: &str) -> Op {
+    Op::Set { coll: RIDE, rec: id, tag: FieldTag(1), value: Value::from(title) }
+}
+
+fn liked(s: &Store, space: SpaceId, id: RecordId) -> i64 {
+    match s.get(space, "ride", id).unwrap().unwrap().get("likes") {
+        Value::I64(n) => n,
+        Value::Null => 0,
+        v => panic!("{v:?}"),
+    }
+}
+
+/// How many likes the tests give a ride: a counter remembers the ids of its latest 64 changes only.
+const MANY: usize = 200;
+
+/// A readable space's server is restored and loses a change; the ride is opened, so it comes back without it; its
+/// author pushes it again. It applies to that ride, and not again to the others it touches, which kept it.
+#[test]
+fn a_readable_record_takes_the_change_a_restore_lost_when_it_goes_again() {
+    let start = 1_600_000_000_000;
+    let (id, other) = (RecordId::new_v7(start), RecordId::new_v7(start + 1));
+    for (read_first, left_again) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("log read first: {read_first}, left again: {left_again}");
+        let (mut s, wall, space) = open(start);
+        s.note_backend_epoch([1; 16]).unwrap();
+        let mut server = Server::default();
+        let mut kept =
+            vec![server.change(space, start, vec![ride(id, "ride", start), ride(other, "other", start + 60 * DAY)])];
+        for _ in 0..MANY {
+            kept.push(server.change(space, start + 1, vec![add_like(id), add_like(other)]));
+        }
+        let ops = vec![add_like(id), add_like(other), write_title(id, "edited"), chunk(id, start, 5)];
+        let mut lost = vec![server.change(space, start + 2, ops)];
+        for _ in 0..MANY {
+            lost.push(server.change(space, start + 3, vec![add_like(id), add_like(other)]));
+        }
+        s.apply_remote(space, &kept).unwrap();
+        s.apply_remote(space, &lost).unwrap();
+        let end = kept.len() as u64;
+        wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        assert!(s.is_evicted(space, "ride", id).unwrap() && !s.is_evicted(space, "ride", other).unwrap());
+
+        assert!(s.note_backend_epoch([2; 16]).unwrap());
+        if read_first {
+            s.apply_remote(space, &kept).unwrap();
+        }
+        s.fetched(space, Seq(end), &[state(&kept, id)], &[], &[], true).unwrap();
+        assert_eq!((title(&s, space, id), liked(&s, space, id)), (Some("ride".into()), MANY as i64), "{case}");
+        if !read_first {
+            s.apply_remote(space, &kept).unwrap();
+        }
+        if left_again {
+            wall.0.store(start + 110 * DAY, Ordering::Relaxed);
+            s.evict_old().unwrap();
+            assert!(s.is_evicted(space, "ride", id).unwrap());
+        }
+        let back = again_from(end + 1, &lost);
+        s.apply_remote(space, &back).unwrap();
+        if left_again {
+            let all: Vec<_> = kept.iter().chain(&back).cloned().collect();
+            s.fetched(space, Seq(end + back.len() as u64), &[state(&all, id)], &[], &[chunk(id, start, 5)], true)
+                .unwrap();
+        }
+        // The same log once more changes nothing.
+        s.apply_remote(space, &back).unwrap();
+        assert_eq!((title(&s, space, id), points(&s, space, id)), (Some("edited".into()), 5), "{case}");
+        let all = 2 * MANY as i64 + 1;
+        assert_eq!((liked(&s, space, id), liked(&s, space, other)), (all, all), "{case}");
+    }
+}
+
+/// The same for this device's own changes, which it pushes again itself: they show on top of the record until the
+/// server takes them, whichever of its answer and the log says so first.
+#[test]
+fn an_own_change_a_restore_lost_stays_on_a_readable_record_that_came_back_without_it() {
+    let start = 1_600_000_000_000;
+    let id = RecordId::new_v7(start);
+    for by_log in [false, true] {
+        let (mut s, wall, space) = open(start);
+        s.note_backend_epoch([1; 16]).unwrap();
+        let mut server = Server::default();
+        let mut kept = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+        kept.extend((0..MANY).map(|_| server.change(space, start, vec![add_like(id)])));
+        s.apply_remote(space, &kept).unwrap();
+        let end = kept.len() as u64;
+        wall.0.store(start + 95 * DAY, Ordering::Relaxed);
+        let mut own = Vec::new();
+        for n in 1..=3 {
+            s.write(space, |w| {
+                w.set("ride", id, "title", format!("mine {n}"))?;
+                w.add("ride", id, "likes", 1)
+            })
+            .unwrap();
+            let cs = s.pending(space, 1).unwrap().remove(0);
+            s.ack(cs.change_id, Seq(end + n)).unwrap();
+            own.push((Seq(end + n), cs));
+        }
+        s.evict_old().unwrap();
+        assert!(s.is_evicted(space, "ride", id).unwrap());
+
+        s.note_backend_epoch([2; 16]).unwrap();
+        s.fetched(space, Seq(end), &[state(&kept, id)], &[], &[], true).unwrap();
+        let all = (Some(Value::from("mine 3")), MANY as i64 + 3);
+        let shown = |s: &Store| (title(s, space, id), liked(s, space, id));
+        assert_eq!(shown(&s), all, "queued to go again");
+        s.apply_remote(space, &kept).unwrap();
+        if by_log {
+            s.apply_remote(space, &own).unwrap();
+        }
+        for (seq, cs) in &own {
+            s.ack(cs.change_id, *seq).unwrap();
+        }
+        assert_eq!(shown(&s), all, "taken, log first: {by_log}");
+        s.apply_remote(space, &own).unwrap();
+        assert_eq!(shown(&s), all, "and brought by the log");
+    }
+}
+
+/// A restore that lost a record's create too: opened, the server doesn't have it. It comes back with its author's push.
+#[test]
+fn a_readable_record_a_restore_lost_whole_comes_back_when_it_goes_again() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let made = vec![
+        server.change(space, start, vec![ride(id, "ride", start)]),
+        server.change(space, start, vec![add_like(id)]),
+    ];
+    s.apply_remote(space, &made).unwrap();
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    s.note_backend_epoch([2; 16]).unwrap();
+    s.fetched(space, Seq(0), &[], &[(RIDE, id)], &[], true).unwrap();
+    assert!(s.get(space, "ride", id).unwrap().is_none() && !s.is_evicted(space, "ride", id).unwrap());
+    s.pin(space, "ride", id).unwrap();
+    s.apply_remote(space, &made).unwrap();
+    assert_eq!((title(&s, space, id), liked(&s, space, id)), (Some("ride".into()), 1));
+}
+
+/// An answer read at the server's head holds changes the log here has yet to bring (a long catch-up): each counts once.
+#[test]
+fn a_readable_record_fetched_ahead_of_the_log_counts_each_change_once() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let made = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    s.apply_remote(space, &made).unwrap();
+    let now = start + 100 * DAY;
+    wall.0.store(now, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    let dated = Op::Set { coll: RIDE, rec: id, tag: FieldTag(2), value: Value::I64(now as i64) };
+    let mut log = vec![server.change(space, now, vec![dated])];
+    log.extend((0..MANY).map(|_| server.change(space, now, vec![add_like(id)])));
+    s.apply_remote(space, &log[..1]).unwrap();
+    assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, id)]);
+    // This device's own like, on top: taken past the answer's head, or within it.
+    s.write(space, |w| w.add("ride", id, "likes", 1)).unwrap();
+    let own = s.pending(space, 1).unwrap().remove(0);
+    let head = Seq(server.seq);
+    s.fetched(space, head, &[server.records[&id].clone()], &[], &[], false).unwrap();
+    assert_eq!(liked(&s, space, id), MANY as i64 + 1);
+    for page in log[1..].chunks(50) {
+        s.apply_remote(space, page).unwrap();
+        assert_eq!(liked(&s, space, id), MANY as i64 + 1);
+    }
+    s.ack(own.change_id, Seq(head.0 + 1)).unwrap();
+    s.apply_remote(space, &[(Seq(head.0 + 1), own)]).unwrap();
+    assert_eq!(liked(&s, space, id), MANY as i64 + 1);
+    // And one after it applies.
+    let next = server.change(space, now, vec![add_like(id)]);
+    s.apply_remote(space, &[(Seq(head.0 + 2), next.1)]).unwrap();
+    assert_eq!(liked(&s, space, id), MANY as i64 + 2);
+}
+
+/// A device whose database is a file.
+struct OnDisk {
+    path: std::path::PathBuf,
+    wall: Arc<Wall>,
+    space: SpaceId,
+    s: Store,
+}
+
+impl OnDisk {
+    fn new(path: &std::path::Path, now: u64) -> Self {
+        let (wall, space) = (Arc::new(Wall(AtomicU64::new(now))), SpaceId::new_v7(1));
+        let mut s = Self::open(path, &wall);
+        let (kind, mode) = ("team".into(), SpaceMode::Readable);
+        let g = SpaceGrant { space, kind, mode, status: SpaceStatus::Active, role: 2, parent: None };
+        s.set_grants(AccountId::new_random(), &[g]).unwrap();
+        s.note_backend_epoch([1; 16]).unwrap();
+        Self { path: path.to_owned(), wall, space, s }
+    }
+
+    fn open(path: &std::path::Path, wall: &Arc<Wall>) -> Store {
+        Store::open(path, Arc::new(Schema::from_toml(SCHEMA).unwrap()), wall.clone()).unwrap()
+    }
+
+    /// Closes it, and opens it at `now` as a database from before devices kept where a record's state is from.
+    fn reopened_as_older(self, now: u64) -> Store {
+        drop(self.s);
+        let conn = rusqlite::Connection::open(&self.path).unwrap();
+        for sql in [
+            "ALTER TABLE _ts_base DROP COLUMN as_log",
+            "ALTER TABLE _ts_base DROP COLUMN as_seq",
+            "ALTER TABLE _ts_applied DROP COLUMN log",
+            "ALTER TABLE _ts_space DROP COLUMN own_seq",
+            "DELETE FROM _ts_meta WHERE k = 'server_log'",
+        ] {
+            conn.execute(sql, []).unwrap();
+        }
+        drop(conn);
+        self.wall.0.store(now, Ordering::Relaxed);
+        Self::open(&self.path, &self.wall)
+    }
+}
+
+/// A database from before devices kept where a record's state is from. What it fetched after a restore may lack changes
+/// it applied before: they apply when they go again, and what it applied before doesn't count twice.
+#[test]
+fn a_record_fetched_before_devices_kept_where_from_takes_what_it_may_lack() {
+    let start = 1_600_000_000_000;
+    let path = std::env::temp_dir().join(format!("teisync-asof-{}.db", ChangeId::new_random()));
+    let mut old = OnDisk::new(&path, start);
+    let (s, space) = (&mut old.s, old.space);
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let mut kept = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    kept.extend((0..MANY).map(|_| server.change(space, start, vec![add_like(id)])));
+    let lost = vec![server.change(space, start + 1, vec![write_title(id, "edited"), add_like(id)])];
+    s.apply_remote(space, &kept).unwrap();
+    s.apply_remote(space, &lost).unwrap();
+    old.wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    s.note_backend_epoch([2; 16]).unwrap();
+    s.apply_remote(space, &kept).unwrap();
+    let end = Seq(kept.len() as u64);
+    s.fetched(space, end, &[state(&kept, id)], &[], &[], true).unwrap();
+
+    let mut s = old.reopened_as_older(start + 100 * DAY);
+    let back = again_from(end.0 + 1, &lost);
+    s.apply_remote(space, &back).unwrap();
+    assert_eq!(title(&s, space, id), Some("edited".into()));
+    // A like it may have counted already isn't counted again, so this one may be missing.
+    let likes = liked(&s, space, id);
+    assert!((MANY as i64..=MANY as i64 + 1).contains(&likes), "{likes}");
+    // Restored once more, the whole log read again changes nothing.
+    s.note_backend_epoch([3; 16]).unwrap();
+    s.apply_remote(space, &kept).unwrap();
+    s.apply_remote(space, &back).unwrap();
+    assert_eq!((title(&s, space, id), liked(&s, space, id)), (Some("edited".into()), likes));
+    drop(s);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A change of this device the restored server refuses: a record that came back without it stops showing it, as the
+/// server doesn't have it.
+#[test]
+fn an_own_change_refused_after_a_restore_leaves_a_record_that_came_back_without_it() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let kept = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    s.apply_remote(space, &kept).unwrap();
+    s.write(space, |w| w.set("ride", id, "title", "mine")).unwrap();
+    let own = s.pending(space, 1).unwrap().remove(0);
+    s.ack(own.change_id, Seq(2)).unwrap();
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    // Within the 14 days a device keeps what it pushed.
+    wall.0.store(start + DAY, Ordering::Relaxed);
+    s.note_backend_epoch([2; 16]).unwrap();
+    s.fetched(space, Seq(1), &[state(&kept, id)], &[], &[], true).unwrap();
+    assert_eq!(title(&s, space, id), Some("mine".into()));
+    s.reject(own.change_id, "forbidden", "no longer an editor").unwrap();
+    assert_eq!(title(&s, space, id), Some("ride".into()));
+}
+
+/// The same in a private space, whose answers hold sealed changes: those the log has yet to bring come by the log, so
+/// each counts once, this device's own among them.
+#[test]
+fn a_private_record_fetched_ahead_of_the_log_counts_each_change_once() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open_in(SCHEMA, start, SpaceMode::Private);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let (id, other) = (RecordId::new_v7(start), RecordId::new_v7(start + 1));
+    let made = vec![server.change(space, start, vec![ride(id, "ride", start), ride(other, "other", start + 60 * DAY)])];
+    take_private(&mut s, space, &made);
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    assert!(s.is_evicted(space, "ride", id).unwrap() && !s.is_evicted(space, "ride", other).unwrap());
+    let likes: Vec<_> =
+        (0..MANY).map(|_| server.change(space, start + 1, vec![add_like(id), add_like(other)])).collect();
+    s.write(space, |w| w.add("ride", id, "likes", 1)).unwrap();
+    let own = s.pending(space, 1).unwrap().remove(0);
+    let own = (Seq(server.seq + 1), own);
+    let answer: Vec<_> = made.iter().chain(&likes).chain([&own]).cloned().collect();
+    // The log is read up to some of them when the answer comes.
+    take_private(&mut s, space, &likes[..20]);
+    fetched_changes(&mut s, space, own.0, &answer, &[(RIDE, id)], true).unwrap();
+    let all = MANY as i64 + 1;
+    assert_eq!(liked(&s, space, id), 21);
+    s.ack(own.1.change_id, own.0).unwrap();
+    assert_eq!(liked(&s, space, id), 21);
+    let mut read = 20;
+    for page in likes[20..].chunks(50) {
+        take_private(&mut s, space, page);
+        read += page.len() as i64;
+        assert_eq!(liked(&s, space, id), read + 1);
+    }
+    take_private(&mut s, space, std::slice::from_ref(&own));
+    assert_eq!((liked(&s, space, id), liked(&s, space, other)), (all, MANY as i64));
+    // One past the answer counts.
+    let next = (Seq(own.0.0 + 1), server.change(space, start + 2, vec![add_like(id)]).1);
+    take_private(&mut s, space, &[next]);
+    assert_eq!(liked(&s, space, id), all + 1);
+    // A restore in between: what the answer holds doesn't count again either.
+    s.note_backend_epoch([2; 16]).unwrap();
+    take_private(&mut s, space, &answer);
+    assert_eq!((liked(&s, space, id), liked(&s, space, other)), (all + 1, MANY as i64));
+}
+
+/// An answer the server sent before it had what the ride held here as it left this device, among it a change of this
+/// device's own that the log hasn't brought back: the ride is asked for again.
+#[test]
+fn an_answer_from_before_a_ride_left_again_is_asked_for_again() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    s.apply_remote(space, &log).unwrap();
+    let before = state(&log, id);
+    log.push(server.change(space, start + 1, vec![write_title(id, "edited")]));
+    s.apply_remote(space, &log[1..]).unwrap();
+    s.write(space, |w| w.add("ride", id, "likes", 1)).unwrap();
+    let own = s.pending(space, 1).unwrap().remove(0);
+    s.ack(own.change_id, Seq(3)).unwrap();
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    for (as_of, old) in [(1, before), (2, state(&log, id))] {
+        s.fetched(space, Seq(as_of), &[old], &[], &[], true).unwrap();
+        assert!(s.is_evicted(space, "ride", id).unwrap());
+        assert_eq!(s.due_fetches(10).unwrap().len(), 1);
+    }
+    log.push((Seq(3), own));
+    s.fetched(space, Seq(3), &[state(&log, id)], &[], &[], true).unwrap();
+    s.apply_remote(space, &log[2..]).unwrap();
+    assert_eq!((title(&s, space, id), liked(&s, space, id)), (Some("edited".into()), 1));
+}
+
+/// This device's own likes, acknowledged before a server restore, go again. A ride that comes back meanwhile, as the
+/// restored server holds it, shows each once: those the backup had are in it, those the restore lost on top of it.
+#[test]
+fn own_changes_going_again_after_a_restore_show_once_on_a_record_that_came_back() {
+    const OTHERS: usize = 100;
+    const OWN: usize = 20;
+    let start = 1_600_000_000_000;
+    // How the ride comes back; how many own likes the backup had; and what the restored server took since: likes of
+    // others, and whether the own ones went again after them.
+    for (snapshot, had, more, went) in [
+        (false, OWN, 0, false),
+        (true, OWN, 0, false),
+        (false, OWN / 2, 0, false),
+        (true, OWN / 2, 0, false),
+        (false, 0, 0, false),
+        (false, OWN / 2, 3, true),
+        (true, OWN / 2, 3, true),
+        (false, 0, OWN + 5, false),
+        (true, 0, OWN + 5, false),
+    ] {
+        let case = format!("snapshot: {snapshot}, had {had}, {more} more, went: {went}");
+        let id = RecordId::new_v7(start);
+        let (mut s, wall, space) = open(start);
+        s.note_backend_epoch([1; 16]).unwrap();
+        let mut server = Server::default();
+        let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+        log.extend((0..OTHERS).map(|_| server.change(space, start, vec![add_like(id)])));
+        s.apply_remote(space, &log).unwrap();
+        for _ in 0..OWN {
+            s.write(space, |w| w.add("ride", id, "likes", 1)).unwrap();
+            let own = s.pending(space, 1).unwrap().remove(0);
+            log.push((Seq(log.len() as u64 + 1), own));
+            s.ack(log.last().unwrap().1.change_id, log.last().unwrap().0).unwrap();
+        }
+        let all = (OTHERS + OWN + more) as i64;
+        s.apply_remote(space, &log[OTHERS + 1..]).unwrap();
+        assert_eq!(liked(&s, space, id), (OTHERS + OWN) as i64);
+        wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        // Within the 14 days a device keeps what it pushed.
+        wall.0.store(start + DAY, Ordering::Relaxed);
+        s.note_backend_epoch([2; 16]).unwrap();
+
+        let lost = log.split_off(1 + OTHERS + had);
+        log.extend((0..more).map(|_| server.change(space, start, vec![add_like(id)])));
+        for (n, entry) in log.iter_mut().enumerate() {
+            entry.0 = Seq(n as u64 + 1);
+        }
+        let mut whole = log.clone();
+        whole.extend(again_from(log.len() as u64 + 1, &lost));
+        let queued: Vec<ChangeId> =
+            s.pending_within(space, 100, usize::MAX).unwrap().iter().map(|c| c.change_id).collect();
+        assert_eq!(queued.len(), OWN);
+        if went {
+            s.pushed(&queued).unwrap();
+        }
+        let held = if went { &whole } else { &log };
+        let end = Seq(held.len() as u64);
+        if snapshot {
+            s.apply_snapshot(space, end, true, b"", b"", &[state(held, id)], false).unwrap();
+        } else {
+            s.fetched(space, end, &[state(held, id)], &[], &[], true).unwrap();
+        }
+        // The restored server took so many since the backup that its log might have the own likes where it had them
+        // before: those a counter would have forgotten wait for the log or the server's answer.
+        let shown = liked(&s, space, id);
+        if had == 0 && more > 0 {
+            assert!((all - OWN as i64..=all).contains(&shown), "{shown} of {all}, {case}");
+        } else {
+            assert_eq!(shown, all, "{case}");
+        }
+        if !went {
+            s.pushed(&queued).unwrap();
+        }
+        // The ride is shown anew: a like that isn't sent yet.
+        s.write(space, |w| w.add("ride", id, "likes", 1)).unwrap();
+        assert_eq!(liked(&s, space, id), shown + 1, "{case}");
+        if !snapshot {
+            s.apply_remote(space, &log).unwrap();
+            assert_eq!(liked(&s, space, id), all + 1, "the log is read, {case}");
+        }
+        for (seq, own) in whole.iter().filter(|(_, c)| queued.contains(&c.change_id)) {
+            if lost.iter().any(|(_, c)| c.change_id == own.change_id) {
+                s.ack(own.change_id, *seq).unwrap();
+            } else {
+                s.ack_duplicate(own.change_id, *seq).unwrap();
+            }
+        }
+        assert_eq!(liked(&s, space, id), all + 1, "the server took them, {case}");
+        s.apply_remote(space, &whole[log.len()..]).unwrap();
+        assert_eq!(liked(&s, space, id), all + 1, "{case}");
+    }
+}
+
+/// A ride with 100 likes of others, `edits` of its title and then 20 likes of this device's own, all in the log and
+/// applied here.
+fn liked_by_both(s: &mut Store, space: SpaceId, start: u64, id: RecordId, edits: usize) -> Vec<(Seq, ChangeSet)> {
+    let mut server = Server::default();
+    let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    log.extend((0..100).map(|_| server.change(space, start, vec![add_like(id)])));
+    log.extend((0..edits).map(|_| server.change(space, start, vec![write_title(id, "edited")])));
+    s.apply_remote(space, &log).unwrap();
+    for own in like_it(s, space, id, 20) {
+        log.push((Seq(log.len() as u64 + 1), own));
+        s.ack(log.last().unwrap().1.change_id, log.last().unwrap().0).unwrap();
+    }
+    s.apply_remote(space, &log[101 + edits..]).unwrap();
+    assert_eq!(liked(s, space, id), 120);
+    log
+}
+
+/// `n` likes this device writes now.
+fn like_it(s: &mut Store, space: SpaceId, id: RecordId, n: usize) -> Vec<ChangeSet> {
+    let before = s.pending(space, 1000).unwrap().len();
+    for _ in 0..n {
+        s.write(space, |w| w.add("ride", id, "likes", 1)).unwrap();
+    }
+    s.pending(space, 1000).unwrap().split_off(before)
+}
+
+fn ids(changes: &[ChangeSet]) -> Vec<ChangeId> {
+    changes.iter().map(|c| c.change_id).collect()
+}
+
+/// A snapshot of a restored server lacks this device's own likes, which go again. The log brings them before the
+/// server's answer: they show once. So they do when the server took as many likes of others since the restore, as the
+/// snapshot may hold the own ones where the log had them before.
+#[test]
+fn own_changes_going_again_that_the_log_brings_before_their_ack_show_once() {
+    let start = 1_600_000_000_000;
+    for more in [0, 25] {
+        let id = RecordId::new_v7(start);
+        let (mut s, _, space) = open(start);
+        s.note_backend_epoch([1; 16]).unwrap();
+        let log = liked_by_both(&mut s, space, start, id, 0);
+        s.note_backend_epoch([2; 16]).unwrap();
+        let (mut kept, mut server) = (log[..101].to_vec(), Server { seq: 101, ..Server::default() });
+        kept.extend((0..more).map(|_| server.change(space, start, vec![add_like(id)])));
+        let (head, all) = (kept.len() as u64, 120 + more);
+        s.apply_snapshot(space, Seq(head), true, b"", b"", &[state(&kept, id)], false).unwrap();
+        let shown = liked(&s, space, id);
+        assert!(shown == all || (more > 0 && (all - 20..all).contains(&shown)), "{shown} of {all}");
+        let again = again_from(head + 1, &log[101..]);
+        let own: Vec<ChangeId> = again.iter().map(|(_, c)| c.change_id).collect();
+        s.pushed(&own).unwrap();
+        for (entry, there) in again.iter().zip(all - 19..) {
+            s.apply_remote(space, std::slice::from_ref(entry)).unwrap();
+            // Those the log hasn't brought yet may be missing, now that it may hold them, but only where it took others.
+            let shown = liked(&s, space, id);
+            assert!(shown == all || (more > 0 && (there..all).contains(&shown)), "{shown} of {all} at {:?}", entry.0);
+        }
+        assert_eq!(liked(&s, space, id), all, "the log brought them");
+        for (seq, c) in &again {
+            s.ack(c.change_id, *seq).unwrap();
+        }
+        assert_eq!((liked(&s, space, id), s.repush_count().unwrap()), (all, 0));
+    }
+}
+
+/// The server is restored twice, and took what this device pushed again in between without its answer coming back: a
+/// ride that comes back then holds those likes.
+#[test]
+fn own_changes_pushed_again_between_two_restores_show_once() {
+    // The answer to the second push may be that the server has them, where it does.
+    for answered in [false, true] {
+        let start = 1_600_000_000_000;
+        let id = RecordId::new_v7(start);
+        let (mut s, wall, space) = open(start);
+        s.note_backend_epoch([1; 16]).unwrap();
+        let first = liked_by_both(&mut s, space, start, id, 50);
+        wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        // Within the 14 days a device keeps what it pushed.
+        wall.0.store(start + DAY, Ordering::Relaxed);
+        s.note_backend_epoch([2; 16]).unwrap();
+        // The first restored server had few of them, and took the likes again: this device's own, then the others'. No one
+        // pushes the edits again, so its log stays below where the own likes were.
+        let own: Vec<ChangeSet> = first[151..].iter().map(|(_, c)| c.clone()).collect();
+        s.apply_remote(space, &first[..40]).unwrap();
+        s.pushed(&ids(&own)).unwrap();
+        let mut log = first[..40].to_vec();
+        log.extend(again_from(41, &first[151..]));
+        log.extend(again_from(61, &first[40..101]));
+        if answered {
+            for (seq, c) in &log[40..60] {
+                s.ack_duplicate(c.change_id, *seq).unwrap();
+            }
+        }
+        s.note_backend_epoch([3; 16]).unwrap();
+        // The second had those all but the last.
+        let had = log.len() - 1;
+        s.fetched(space, Seq(had as u64), &[state(&log[..had], id)], &[], &[], true).unwrap();
+        assert_eq!(liked(&s, space, id), 119);
+        s.pushed(&ids(&own)).unwrap();
+        s.apply_remote(space, &log).unwrap();
+        assert_eq!(liked(&s, space, id), 120);
+        for (seq, c) in &log[40..60] {
+            s.ack_duplicate(c.change_id, *seq).unwrap();
+        }
+        assert_eq!(liked(&s, space, id), 120);
+    }
+}
+
+/// This device likes a ride that isn't here and pushes that; the ride is opened before the server's answer, as the
+/// server has it by then: with those likes, without them, or as it took others' in between.
+#[test]
+fn own_changes_pushed_before_a_ride_is_opened_show_once() {
+    let start = 1_600_000_000_000;
+    // How many own likes are in the ride as opened, and how many others' came after the push before them.
+    for (had, between) in [(20, 0), (0, 0), (20, 5), (7, 5), (0, 5)] {
+        let case = format!("{had} in it, {between} between");
+        let id = RecordId::new_v7(start);
+        let (mut s, wall, space) = open(start);
+        s.note_backend_epoch([1; 16]).unwrap();
+        let mut server = Server::default();
+        let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+        log.extend((0..100).map(|_| server.change(space, start, vec![add_like(id)])));
+        s.apply_remote(space, &log).unwrap();
+        wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        let own = like_it(&mut s, space, id, 20);
+        assert!(s.is_evicted(space, "ride", id).unwrap());
+        s.pushed(&ids(&own)).unwrap();
+        log.extend((0..between).map(|_| server.change(space, start, vec![add_like(id)])));
+        log.extend(own.iter().zip(log.len() as u64 + 1..).map(|(c, n)| (Seq(n), c.clone())).collect::<Vec<_>>());
+        let held = 101 + between + had;
+        s.fetched(space, Seq(held as u64), &[state(&log[..held], id)], &[], &[], true).unwrap();
+        let (all, shown) = (120 + between as i64, liked(&s, space, id));
+        // Those it took since the push may be this device's own: then a like may be missing, never there twice.
+        let exact = had == 20 || between == 0;
+        assert!(shown == all || (!exact && shown < all && shown >= 100 + between as i64), "{shown} of {all}, {case}");
+        // One more, not pushed yet, shows at once.
+        let more = like_it(&mut s, space, id, 1).remove(0);
+        assert_eq!(liked(&s, space, id), shown + 1, "{case}");
+        for (seq, c) in &log[101 + between..] {
+            s.ack(c.change_id, *seq).unwrap();
+        }
+        assert_eq!(liked(&s, space, id), all + 1, "the server took them, {case}");
+        // The ride is as of before this one goes: it shows while on its way, though others are written after it.
+        s.pushed(&[more.change_id]).unwrap();
+        like_it(&mut s, space, id, 1);
+        assert_eq!(liked(&s, space, id), all + 2, "{case}");
+        s.apply_remote(space, &log[101..]).unwrap();
+        assert_eq!(liked(&s, space, id), all + 2, "{case}");
+    }
+}
+
+/// A like on a ride fetched ahead of this device's log shows while it is on its way, as others are answered: the server
+/// hadn't taken it when it sent the ride.
+#[test]
+fn an_own_change_pushed_after_a_ride_came_back_ahead_of_the_log_shows() {
+    let start = 1_600_000_000_000;
+    let id = RecordId::new_v7(start);
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    s.apply_remote(space, &log).unwrap();
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    log.extend((0..MANY).map(|_| server.change(space, start, vec![add_like(id)])));
+    s.fetched(space, Seq(log.len() as u64), &[state(&log, id)], &[], &[], true).unwrap();
+    let own = like_it(&mut s, space, id, 20);
+    s.pushed(&ids(&own)).unwrap();
+    // Each answer lays the ones still on their way on top of the ride again.
+    for (n, c) in own.iter().enumerate() {
+        assert_eq!(liked(&s, space, id), MANY as i64 + 20, "{n} answered");
+        s.ack(c.change_id, Seq((log.len() + 1 + n) as u64)).unwrap();
+    }
+    assert_eq!(liked(&s, space, id), MANY as i64 + 20);
+}
+
+/// The server doesn't take this device's likes yet, and says so once the ride came back from further on in its log than
+/// this device knew as it pushed them: that ride lacks them, so all show at once, and still do once the server took them.
+#[test]
+fn own_changes_refused_for_now_show_on_a_ride_opened_meanwhile() {
+    let start = 1_600_000_000_000;
+    let id = RecordId::new_v7(start);
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    log.extend((0..MANY).map(|_| server.change(space, start, vec![add_like(id)])));
+    s.apply_remote(space, &log[..150]).unwrap();
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    let own = like_it(&mut s, space, id, 20);
+    s.pushed(&ids(&own)).unwrap();
+    s.fetched(space, Seq(log.len() as u64), &[state(&log, id)], &[], &[], true).unwrap();
+    assert!(liked(&s, space, id) < 220, "it may hold them");
+    let heard: Arc<Mutex<Vec<ChangeTags>>> = Arc::default();
+    let h = heard.clone();
+    s.on_change(move |t| h.lock().unwrap().push(t.clone()));
+    s.not_taken(&ids(&own)).unwrap();
+    assert_eq!(liked(&s, space, id), 220, "it lacks them");
+    assert!(heard.lock().unwrap().iter().any(|t| t.records[&(space, RIDE)].contains(&id)), "the app hears of it");
+
+    s.pushed(&ids(&own)).unwrap();
+    log.extend(own.iter().zip(202..).map(|(c, n)| (Seq(n), c.clone())));
+    for (seq, c) in &log[201..] {
+        s.ack(c.change_id, *seq).unwrap();
+        assert_eq!(liked(&s, space, id), 220, "taken at {seq:?}");
+    }
+    s.apply_remote(space, &log[150..]).unwrap();
+    assert_eq!(liked(&s, space, id), 220);
+}
+
+/// The first this device has of a space is a subscription's rows. They are as of before a like it pushes after, which
+/// shows while it is on its way, as others are answered.
+#[test]
+fn own_changes_pushed_after_a_spaces_first_rows_show() {
+    let start = 1_600_000_000_000;
+    let id = RecordId::new_v7(start);
+    let (mut s, _, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    log.extend((0..MANY).map(|_| server.change(space, start, vec![add_like(id)])));
+    let sub = s.subscribe("rides", &BTreeMap::new()).unwrap();
+    let (bucket, upto) = (BucketId([7; 16]), BucketPos::at(Seq(log.len() as u64)));
+    s.apply_rows(sub, space, bucket, BucketPos::START, upto, &[state(&log, id)], &[], true).unwrap().unwrap();
+    let own = like_it(&mut s, space, id, 20);
+    s.pushed(&ids(&own)).unwrap();
+    for (n, c) in own.iter().enumerate() {
+        assert_eq!(liked(&s, space, id), 220, "{n} answered");
+        s.ack(c.change_id, Seq((log.len() + 1 + n) as u64)).unwrap();
+    }
+    assert_eq!(liked(&s, space, id), 220);
+}
+
+/// The old server sent a ride as of further than the restored log goes. That says nothing of where the restored server
+/// takes what is pushed to it: a ride opened before the answer holds those likes.
+#[test]
+fn own_changes_pushed_after_a_restore_to_a_shorter_log_show_once() {
+    let start = 1_600_000_000_000;
+    let (id, other) = (RecordId::new_v7(start), RecordId::new_v7(start + 1));
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let mut log: Vec<_> =
+        [id, other].iter().map(|r| server.change(space, start, vec![ride(*r, "ride", start)])).collect();
+    log.extend((0..100).map(|_| server.change(space, start, vec![add_like(id)])));
+    s.apply_remote(space, &log).unwrap();
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    s.fetched(space, Seq(1000), &[state(&log, other)], &[], &[], true).unwrap();
+    s.note_backend_epoch([2; 16]).unwrap();
+    let own = like_it(&mut s, space, id, 20);
+    s.pushed(&ids(&own)).unwrap();
+    log.extend(own.iter().zip(103..).map(|(c, n)| (Seq(n), c.clone())));
+    s.fetched(space, Seq(122), &[state(&log, id)], &[], &[], true).unwrap();
+    assert_eq!(liked(&s, space, id), 120);
+    for (seq, c) in &log[102..] {
+        s.ack(c.change_id, *seq).unwrap();
+    }
+    s.apply_remote(space, &log).unwrap();
+    assert_eq!(liked(&s, space, id), 120);
+}
+
+/// A server restored while a like was on its way, which the old one may have taken: a ride opened then may hold it. So
+/// it may when the restored log is shorter than the one this device knew as it pushed, and took the like again.
+#[test]
+fn an_own_change_pushed_as_the_server_was_restored_shows_once() {
+    let start = 1_600_000_000_000;
+    for edits in [0, 50] {
+        let id = RecordId::new_v7(start);
+        let (mut s, wall, space) = open(start);
+        s.note_backend_epoch([1; 16]).unwrap();
+        let mut server = Server::default();
+        let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+        log.extend((0..100).map(|_| server.change(space, start, vec![add_like(id)])));
+        s.apply_remote(space, &log).unwrap();
+        // The restore loses these, and no one pushes them again.
+        let edits: Vec<_> = (0..edits).map(|_| server.change(space, start, vec![write_title(id, "edited")])).collect();
+        s.apply_remote(space, &edits).unwrap();
+        wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        let own = like_it(&mut s, space, id, 20);
+        s.pushed(&ids(&own)).unwrap();
+        s.note_backend_epoch([2; 16]).unwrap();
+        log.extend(own.iter().zip(102..).map(|(c, n)| (Seq(n), c.clone())));
+        s.fetched(space, Seq(121), &[state(&log, id)], &[], &[], true).unwrap();
+        assert_eq!(liked(&s, space, id), 120);
+        for (seq, c) in &log[101..] {
+            s.ack_duplicate(c.change_id, *seq).unwrap();
+        }
+        assert_eq!(liked(&s, space, id), 120);
+        s.apply_remote(space, &log).unwrap();
+        assert_eq!(liked(&s, space, id), 120);
+    }
+}
+
+/// This device's likes went again after one restore, at lower seqs than before it. A second restore keeps them there,
+/// so a ride that comes back holds them.
+#[test]
+fn own_changes_that_went_again_show_once_after_another_restore() {
+    let start = 1_600_000_000_000;
+    let (id, other) = (RecordId::new_v7(start), RecordId::new_v7(start + 1));
+    for log_first in [false, true] {
+        let (mut s, wall, space) = open(start);
+        s.note_backend_epoch([1; 16]).unwrap();
+        let mut server = Server::default();
+        let mut log = vec![server.change(space, start, vec![ride(id, "ride", start), ride(other, "other", start)])];
+        log.extend((0..100).map(|_| server.change(space, start, vec![add_like(id)])));
+        let backup = log.clone();
+        log.extend((0..30).map(|_| server.change(space, start, vec![add_like(other)])));
+        s.apply_remote(space, &log).unwrap();
+        let mut own = Vec::new();
+        for n in 1..=20 {
+            s.write(space, |w| w.add("ride", id, "likes", 1)).unwrap();
+            own.push((Seq(log.len() as u64 + n), s.pending(space, 1).unwrap().remove(0)));
+            s.ack(own.last().unwrap().1.change_id, own.last().unwrap().0).unwrap();
+        }
+        s.apply_remote(space, &own).unwrap();
+        s.note_backend_epoch([2; 16]).unwrap();
+        let again = again_from(backup.len() as u64 + 1, &own);
+        let log = [backup, again.clone()].concat();
+        if log_first {
+            s.apply_remote(space, &log).unwrap();
+        }
+        for (seq, c) in &again {
+            s.ack(c.change_id, *seq).unwrap();
+        }
+        if !log_first {
+            s.apply_remote(space, &log).unwrap();
+        }
+        wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+        // Within the 14 days a device keeps what it pushed.
+        wall.0.store(start + DAY, Ordering::Relaxed);
+        s.note_backend_epoch([3; 16]).unwrap();
+        s.fetched(space, Seq(log.len() as u64), &[state(&log, id)], &[], &[], true).unwrap();
+        assert_eq!(s.repush_count().unwrap(), 20);
+        assert_eq!(liked(&s, space, id), 120);
+    }
+}
+
+/// A snapshot leaves a ride away for its age. An answer to a fetch from before it, which lacks what the snapshot
+/// covers, isn't taken: the log after the snapshot never brings that again.
+#[test]
+fn an_answer_from_before_a_snapshot_left_the_ride_away_is_asked_for_again() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    s.apply_remote(space, &log).unwrap();
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    let before = state(&log, id);
+    log.push(server.change(space, start + 1, vec![write_title(id, "edited")]));
+    s.apply_snapshot(space, Seq(2), true, b"", b"", &[state(&log, id)], false).unwrap();
+    assert!(s.is_evicted(space, "ride", id).unwrap());
+    s.fetched(space, Seq(1), &[before], &[], &[], true).unwrap();
+    assert!(s.is_evicted(space, "ride", id).unwrap());
+    assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, id)]);
+    s.fetched(space, Seq(2), &[state(&log, id)], &[], &[], true).unwrap();
+    assert_eq!(title(&s, space, id), Some("edited".into()));
+}
+
+/// The server read a window before it took this device's change, and the window comes after its answer: the record
+/// takes the change back once the log brings it.
+#[test]
+fn a_window_from_before_an_own_change_takes_it_back_from_the_log() {
+    let start = 1_600_000_000_000;
+    let (mut s, _, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let id = RecordId::new_v7(start);
+    let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    s.apply_remote(space, &log).unwrap();
+    s.write(space, |w| {
+        w.set("ride", id, "title", "mine")?;
+        w.add("ride", id, "likes", 1)
+    })
+    .unwrap();
+    let own = s.pending(space, 1).unwrap().remove(0);
+    s.ack(own.change_id, Seq(2)).unwrap();
+    let sub = s.subscribe("rides", &BTreeMap::new()).unwrap();
+    s.apply_window(sub, space, 1, &[(RIDE, id)], &[state(&log, id)]).unwrap();
+    assert_eq!(title(&s, space, id), Some("ride".into()), "the window has the ride as it was");
+    log.push((Seq(2), own));
+    s.apply_remote(space, &log[1..]).unwrap();
+    assert_eq!((title(&s, space, id), liked(&s, space, id)), (Some("mine".into()), 1));
+}
+
+/// A device that kept no log numbers applied some likes; once it does, a ride comes back with them. After a restore
+/// the log brings those likes again: the ride holds them. One that came back from a restored server that had lost half
+/// of them takes that half when it goes again, though another restore came first.
+#[test]
+fn likes_from_before_devices_kept_their_log_count_once_after_a_restore() {
+    let start = 1_600_000_000_000;
+    for lost in [false, true] {
+        let path = std::env::temp_dir().join(format!("teisync-asof-{}.db", ChangeId::new_random()));
+        let mut old = OnDisk::new(&path, start);
+        let (space, id) = (old.space, RecordId::new_v7(start));
+        let mut server = Server::default();
+        let mut log = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+        log.extend((0..MANY).map(|_| server.change(space, start, vec![add_like(id)])));
+        old.s.apply_remote(space, &log).unwrap();
+        let mut s = old.reopened_as_older(start + 100 * DAY);
+        s.evict_old().unwrap();
+        let mut had = log.len();
+        if lost {
+            had = MANY / 2;
+            s.note_backend_epoch([2; 16]).unwrap();
+            s.apply_remote(space, &log[..had]).unwrap();
+        }
+        s.fetched(space, Seq(had as u64), &[state(&log[..had], id)], &[], &[], true).unwrap();
+        s.note_backend_epoch([3; 16]).unwrap();
+        s.apply_remote(space, &log).unwrap();
+        assert_eq!(liked(&s, space, id), MANY as i64, "lost: {lost}");
+        drop(s);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+/// A ride a subscription holds, ahead of the log as the server is restored, stays: its bucket is read again from the
+/// start. One nothing holds goes, and is asked for again.
+#[test]
+fn a_ride_a_subscription_holds_stays_as_the_server_is_restored() {
+    let start = 1_600_000_000_000;
+    let (mut s, wall, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let (held, other) = (RecordId::new_v7(start), RecordId::new_v7(start + 1));
+    let mut log = vec![server.change(space, start, vec![ride(held, "held", start), ride(other, "other", start)])];
+    s.apply_remote(space, &log).unwrap();
+    wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+    s.evict_old().unwrap();
+    log.push(server.change(space, start + 1, vec![add_like(held), add_like(other)]));
+    let sub = s.subscribe("rides", &BTreeMap::new()).unwrap();
+    let (bucket, upto) = (BucketId([7; 16]), BucketPos::at(Seq(2)));
+    s.apply_rows(sub, space, bucket, BucketPos::START, upto, &[state(&log, held)], &[], true).unwrap().unwrap();
+    s.fetched(space, Seq(2), &[state(&log, other)], &[], &[], true).unwrap();
+    s.note_backend_epoch([2; 16]).unwrap();
+    assert!(!s.is_evicted(space, "ride", held).unwrap());
+    assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, other)]);
+}
+
+/// After a restore whose log this device read from, a snapshot (it was away too long) replaces the records: what the
+/// restore lost applies to them once it goes again.
+#[test]
+fn a_change_a_restore_lost_applies_after_a_snapshot_of_the_restored_server() {
+    let start = 1_600_000_000_000;
+    let (mut s, _, space) = open(start);
+    s.note_backend_epoch([1; 16]).unwrap();
+    let mut server = Server::default();
+    let (id, new) = (RecordId::new_v7(start), RecordId::new_v7(start + 1));
+    let mut kept = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+    kept.extend((0..MANY).map(|_| server.change(space, start, vec![add_like(id)])));
+    let lost = vec![
+        server.change(space, start + 1, vec![add_like(id), write_title(id, "edited")]),
+        server.change(space, start + 1, vec![ride(new, "new", start)]),
+    ];
+    s.apply_remote(space, &kept).unwrap();
+    s.apply_remote(space, &lost).unwrap();
+    s.note_backend_epoch([2; 16]).unwrap();
+    s.apply_remote(space, &kept[..3]).unwrap();
+    let end = Seq(kept.len() as u64);
+    s.apply_snapshot(space, end, true, b"", b"", &[state(&kept, id)], false).unwrap();
+    assert_eq!((title(&s, space, id), liked(&s, space, id)), (Some("ride".into()), MANY as i64));
+    s.apply_remote(space, &again_from(end.0 + 1, &lost)).unwrap();
+    assert_eq!((title(&s, space, id), liked(&s, space, id)), (Some("edited".into()), MANY as i64 + 1));
+    assert_eq!(title(&s, space, new), Some("new".into()));
+}
+
+/// A window or a subscription's rows replace a record too, in a space whose log this device follows.
+#[test]
+fn a_change_a_restore_lost_applies_to_a_record_a_window_or_a_subscription_replaced() {
+    let start = 1_600_000_000_000;
+    for window in [true, false] {
+        let (mut s, _, space) = open(start);
+        s.note_backend_epoch([1; 16]).unwrap();
+        let mut server = Server::default();
+        let id = RecordId::new_v7(start);
+        let mut kept = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+        kept.extend((0..MANY).map(|_| server.change(space, start, vec![add_like(id)])));
+        let lost = vec![server.change(space, start + 1, vec![add_like(id), write_title(id, "edited")])];
+        s.apply_remote(space, &kept).unwrap();
+        s.apply_remote(space, &lost).unwrap();
+        s.note_backend_epoch([2; 16]).unwrap();
+        let sub = s.subscribe("rides", &BTreeMap::new()).unwrap();
+        let end = Seq(kept.len() as u64);
+        let sent = [state(&kept, id)];
+        if window {
+            s.apply_window(sub, space, 1, &[(RIDE, id)], &sent).unwrap();
+        } else {
+            let (bucket, upto) = (BucketId([7; 16]), BucketPos::at(end));
+            s.apply_rows(sub, space, bucket, BucketPos::START, upto, &sent, &[], true).unwrap().unwrap();
+        }
+        s.unsubscribe(sub).unwrap();
+        s.apply_remote(space, &kept).unwrap();
+        assert_eq!((title(&s, space, id), liked(&s, space, id)), (Some("ride".into()), MANY as i64), "{window}");
+        s.apply_remote(space, &again_from(end.0 + 1, &lost)).unwrap();
+        assert_eq!(title(&s, space, id), Some("edited".into()), "window: {window}");
+        // A window doesn't say how far it reads: a like that may be in it already isn't counted again.
+        let likes = liked(&s, space, id) - MANY as i64;
+        assert!(likes == 1 || (window && likes == 0), "window: {window}, {likes}");
+    }
+}
+
+/// Two restores: what the first lost still applies after the second, and what the record holds doesn't count twice.
+#[test]
+fn a_second_restore_keeps_what_a_readable_record_lacks() {
+    let start = 1_600_000_000_000;
+    let id = RecordId::new_v7(start);
+    // The second one comes once the first restored log is read, or before.
+    for read in [true, false] {
+        let (mut s, wall, space) = open(start);
+        s.note_backend_epoch([1; 16]).unwrap();
+        let mut server = Server::default();
+        let mut kept = vec![server.change(space, start, vec![ride(id, "ride", start)])];
+        kept.extend((0..MANY).map(|_| server.change(space, start, vec![add_like(id)])));
+        let mut lost = vec![server.change(space, start + 1, vec![write_title(id, "edited"), add_like(id)])];
+        lost.extend((0..MANY).map(|_| server.change(space, start + 1, vec![add_like(id)])));
+        s.apply_remote(space, &kept).unwrap();
+        s.apply_remote(space, &lost).unwrap();
+        let (end, all) = (Seq(kept.len() as u64), 2 * MANY as i64 + 1);
+        wall.0.store(start + 100 * DAY, Ordering::Relaxed);
+        s.evict_old().unwrap();
+
+        s.note_backend_epoch([2; 16]).unwrap();
+        if read {
+            s.apply_remote(space, &kept).unwrap();
+        }
+        s.fetched(space, end, &[state(&kept, id)], &[], &[], true).unwrap();
+        let back = again_from(end.0 + 1, &lost);
+        if read {
+            // Half of what was lost goes again before the second restore, which loses it once more.
+            s.apply_remote(space, &back[..MANY / 2]).unwrap();
+        } else {
+            s.apply_remote(space, &kept[..10]).unwrap();
+        }
+        s.note_backend_epoch([3; 16]).unwrap();
+        if !read {
+            // The answer ran ahead of the log, so which changes it holds isn't known: it is asked for again.
+            assert_eq!(s.due_fetches(10).unwrap()[&space], vec![(RIDE, id)]);
+            s.fetched(space, end, &[state(&kept, id)], &[], &[], false).unwrap();
+        }
+        s.apply_remote(space, &kept).unwrap();
+        s.apply_remote(space, &back).unwrap();
+        assert_eq!((title(&s, space, id), liked(&s, space, id)), (Some("edited".into()), all), "read: {read}");
+    }
 }
 
 /// A server restore reads the log again from the start, and changes whose dedupe rows were pruned (#385) apply once

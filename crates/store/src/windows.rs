@@ -15,7 +15,7 @@ use teisync_schema::{CollectionKind, sqlite};
 use crate::codec::{dec, enc};
 use crate::read::Row;
 use crate::sql::Cached;
-use crate::store::{pending_of, rebuild_records, save_base};
+use crate::store::{pending_of, rebuild_records};
 use crate::{ChangeTags, Store, StoreError};
 
 /// A subscription and the last window the server sent for it.
@@ -271,9 +271,10 @@ impl Store {
         }
         let keys: Vec<_> = records.iter().map(|r| (r.coll, r.id)).collect();
         // A window names no seq its records are as of, so the ops noted for them stay: applied again, they change
-        // nothing a state-based merge didn't already hold, as for a log change that arrives after the window.
+        // nothing a state-based merge didn't already hold, as for a log change that arrives after the window. (A
+        // counter remembers only its latest changes; see `asof` for what a server restore lost.)
         for r in records {
-            save_base(&tx, space, r)?;
+            crate::asof::save(&tx, space, r, None)?;
         }
         let pending = pending_of(&tx, space)?;
         let tags = rebuild_records(&tx, &self.schema, space, &pending, keys)?;

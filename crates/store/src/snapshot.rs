@@ -18,7 +18,7 @@ use teisync_merge::{ChangeSet, Op, Record};
 
 use crate::rules::{Key, drop_unless_pending};
 use crate::sql::Cached;
-use crate::store::{advance_seq, apply_one, pending_of, rebuild, rebuild_records, save_base, save_clock};
+use crate::store::{advance_seq, apply_one, pending_of, rebuild, rebuild_records, save_clock};
 use crate::{ChangeTags, Quarantined, Store, StoreError, recent};
 
 /// What taking a snapshot page did.
@@ -73,10 +73,13 @@ impl Store {
         if start {
             // Read again after a server restore (design §6.5): the snapshot replaces the confirmed state, so what
             // other devices push again of what the server lost must apply once more on top of it; the changes this
-            // device has queued to go again are applied when the server takes them.
+            // device has queued to go again are applied when the server takes them. Once the restored log was read
+            // from, what this device met in it since stays applied; a private space's records don't come this way.
+            // (A counter's change from before devices kept which log they met it in stays too: `asof` tells.)
             tx.exec(
-                "DELETE FROM _ts_applied WHERE space = ?1 AND EXISTS (SELECT 1 FROM _ts_restored WHERE space = ?1)",
-                [s],
+                "DELETE FROM _ts_applied WHERE space = ?1 AND (EXISTS (SELECT 1 FROM _ts_restored WHERE space = ?1) \
+                 OR (?2 AND log < ?3 AND (log > 0 OR again = 1)))",
+                params![s, !recent::may_be_private(&tx, space)?, crate::asof::log(&tx)?],
             )?;
             tx.exec("DELETE FROM _ts_boot_seen WHERE space = ?1", [s])?;
             tx.exec(
@@ -109,9 +112,11 @@ impl Store {
                 {
                     let stamps = recent::stamps_of(r, FieldTag(by.0));
                     recent::mark(&tx, space, r.coll, r.id, by, r.is_deleted(), stamps)?;
+                    // An answer from before the snapshot lacks what the log after it doesn't bring again.
+                    recent::raise(&tx, space, r.coll, r.id, upto)?;
                     continue;
                 }
-                save_base(&tx, space, r)?;
+                crate::asof::save(&tx, space, r, Some(upto))?;
                 cover.saved(&tx, space, (r.coll, r.id), upto)?;
                 keys.push((space, r.coll, r.id));
             }
@@ -121,15 +126,19 @@ impl Store {
             let wall = self.wall.now_ms();
             let mut seen =
                 tx.prepare_cached("INSERT OR IGNORE INTO _ts_boot_seen (space, coll, id) VALUES (?1, ?2, ?3)")?;
+            let mut redo = Vec::new();
             for (seq, cs) in kv {
                 let _ = self.clock.observe(cs.hlc, wall);
-                tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, false, wall)?);
+                tags.merge(apply_one(&tx, &self.schema, space, *seq, cs, (false, wall), &mut redo)?);
                 tx.exec("DELETE FROM _ts_quarantine WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
                 for op in &cs.ops {
                     if let Op::KvPut { coll, key, .. } | Op::KvDel { coll, key } = op {
                         seen.execute(params![s, coll.0, key])?;
                     }
                 }
+            }
+            if !redo.is_empty() {
+                tags.merge(rebuild(&tx, &self.schema, space, &redo)?);
             }
             for q in held {
                 tx.exec(
