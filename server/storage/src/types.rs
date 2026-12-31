@@ -1232,17 +1232,12 @@ pub struct AccountDevice {
 pub struct StoredWindow {
     /// The space the records are in.
     pub space: SpaceId,
-    /// Which of two windows of a stream is the newer: a window's first publish gives it the time in Unix milliseconds
-    /// (see [`crate::SyncStore::window_put`]), every later one adds one. It never goes down.
+    /// Which of two windows of a stream is the newer: the time of the publish in Unix milliseconds, or more (see
+    /// [`crate::SyncStore::window_put`]). Every publish raises it.
     pub version: u64,
     /// The records, in order.
     pub ids: Vec<RecordKey>,
 }
-
-/// The lowest version a window's first publish gives in practice (a time in Unix milliseconds, in 2001). A stored
-/// version below it was counted from 1 by a server built before versions started at the time;
-/// [`crate::SyncStore::window_put`] moves it up.
-pub const WINDOW_VERSIONS_FROM: i64 = 1_000_000_000_000;
 
 /// A window's ids as stored: 20 bytes each (the collection, little-endian, then the record id).
 pub fn window_ids(ids: &[RecordKey]) -> Vec<u8> {

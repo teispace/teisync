@@ -62,14 +62,14 @@ and refusals from before the upgrade, still come back as the code. So do refusal
 handler or access policy when the schema has `server_encrypt` fields: the wording may quote such a value, so it isn't
 stored. Messages are at most 1,024 bytes; a longer one is cut in the first answer too.
 
-### Window versions jump once to about 1.8 trillion (#469)
+### Window versions are now times, about 1.8 trillion (#469)
 
-A window's version now starts at the time of its first publish in Unix milliseconds instead of 1, and every later
-publish still adds one. So `listVersion` on devices and the `version` in the answer to `PUT /v1/admin/windows/{stream}`
-jump once, from small numbers to about 1,800,000,000,000. **They need 64 bits:** the SDKs, the C ABI, Swift, Kotlin and
-the API's description already have them, and a JSON number holds them exactly in JavaScript. Check only your own code: a
-backend that keeps the answer's `version` in a 32-bit column or integer must widen it before the upgrade. Treat the
-number as an order, not as a count of publishes.
+Every publish of a window now gives it the time in Unix milliseconds as its version (or one more than before, when that
+is higher) instead of counting from 1. So `listVersion` on devices and the `version` in the answer to
+`PUT /v1/admin/windows/{stream}` jump from small numbers to about 1,800,000,000,000, and no longer go up by one. **They
+need 64 bits:** the SDKs, the C ABI, Swift, Kotlin and the API's description already have them, and a JSON number holds
+them exactly in JavaScript. Check only your own code: a backend that keeps the answer's `version` in a 32-bit column or
+integer must widen it before the upgrade. Use the number only to tell which of two is newer.
 
 Devices need no update. One that kept an old list (everyone's feed after its account got its own, an account's feed
 after its space was deleted) takes the right one the next time it asks: on pull to refresh or when it connects.
@@ -80,15 +80,19 @@ update of the whole `windows` table, a number in each row. The table has a row f
 usually this is short; with a row for each of millions of accounts, run it in a quiet hour. Reads go on meanwhile.
 A publish of a window waits until the migration has committed (on SQLite every write does).
 
-**Old and new nodes side by side** work, but an old node still counts as before. A window it publishes for the first
-time gets version 1, which devices that show everyone's window ignore until a new node publishes it again. When
-an old node deletes a space that held a window, devices may go on showing that window. So upgrade all nodes in one
-rolling restart, delete no such space until every node is new, and publish again any window first published meanwhile.
+**Old and new nodes side by side** work. An old node still counts as before, so a device may ignore a window that an old
+node publishes for the first time, or go on showing one whose space an old node deleted. Either ends with the next
+publish by a new node of the window the device should show.
 
 **Rolling back** by swapping the binary works, without restoring a backup: the older server adds one to the high
-versions, so devices keep taking them. The two limits of an old node above apply while it runs, and the migration
-doesn't run a second time after you upgrade again: a window with version 1 moves up with its next publish by a new
-node.
+versions, so devices keep taking them. What is said of an old node above applies while it runs.
+
+**Deleting a space** whose windows have keys of the app's (a post's comments, say) now also updates every account's
+window of the same stream, in the same transaction: with 100,000 of them, about 2 seconds in a debug build on SQLite.
+Streams that have only one of the two kinds aren't affected.
+
+**Window providers:** a device that showed a published window of a stream ignores the provider's answers for that
+subscription once the window is gone with its space. Before, it took them when the window had been published only once.
 
 ### Sign-out and local spaces on Swift and Kotlin (#213)
 

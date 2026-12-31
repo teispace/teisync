@@ -2214,7 +2214,7 @@ pub async fn windows_publish_and_read<S: SyncStore>(store: &S) {
     let first = NOW_MS as u64;
     assert_eq!(store.window_put(t, "feed", "", s, &recs, NOW_MS).await.unwrap(), first, "the time");
     let reversed: Vec<_> = recs.iter().rev().copied().collect();
-    assert_eq!(store.window_put(t, "feed", "", s, &reversed, NOW_MS + 50).await.unwrap(), first + 1, "one more");
+    assert_eq!(store.window_put(t, "feed", "", s, &reversed, NOW_MS).await.unwrap(), first + 1, "one more");
     let later = store.window_put(t, "feed", "account:x", s, &recs[..1], NOW_MS + 60).await.unwrap();
     assert_eq!(later, first + 60, "the time, after everyone's");
     let w = store.window_get(t, "feed", "").await.unwrap().unwrap();
@@ -3757,7 +3757,7 @@ pub async fn restore_marks_device_seqs<S: SyncStore>(store: &S) {
     assert_eq!(window_version(store, t, "feed", "account:x").await, Some(now + 60_000), "never down");
     // A node whose clock is at zero counts from one, and the window moves up once the clock is right. Here, as a restore
     // raises such a window too.
-    for (at, version) in [(0, 1), (0, 2), (NOW_MS, now), (NOW_MS + 5, now + 1)] {
+    for (at, version) in [(0, 1), (0, 2), (NOW_MS, now), (NOW_MS, now + 1), (NOW_MS + 5, now + 5)] {
         assert_eq!(store.window_put(t, "clock", "", s, &rec, at).await.unwrap(), version);
     }
     assert_ne!(epoch, old);
@@ -3835,9 +3835,10 @@ async fn window_version<S: SyncStore>(store: &S, t: TenantId, stream: &str, key:
     store.window_get(t, stream, key).await.unwrap().map(|w| w.version)
 }
 
-/// Window versions are ordered across the windows a reader is sent one after the other (design §6.4, #469): a first
-/// publish is above everyone's window whatever the node's clock says, and the windows readers fall back to go above
-/// a deleted one. No version goes down, and windows no reader falls back to keep theirs.
+/// Window versions are ordered across the windows a reader is sent one after the other (design §6.4, #469): a publish
+/// is above everyone's window whatever the node's clock says, and the windows readers fall back to go above a deleted
+/// one. No version goes down, windows no reader falls back to keep theirs, and one that is behind another is ahead with
+/// its first publish after that one's time.
 pub async fn window_versions_order_a_readers_windows<S: SyncStore>(store: &S) {
     let t = TenantId::new_random();
     let owner = Member { account: AccountId::new_random(), role: 1, state: MemberState::Active };
@@ -3862,7 +3863,7 @@ pub async fn window_versions_order_a_readers_windows<S: SyncStore>(store: &S) {
     assert_eq!(put("feed", "", k, at).await, now);
     assert_eq!(put("feed", "account:x", o, at - 60_000).await, now + 1);
     assert_eq!(put("feed", "post-1", p, at - 60_000).await, now + 1);
-    assert_eq!(put("feed", "account:x", o, at + 60_000).await, now + 2, "later publishes add one");
+    assert_eq!(put("feed", "account:x", o, at - 50_000).await, now + 2, "never down");
     // Another stream's or tenant's window doesn't count.
     assert_eq!(put("other", "account:x", k, at - 60_000).await, now - 60_000);
     let elsewhere = store.window_put(TenantId::new_random(), "feed", "account:x", k, &rec, at - 9).await.unwrap();
@@ -3880,12 +3881,12 @@ pub async fn window_versions_order_a_readers_windows<S: SyncStore>(store: &S) {
     for _ in 0..5 {
         put("feed", "post-1", p, at).await;
     }
-    assert_eq!(window_version(store, t, "feed", "post-1").await, Some(now + 6));
+    assert_eq!(window_version(store, t, "feed", "post-1").await, Some(now + 8), "above everyone's, then one more each");
     assert_eq!(put("feed", "post-2", k, at).await, now + 4);
     assert_eq!(put("feed", "account:z", k, at + 60_000).await, now + 60_000);
     store.space_delete(t, p, vec![]).await.unwrap();
-    assert_eq!(window_version(store, t, "feed", "").await, Some(now + 7));
-    assert_eq!(window_version(store, t, "feed", "account:y").await, Some(now + 7));
+    assert_eq!(window_version(store, t, "feed", "").await, Some(now + 9));
+    assert_eq!(window_version(store, t, "feed", "account:y").await, Some(now + 9));
     assert_eq!(window_version(store, t, "feed", "account:z").await, Some(now + 60_000), "already above: never down");
     assert_eq!(window_version(store, t, "feed", "post-2").await, Some(now + 4), "no reader falls back to it");
 
@@ -3893,7 +3894,20 @@ pub async fn window_versions_order_a_readers_windows<S: SyncStore>(store: &S) {
     store.account_erase(t, AccountId::new_random(), "account:z".into(), true, vec![]).await.unwrap();
     assert_eq!(window_version(store, t, "feed", "account:z").await, None);
     assert_eq!(window_version(store, t, "feed", "").await, Some(now + 60_001));
-    assert_eq!(window_version(store, t, "feed", "account:y").await, Some(now + 7));
+    assert_eq!(window_version(store, t, "feed", "account:y").await, Some(now + 9));
+
+    // The account's window by a node whose clock is five minutes ahead, then one with a key of the app's: that isn't
+    // compared with the accounts' (there may be many), so it starts below. Its next publish past that time is above.
+    let ahead = put("late", "account:y", k, at + 300_000).await;
+    assert_eq!(put("late", "post-1", k, at).await, now);
+    assert!(put("late", "post-1", k, at + 300_001).await > ahead);
+    // Everyone's window behind the account's, published on: above that too, so readers of either take it.
+    assert_eq!(put("late", "", k, at).await, now);
+    assert_eq!(put("late", "", k, at + 300_002).await, now + 300_002);
+    // An account's window behind everyone's: above with its next publish, whatever the clock.
+    assert_eq!(put("late", "account:w", k, at).await, now + 300_003);
+    assert_eq!(put("late", "", k, at + 600_000).await, now + 600_000);
+    assert_eq!(put("late", "account:w", k, at).await, now + 600_001);
 }
 
 /// Deleting a space removes all of it, and names the files no other space holds.

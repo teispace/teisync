@@ -31,8 +31,8 @@ use teisync_storage::{
     SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
     SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
     StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
-    StoredWindow, SupportChange, SupportRequest, SyncStore, WINDOW_VERSIONS_FROM, expired_plan, outbox_error,
-    outbox_ids, plan_commit, plan_kv, reindex_plan, storage_size,
+    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit,
+    plan_kv, reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -2116,10 +2116,9 @@ impl SyncStore for SqliteStore {
                              ?5, ?6)
                      ON CONFLICT (tenant_id, stream, key) DO UPDATE
                      SET space_id = excluded.space_id, ids = excluded.ids, updated_ms = excluded.updated_ms,
-                         version = CASE WHEN windows.version < ?7 THEN max(windows.version + 1, excluded.version)
-                                        ELSE windows.version + 1 END
+                         version = max(windows.version + 1, excluded.version)
                      RETURNING version",
-                    params![t.as_bytes(), stream, key, s.as_bytes(), list, now_ms, WINDOW_VERSIONS_FROM],
+                    params![t.as_bytes(), stream, key, s.as_bytes(), list, now_ms],
                     |r| r.get(0),
                 )
                 .db()?;
@@ -3701,17 +3700,20 @@ impl SyncStore for SqliteStore {
                 key,
             )
             .db()?;
-            let gone = tx
-                .prepare_cached(
-                    "SELECT stream, key GLOB 'account:*', max(version) FROM windows
-                     WHERE tenant_id = ?1 AND space_id = ?2 AND key <> '' GROUP BY 1, 2",
-                )
-                .db()?
-                .query_map(key, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .db()?
-                .collect::<Result<Vec<_>, _>>()
-                .db()?;
+            let mut gone: Vec<(String, bool, i64)> = Vec::new();
             for table in SPACE_TABLES {
+                if table == "windows" {
+                    gone = tx
+                        .prepare_cached(
+                            "SELECT stream, key GLOB 'account:*', max(version) FROM windows
+                             WHERE tenant_id = ?1 AND space_id = ?2 AND key <> '' GROUP BY 1, 2",
+                        )
+                        .db()?
+                        .query_map(key, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .db()?
+                        .collect::<Result<Vec<_>, _>>()
+                        .db()?;
+                }
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1 AND space_id = ?2"), key).db()?;
             }
             raise_windows(&tx, t, &gone)?;

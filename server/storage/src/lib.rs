@@ -97,5 +97,5 @@ pub use types::{
     ShareLink, ShareLive, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits,
     SpaceMode, SpaceStatus, SpaceUpdate, StorageSize, StoreCaps, StoredChange, StoredDevice, StoredFeed,
     StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange, SupportRequest, SupportState,
-    TableSize, WINDOW_VERSIONS_FROM, feed_stats, outbox_error, outbox_ids, storage_size, window_ids, window_ids_from,
+    TableSize, feed_stats, outbox_error, outbox_ids, storage_size, window_ids, window_ids_from,
 };

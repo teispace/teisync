@@ -102,7 +102,12 @@ async fn windows_of_the_older_build_move_up() {
     // The older node publishes an account's first window beside the newer one.
     old_node("account:y", 1, at + 20);
     assert_eq!(store.window_put(t, "feed", "account:y", s, &[], at - 5).await.unwrap(), at as u64 + 1);
-    assert_eq!(store.window_put(t, "feed", "account:y", s, &[], at + 30).await.unwrap(), at as u64 + 2);
+    // It deletes a space with an account's window and doesn't raise everyone's: the next publish of that is above.
+    let deleted = store.window_put(t, "feed", "account:z", s, &[], at + 5_000).await.unwrap();
+    let conn = rusqlite::Connection::open(&db.0).unwrap();
+    conn.execute("DELETE FROM windows WHERE key = 'account:z'", []).unwrap();
+    drop(conn);
+    assert!(store.window_put(t, "feed", "", s, &[], at + 6_000).await.unwrap() > deleted);
 }
 
 /// Finding a large row costs as much as reading it, so records past the size asked for aren't looked at.

@@ -34,8 +34,8 @@ use teisync_storage::{
     SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
     SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
     StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow,
-    SupportChange, SupportRequest, SyncStore, WINDOW_VERSIONS_FROM, expired_plan, feed_stats, outbox_error,
-    plan_commit, plan_kv, reindex_plan, storage_size,
+    SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, plan_commit, plan_kv,
+    reindex_plan, storage_size,
 };
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{FromSql, ToSql};
@@ -4047,11 +4047,9 @@ impl SyncStore for PgStore {
                              $5, $6)
                      ON CONFLICT (tenant_id, stream, key) DO UPDATE
                      SET space_id = excluded.space_id, ids = excluded.ids, updated_ms = excluded.updated_ms,
-                         version = CASE WHEN windows.version < $7
-                                        THEN greatest(windows.version + 1, excluded.version)
-                                        ELSE windows.version + 1 END
+                         version = greatest(windows.version + 1, excluded.version)
                      RETURNING version",
-                    &[&&t.as_bytes()[..], &stream, &key, &&s.as_bytes()[..], &list, &now_ms, &WINDOW_VERSIONS_FROM],
+                    &[&&t.as_bytes()[..], &stream, &key, &&s.as_bytes()[..], &list, &now_ms],
                 )
                 .await
                 .pg()?;
@@ -4240,15 +4238,18 @@ impl SyncStore for PgStore {
                  ON CONFLICT (tenant_id, account_id, space_id) DO UPDATE SET at_ms = excluded.at_ms"
             );
             tx.execute(depart, &key).await.pg()?;
-            let gone = tx
-                .query(
-                    "SELECT stream, key LIKE 'account:%', max(version) FROM windows
-                     WHERE tenant_id = $1 AND space_id = $2 AND key <> '' GROUP BY 1, 2 ORDER BY 1, 2",
-                    &key,
-                )
-                .await
-                .pg()?;
+            let mut gone = Vec::new();
             for table in SPACE_TABLES {
+                if table == "windows" {
+                    gone = tx
+                        .query(
+                            "SELECT stream, key LIKE 'account:%', max(version) FROM windows
+                             WHERE tenant_id = $1 AND space_id = $2 AND key <> '' GROUP BY 1, 2 ORDER BY 1, 2",
+                            &key,
+                        )
+                        .await
+                        .pg()?;
+                }
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND space_id = $2"), &key).await.pg()?;
             }
             // After the deletes: `mark_restored` locks device sequences before windows too.

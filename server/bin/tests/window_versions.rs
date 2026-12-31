@@ -114,9 +114,21 @@ async fn everyones_window_comes_back_when_the_accounts_goes() {
     assert!(eventually(|| shown(&c, id) == [Value::from("for all")]).await, "{:?}", c.window(id));
 }
 
-/// A server restored to before a feed's last publishes: its devices show the next one it publishes.
+/// A server restored to before a feed's last publishes: its devices show the restored feed, and the next one it
+/// publishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restored_servers_next_window_shows() {
+    after_a_restore(true).await;
+}
+
+/// The same when nobody ran `new-epoch` after the restore: the device doesn't take the restored feed, which is older
+/// than its own as far as it can tell, but does take the next one published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_servers_next_window_shows_without_a_new_epoch() {
+    after_a_restore(false).await;
+}
+
+async fn after_a_restore(new_epoch: bool) {
     // On SQLite even in the MySQL and Postgres jobs: the restore copies the database file.
     let sqlite = common::Options { sqlite: true, ..common::Options::default() };
     let mut server = common::start_with(SCHEMA, &sqlite).await;
@@ -136,11 +148,17 @@ async fn a_restored_servers_next_window_shows() {
     drop(c);
 
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
-    common::restore_db(&server.dir, &backup);
+    if new_epoch {
+        common::restore_db(&server.dir, &backup);
+    } else {
+        common::copy_db(&backup, &server.dir.join("data.db"));
+    }
     server.restart(&sqlite).await;
-    // The restored feed first, though the device had a later one.
     let c = open(&server, &me, "device.db");
-    assert!(eventually(|| shown(&c, id) == [Value::from("before")]).await, "{:?}", c.window(id));
+    if new_epoch {
+        // The restored feed first, though the device had a later one.
+        assert!(eventually(|| shown(&c, id) == [Value::from("before")]).await, "{:?}", c.window(id));
+    }
     publish(&server.addr, "feed", None, space, &[&ids[2]]).await;
     assert!(eventually(|| shown(&c, id) == [Value::from("after")]).await, "{:?}", c.window(id));
 }

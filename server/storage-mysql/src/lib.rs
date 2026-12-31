@@ -38,8 +38,8 @@ use teisync_storage::{
     SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
     SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
     StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow,
-    SupportChange, SupportRequest, SyncStore, WINDOW_VERSIONS_FROM, expired_plan, feed_stats, outbox_error, outbox_ids,
-    plan_commit, plan_kv, reindex_plan, storage_size,
+    SupportChange, SupportRequest, SyncStore, expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit, plan_kv,
+    reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -4089,23 +4089,13 @@ impl SyncStore for MyStore {
                 .await
                 .my()?
             };
-            let first = now_ms.max(everyones.unwrap_or(0) + 1);
+            let least = now_ms.max(everyones.unwrap_or(0) + 1);
             tx.exec_drop(
                 "INSERT INTO windows (tenant_id, stream, `key`, space_id, version, ids, updated_ms)
                  VALUES (?, ?, ?, ?, ?, ?, ?) AS new
                  ON DUPLICATE KEY UPDATE space_id = new.space_id, ids = new.ids, updated_ms = new.updated_ms,
-                     version = CASE WHEN windows.version < ? THEN greatest(windows.version + 1, new.version)
-                                    ELSE windows.version + 1 END",
-                (
-                    b(t.as_bytes()),
-                    stream,
-                    key,
-                    b(s.as_bytes()),
-                    int(first),
-                    Value::Bytes(list),
-                    int(now_ms),
-                    int(WINDOW_VERSIONS_FROM),
-                ),
+                     version = greatest(windows.version + 1, new.version)",
+                (b(t.as_bytes()), stream, key, b(s.as_bytes()), int(least), Value::Bytes(list), int(now_ms)),
             )
             .await
             .my()?;
@@ -4436,16 +4426,19 @@ impl SyncStore for MyStore {
                  ON DUPLICATE KEY UPDATE at_ms = d.at_ms"
             );
             tx.exec_drop(depart, (b(t.as_bytes()), b(s.as_bytes()), b(s.as_bytes()))).await.my()?;
-            let gone: Vec<(String, bool, i64)> = tx
-                .exec(
-                    "SELECT stream, `key` LIKE 'account:%' AS accounts, max(version) FROM windows
-                     WHERE tenant_id = ? AND space_id = ? AND `key` <> '' GROUP BY stream, accounts
-                     ORDER BY stream, accounts",
-                    key.clone(),
-                )
-                .await
-                .my()?;
+            let mut gone: Vec<(String, bool, i64)> = Vec::new();
             for table in SPACE_TABLES {
+                if table == "windows" {
+                    gone = tx
+                        .exec(
+                            "SELECT stream, `key` LIKE 'account:%' AS accounts, max(version) FROM windows
+                             WHERE tenant_id = ? AND space_id = ? AND `key` <> '' GROUP BY stream, accounts
+                             ORDER BY stream, accounts",
+                            key.clone(),
+                        )
+                        .await
+                        .my()?;
+                }
                 tx.exec_drop(format!("DELETE FROM {table} WHERE tenant_id = ? AND space_id = ?"), key.clone())
                     .await
                     .my()?;
