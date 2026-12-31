@@ -4445,12 +4445,13 @@ impl SyncStore for MyStore {
                 )
                 .await
                 .my()?;
-            raise_windows(&mut tx, t, &gone).await?;
             for table in SPACE_TABLES {
                 tx.exec_drop(format!("DELETE FROM {table} WHERE tenant_id = ? AND space_id = ?"), key.clone())
                     .await
                     .my()?;
             }
+            // After the deletes: `mark_restored` locks device sequences before windows too.
+            raise_windows(&mut tx, t, &gone).await?;
             let detach = concat!(
                 "UPDATE spaces SET parent = NULL, changed_ms = ",
                 now_ms!(),

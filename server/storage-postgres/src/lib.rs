@@ -4248,10 +4248,11 @@ impl SyncStore for PgStore {
                 )
                 .await
                 .pg()?;
-            raise_windows(&tx, t, &gone).await?;
             for table in SPACE_TABLES {
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND space_id = $2"), &key).await.pg()?;
             }
+            // After the deletes: `mark_restored` locks device sequences before windows too.
+            raise_windows(&tx, t, &gone).await?;
             let detach = concat!(
                 "UPDATE spaces SET parent = NULL, changed_ms = ",
                 now_ms!(),

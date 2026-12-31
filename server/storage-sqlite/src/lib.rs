@@ -3711,10 +3711,10 @@ impl SyncStore for SqliteStore {
                 .db()?
                 .collect::<Result<Vec<_>, _>>()
                 .db()?;
-            raise_windows(&tx, t, &gone)?;
             for table in SPACE_TABLES {
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1 AND space_id = ?2"), key).db()?;
             }
+            raise_windows(&tx, t, &gone)?;
             tx.execute(
                 concat!(
                     "UPDATE spaces SET parent = NULL, changed_ms = ",
