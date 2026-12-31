@@ -495,7 +495,7 @@ async fn after_a_restore_an_old_ride_its_writer_may_only_create_still_comes_back
 
     // The backup held everything; only the server's epoch is new.
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
-    new_epoch(&server);
+    common::new_epoch(&server.dir);
     server.restart(&options).await;
     let (ana, bo) = (
         reopen(&server, &schema, &names[0], &accounts[0]).await,
@@ -727,31 +727,6 @@ async fn an_app_update_that_drops_load_brings_a_private_spaces_old_rides_back() 
     assert_eq!((field(&bo, space, old, "likes"), points(&bo, space, old)), (Some(Value::I64(2)), 20));
 }
 
-/// The server's database, copied from `from` to `to` in its directory (the server is down).
-fn copy_db(server: &common::Running, from: &str, to: &str) {
-    for suffix in ["", "-wal", "-shm"] {
-        let path = |name: &str| server.dir.join(format!("{name}{suffix}"));
-        let _ = std::fs::remove_file(path(to));
-        if path(from).exists() {
-            std::fs::copy(path(from), path(to)).unwrap();
-        }
-    }
-}
-
-/// Gives the server's own SQLite file a new epoch, as after a restore (the server is down). Not the shared database
-/// `TEISYNC_DATABASE_URL` names in some CI jobs: these tests' servers stay off it, and would keep their old epoch.
-fn new_epoch(server: &common::Running) {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
-        .arg("new-epoch")
-        .arg(server.dir.join("teisync.toml"))
-        .env_remove("TEISYNC_DATABASE_URL")
-        .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
-        .env("RUST_LOG", "warn")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-}
-
 /// Bo opens an old ride of a readable space right after the server was restored to before Ana's last edit of it, which
 /// Bo's device had seen: it comes back without the edit. Ana's device pushes the edit again, and Bo's takes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -773,7 +748,8 @@ async fn a_ride_opened_after_a_restore_takes_the_edit_it_lost_when_it_goes_again
     let old = old_ride(&ana, &bo, space).await;
     drop((ana, bo));
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
-    copy_db(&server, "data.db", "backup.db");
+    let backup = server.dir.join("backup.db");
+    common::copy_db(&server.dir.join("data.db"), &backup);
 
     // After the backup: Ana edits the old ride, and Bo's device reads the edit without holding the ride.
     server.restart(&options).await;
@@ -792,8 +768,7 @@ async fn a_ride_opened_after_a_restore_takes_the_edit_it_lost_when_it_goes_again
 
     // The restore, with Ana's device away.
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
-    copy_db(&server, "backup.db", "data.db");
-    new_epoch(&server);
+    common::restore_db(&server.dir, &backup);
     server.restart(&options).await;
     let bo = reopen(&server, SCHEMA, &names[1], &keys[1]).await;
     let row = bo.open_record(space, "ride", old).await.unwrap().unwrap();
