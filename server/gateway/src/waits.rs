@@ -95,6 +95,14 @@ impl Waits {
         self.waiting.iter().map(|(id, _)| *id)
     }
 
+    /// What subscription `id` asked for and waits to be sent.
+    pub(crate) fn asked(&self, id: u64) -> Option<&WindowAsk> {
+        self.waiting.iter().find(|(w, _)| *w == id).and_then(|(_, read)| match read {
+            WindowRead::Ask(asked) => Some(&asked.0),
+            WindowRead::Again => None,
+        })
+    }
+
     /// Whether subscription `id` waits.
     pub(crate) fn has(&self, id: u64) -> bool {
         self.ids().any(|w| w == id)

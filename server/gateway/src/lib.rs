@@ -352,18 +352,40 @@ struct WindowAsk {
     start: Instant,
 }
 
-/// The subscriptions of a connection the app's backend is ranking ([`MAX_PROVIDED_IN_FLIGHT`] at most), and those
-/// waiting their turn, in order.
+/// The subscriptions of a connection the app's backend is ranking, each with the number of its ask, its stream and its
+/// parameters, and those waiting their turn, in order.
 #[derive(Default)]
 struct ProviderAsks {
-    asking: HashSet<u64>,
+    asking: HashMap<u64, (u64, String, BTreeMap<String, Value>)>,
     waiting: VecDeque<WindowAsk>,
+    /// The answers on the way ([`MAX_PROVIDED_IN_FLIGHT`] at most), also those nobody waits for any more.
+    on_the_way: usize,
+    last: u64,
+}
+
+impl ProviderAsks {
+    /// The stream and parameters subscription `id` was last asked for, while they are being ranked or wait to be.
+    fn asked(&self, id: u64) -> Option<(&String, &BTreeMap<String, Value>)> {
+        let waiting = self.waiting.iter().find(|w| w.id == id).map(|w| (&w.stream, &w.params));
+        waiting.or_else(|| self.asking.get(&id).map(|(_, stream, params)| (stream, params)))
+    }
+
+    /// The answer to ask `number` came; whether subscription `id` still waits for that one.
+    fn answered(&mut self, id: u64, number: u64) -> bool {
+        self.on_the_way = self.on_the_way.saturating_sub(1);
+        let current = self.asking.get(&id).is_some_and(|(asked, ..)| *asked == number);
+        if current {
+            self.asking.remove(&id);
+        }
+        current
+    }
 }
 
 /// A connection's windows being ranked by the app's backend: answers arrive on `tx`'s channel; `asks` holds the
 /// subscriptions waiting for one (an unsubscribe takes its id out, and its answer is dropped).
 struct Provided {
-    tx: mpsc::Sender<ProvidedAnswer>,
+    /// Each with the number of its ask.
+    tx: mpsc::Sender<(u64, ProvidedAnswer)>,
     asks: std::sync::Mutex<ProviderAsks>,
 }
 
@@ -1036,7 +1058,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         }
         let (win_tx, mut win_rx) = mpsc::channel::<u64>(self.bounds.send_frames);
         let mut windows = LiveWindows::default();
-        let (provided_tx, mut provided_rx) = mpsc::channel::<ProvidedAnswer>(MAX_PROVIDED_IN_FLIGHT);
+        let (provided_tx, mut provided_rx) = mpsc::channel::<(u64, ProvidedAnswer)>(MAX_PROVIDED_IN_FLIGHT);
         let provided = Provided { tx: provided_tx, asks: std::sync::Mutex::default() };
         let (rule_tx, mut rule_rx) = mpsc::channel::<RulePoke>(self.bounds.send_frames);
         let mut rules = LiveRules::default();
@@ -1129,9 +1151,9 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
                         return;
                     }
                 }
-                Some((ask, ranked)) = provided_rx.recv() => {
+                Some((number, (ask, ranked))) = provided_rx.recv() => {
                     // The app's backend ranked a window the device subscribed to; the next one waiting asks now.
-                    let asked = provided.asks().asking.remove(&ask.id);
+                    let asked = provided.asks().answered(ask.id, number);
                     self.ask_waiting(&session, &provided);
                     if !asked {
                         continue;
@@ -1571,11 +1593,10 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let (held, ranking) = {
             let asks = subs.provided.asks();
             let new = |i: &u64| !subs.windows.0.contains_key(i);
-            let ranking = asks.asking.iter().filter(|i| new(i)).count()
+            let ranking = asks.asking.keys().filter(|i| new(i)).count()
                 + asks.waiting.iter().filter(|w| new(&w.id)).count()
                 + conn.waits.ids().filter(new).count();
-            let held =
-                |i: &u64| asks.asking.contains(i) || asks.waiting.iter().any(|w| w.id == *i) || conn.waits.has(*i);
+            let held = |i: &u64| asks.asked(*i).is_some() || conn.waits.has(*i);
             (if let Outgoing::Subscribe { id, .. } = &msg { held(id) } else { false }, ranking)
         };
         if let Outgoing::Subscribe { id, .. } = &msg
@@ -1592,6 +1613,8 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         let other = |s: &String, p: &BTreeMap<String, Value>| (s, p) != (&stream, &params);
         if subs.rules.0.get(&id).is_some_and(|live| other(&live.stream, &live.params))
             || subs.windows.0.get(&id).is_some_and(|(s, p, ..)| other(s, p))
+            || conn.waits.asked(id).is_some_and(|ask| other(&ask.stream, &ask.params))
+            || subs.provided.asks().asked(id).is_some_and(|(s, p)| other(s, p))
         {
             // The id stands for something else from now on.
             subs.forget(&mut conn.waits, id);
@@ -1646,7 +1669,7 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
         {
             let mut asks = provided.asks();
             // Asked again while its answer is on the way: that answer serves both.
-            if asks.asking.contains(&ask.id) {
+            if asks.asking.contains_key(&ask.id) {
                 return;
             }
             // Asked again while waiting its turn: the latest ask takes its place.
@@ -1663,13 +1686,16 @@ impl<S: SyncStore, A: Authenticator, B: Bus> Gateway<S, A, B> {
     /// on the way.
     fn ask_waiting(&self, session: &Session, provided: &Provided) {
         let mut asks = provided.asks();
-        while asks.asking.len() < MAX_PROVIDED_IN_FLIGHT {
+        while asks.on_the_way < MAX_PROVIDED_IN_FLIGHT {
             let Some(ask) = asks.waiting.pop_front() else { break };
-            asks.asking.insert(ask.id);
+            asks.last += 1;
+            asks.on_the_way += 1;
+            let number = asks.last;
+            asks.asking.insert(ask.id, (number, ask.stream.clone(), ask.params.clone()));
             let (server, tx, session) = (self.server.clone(), provided.tx.clone(), session.clone());
             tokio::spawn(async move {
                 let ranked = server.rank_window(&session, ask.id, &ask.stream, &ask.params).await;
-                let _ = tx.send((ask, ranked)).await;
+                let _ = tx.send((number, (ask, ranked))).await;
             });
         }
     }

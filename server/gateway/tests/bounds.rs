@@ -551,6 +551,56 @@ async fn an_accounts_devices_stay_connected_through_a_burst() {
     }
 }
 
+/// An id asked for something else while its window waits for memory stands for that from then on: first a rule stream that
+/// couldn't be read at once, then a window the app's backend ranks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_window_that_waits_goes_when_its_id_is_asked_for_something_else() {
+    let mut config = teisync_server_core::Config::default();
+    config.limits.reads.wait = Duration::from_millis(500);
+    let f = ranked_fixture("team", Bounds::default(), config, Some(Arc::default())).await;
+    f.gw.publish_window(f.tenant, "feed", "", f.space, &[]).await.unwrap();
+    let account = ReadBy::Account(f.tenant, account_id(f.tenant, ISS, "rider-1"));
+    let (mut ws, mut codec) = raw(&f).await;
+    settled(&mut ws, &mut codec).await;
+
+    let taken = f.gw.server.reads().reserve(account, u64::MAX).await.unwrap();
+    send(&mut ws, &mut codec, ask(1, "feed", &[])).await;
+    send(&mut ws, &mut codec, ask(1, "all", &[])).await;
+    settled(&mut ws, &mut codec).await;
+    drop(taken);
+    loop {
+        match next(&mut ws, &mut codec).await.unwrap() {
+            Incoming::StreamStatus { id: 1, .. } => break,
+            m => assert!(!matches!(m, Incoming::Window { .. } | Incoming::StreamError { .. }), "{m:?}"),
+        }
+    }
+
+    let taken = f.gw.server.reads().reserve(account, u64::MAX).await.unwrap();
+    send(&mut ws, &mut codec, ask(2, "feed", &[])).await;
+    send(&mut ws, &mut codec, ask(2, "ranked", &["slow"])).await;
+    settled(&mut ws, &mut codec).await;
+    drop(taken);
+    let m = answer(&mut ws, &mut codec).await;
+    assert!(matches!(m, Incoming::StreamError { id: 2, kind: ErrorKind::NotFound, .. }), "{m:?}");
+}
+
+/// The app's backend answers a subscription's first ask after its id was asked for another list: only the second's
+/// comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_ranking_is_not_taken_for_another_asks() {
+    let config = teisync_server_core::Config::default();
+    let ranker = Arc::new(Ranker::default());
+    let f = ranked_fixture("notes", Bounds::default(), config, Some(ranker.clone())).await;
+    ranker.0.set(f.space).unwrap();
+    let (mut ws, mut codec) = raw(&f).await;
+    settled(&mut ws, &mut codec).await;
+    send(&mut ws, &mut codec, ask(1, "ranked", &["slow"])).await;
+    settled(&mut ws, &mut codec).await;
+    send(&mut ws, &mut codec, ask(1, "ranked", &[])).await;
+    let m = answer(&mut ws, &mut codec).await;
+    assert!(matches!(m, Incoming::Window { id: 1, .. }), "the first ask's: {m:?}");
+}
+
 /// With its account's memory for reads taken, a device's requests are refused with a time to come back, about the pull
 /// or the connection. A live update it can't be sent is tried again, and closes the connection when memory stays taken.
 /// With memory free, all is as ever.
