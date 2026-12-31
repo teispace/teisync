@@ -2678,7 +2678,8 @@ fn kv_digest(coll: CollectionId, key: &[u8]) -> [u8; 16] {
 }
 
 /// How long after a restore a device with no sequence in a space may start past a gap: as long as devices keep
-/// what they pushed (14 days, `teisync_store::ACKED_RETAIN_MS`). A marked sequence may skip once at any time.
+/// what they pushed (14 days, `teisync_store::ACKED_RETAIN_MS`). A marked sequence may skip once at any time. As long
+/// too, an account without a membership may be one the restore lost ([`Server::pull_keys`]).
 const RESTORE_GRACE_MS: u64 = 14 * 86_400_000;
 
 /// Whether the first of `device`'s changes the space hasn't seen leaves a gap after its last stored device seq. After

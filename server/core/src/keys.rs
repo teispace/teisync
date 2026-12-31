@@ -61,7 +61,7 @@ use teisync_storage::{
     NewKeyEvent, NewSpace, ParentUpdate, RecoveryPut, SpaceMode, StoreError, SyncStore,
 };
 
-use crate::{CoreError, ROLE_ADMIN, Server, Session};
+use crate::{CoreError, RESTORE_GRACE_MS, ROLE_ADMIN, Server, Session};
 
 /// The most key events in one post.
 pub const MAX_KEY_EVENTS: usize = 1000;
@@ -1467,11 +1467,16 @@ impl<S: SyncStore> Server<S> {
     }
 
     /// The key events after `after` for this session's account, closed by an empty event; a `KeyPoke` follows
-    /// when more remain.
+    /// when more remain. An account the server doesn't know in the space is refused with `not_found` for 14 days after
+    /// a restore, which may have lost its addition (a member's device posts that back); else, and always for one that
+    /// was removed or left, with `forbidden`.
     pub async fn pull_keys(&self, session: &Session, space: SpaceId, after: Seq) -> Result<Vec<Incoming>, CoreError> {
         let member = self.store.membership(session.tenant, space, session.account).await?;
         // Invited accounts read the key log too: it holds their invitation and the keys wrapped to them.
-        if !member.is_some_and(|m| matches!(m.state, MemberState::Active | MemberState::Invited)) {
+        if !member.as_ref().is_some_and(|m| matches!(m.state, MemberState::Active | MemberState::Invited)) {
+            if member.is_none() && self.restored_lately().await? {
+                return Err(refused(ErrorKind::NotFound, "not a member of this space since the server was restored"));
+            }
             return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
         }
         let mut page =
@@ -1497,6 +1502,13 @@ impl<S: SyncStore> Server<S> {
         }
         out.extend(key_run(space, after, events, page.upto, true));
         Ok(out)
+    }
+
+    /// Whether the database was restored within [`RESTORE_GRACE_MS`].
+    async fn restored_lately(&self) -> Result<bool, CoreError> {
+        let since = self.clock.now_ms().saturating_sub(RESTORE_GRACE_MS);
+        let restored = self.store.restore_state().await?.restored_ms;
+        Ok(restored.and_then(|at| u64::try_from(at).ok()).is_some_and(|at| at >= since))
     }
 
     /// A `KeyPoke` for each of the account's spaces that has key events (after a connection lost some).

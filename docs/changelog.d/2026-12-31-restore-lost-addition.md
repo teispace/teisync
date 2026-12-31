@@ -1,0 +1,2 @@
+change: §6.5: after a restore a key pull for an account the server has no membership of is refused with `not_found` for 14 days, and the device keeps the space, and what was written in it, until a member's device posts the addition back
+why: a device that came back before the member who posts its account's addition dropped the space: its unsynced changes, and those the restore had lost, were undone and went to "Couldn't sync", and didn't sync once the account was back

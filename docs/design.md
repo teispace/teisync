@@ -1205,7 +1205,13 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       never saw its own removal), or one that lacks a box move only its account can make again. That is the same
       cost as a server that never comes back: the members move the space to a new one. A whole handshake list that
       leaves out a space still reading its key log doesn't drop it (the account's membership may be on its way back);
-      a refused key pull ends that.
+      a refused key pull ends that, except one refused with `not_found`: for 14 days after a restore the server
+      answers so when it has no membership of the account in the space at all, as the restore may have lost its
+      addition. The device then keeps the space, what it holds of it and the changes waiting there, seals nothing,
+      and asks again with each list, until a member's device has posted the addition back. An account that was removed
+      or left has a membership that says so, and is refused with `forbidden` at once, as anyone is after the 14 days;
+      the next whole list then drops the space (§8b). A space deleted before the restore looks the same as a lost
+      addition, so a device that hadn't heard of it keeps it until then too.
     - What goes back after the entries: each device's certificate (posted once the read settles, not while it
       reads, nor while events the device posted are still on their way to it: each post is an entry every device
       reads through) and the certificates it verified of accounts the log names, the key of each epoch as wrapped to

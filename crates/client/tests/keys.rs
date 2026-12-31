@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use teisync_client::{Action, Event, Incoming, Keyring, Outgoing, StoreKeyring, SyncEngine};
+use teisync_client::{About, Action, Event, Incoming, Keyring, Outgoing, StoreKeyring, SyncEngine, WelcomeFeed};
 use teisync_crypto::keys::AccountKeys;
-use teisync_foundation::{Seq, SpaceId, SystemClock};
+use teisync_foundation::{AccountId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus, SystemClock};
 use teisync_schema::Schema;
 use teisync_store::Store;
 
@@ -78,4 +78,93 @@ fn key_events_apply_in_order_and_gaps_pull() {
     let again = Incoming::KeyEvent { space, seq: Seq(1), prev: Seq(0), payload: events[0].clone() };
     assert_eq!(sent(&step(&mut store, Event::Received(again))), NONE);
     assert_eq!(ring.key_cursor(space), Some(Seq(5)));
+}
+
+/// A restore lost the account's addition to a private space: the server doesn't know the account there (`not_found`).
+/// The device keeps the space with what was written in it, and asks again at each handshake. Once the server says the
+/// account is out (`forbidden`), the next list without the space drops it.
+#[test]
+fn a_space_whose_addition_a_restore_lost_stays_until_the_server_says_the_account_is_out() {
+    lost_addition(false);
+    lost_addition(true);
+}
+
+fn lost_addition(feed: bool) {
+    let schema = r#"
+        version = 1
+        [collections.note]
+        id = 1
+        fields = { body = { tag = 1, type = "text" } }
+    "#;
+    let schema = Arc::new(Schema::from_toml(schema).unwrap());
+    let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+    let ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap());
+    let mut engine = SyncEngine::new(1).with_keyring(ring.clone());
+    let space = SpaceId::new_v7(1);
+    for (i, e) in ring.create_events(space, 1).unwrap().iter().enumerate() {
+        ring.receive(&mut store, space, Seq(i as u64 + 1), e).unwrap();
+    }
+    let grant = SpaceGrant {
+        space,
+        kind: "notes".into(),
+        mode: SpaceMode::Private,
+        status: SpaceStatus::Active,
+        role: 1,
+        parent: None,
+    };
+    let mut now = 0;
+    let mut connect = |store: &mut Store, spaces: Vec<SpaceGrant>, epoch: u8, answer: Option<ErrorKind>| {
+        now += 100_000;
+        engine.handle(store, now, Event::Disconnected).unwrap();
+        engine.handle(store, now, Event::Start).unwrap();
+        now += 100_000;
+        engine.handle(store, now, Event::Tick).unwrap();
+        let hello = sent(&engine.handle(store, now, Event::Connected).unwrap());
+        // After a list that left out a space kept here, the whole list again.
+        let whole = matches!(&hello[..], [Outgoing::Hello { account, .. }] if account.as_deref() != Some(b"cursor"));
+        let list = WelcomeFeed {
+            cursor: b"cursor".to_vec(),
+            partial: false,
+            left: vec![],
+            digest: None,
+            heads: vec![(Seq::ZERO, Seq::ZERO); spaces.len()],
+        };
+        let welcome = Incoming::Welcome {
+            server_ms: now,
+            account: AccountId::from_bytes([1; 16]),
+            spaces,
+            feed: feed.then(|| Box::new(list)),
+            backend_epoch: [epoch; 16],
+        };
+        let mut out = sent(&engine.handle(store, now, Event::Received(welcome)).unwrap());
+        if let Some(kind) = answer {
+            let about = Some(About::PullKeys(space));
+            let refused = Incoming::Error { kind, message: "no".into(), about, retry_after_ms: 0 };
+            out.extend(sent(&engine.handle(store, now, Event::Received(refused)).unwrap()));
+        }
+        (
+            out.contains(&Outgoing::PullKeys { space, after: Seq::ZERO }),
+            out.iter().any(|m| matches!(m, Outgoing::Push { .. })),
+            whole,
+        )
+    };
+    connect(&mut store, vec![grant], 1, None);
+    let (note, _) = store.write(space, |w| w.create("note", [("body", "mine".into())])).unwrap();
+
+    if feed {
+        // The restored server doesn't take the cursor: the device connects again without it.
+        assert!(!connect(&mut store, vec![], 2, None).2);
+    }
+    for _ in 0..3 {
+        let (asked, pushed, whole) = connect(&mut store, vec![], 2, Some(ErrorKind::NotFound));
+        assert!(asked && !pushed && whole);
+        assert!(store.get(space, "note", note).unwrap().is_some());
+        assert_eq!((store.pending(space, 10).unwrap().len(), store.left_spaces().unwrap().len()), (1, 0));
+        assert_eq!(store.grants().unwrap().len(), 1);
+    }
+    assert!(connect(&mut store, vec![], 2, Some(ErrorKind::Forbidden)).0);
+    assert_eq!(store.left_spaces().unwrap().len(), 0);
+    connect(&mut store, vec![], 2, None);
+    assert_eq!((store.left_spaces().unwrap().len(), store.couldnt_sync().unwrap().len()), (1, 1));
+    assert!(store.get(space, "note", note).unwrap().is_none() && ring.resyncing().is_empty());
 }
