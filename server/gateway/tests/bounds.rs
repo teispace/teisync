@@ -347,7 +347,7 @@ async fn windows_wait_for_memory_beside_the_connection() {
     let mut config = teisync_server_core::Config::default();
     config.limits.reads.wait = Duration::from_secs(3);
     let f = fixture_of("notes", Bounds { max_subscriptions: 3, ..Bounds::default() }, config).await;
-    f.gw.publish_window(f.tenant, "feed", "", f.space, &[]).await.unwrap();
+    let mut version = f.gw.publish_window(f.tenant, "feed", "", f.space, &[]).await.unwrap();
     let account = ReadBy::Account(f.tenant, account_id(f.tenant, ISS, "rider-1"));
     let take = async || f.gw.server.reads().reserve(account, u64::MAX).await.unwrap();
     let subscribe = |id| Outgoing::Subscribe {
@@ -381,7 +381,7 @@ async fn windows_wait_for_memory_beside_the_connection() {
     send(&mut ws, &mut codec, subscribe(4)).await;
     assert!(matches!(answer(&mut ws, &mut codec).await, Incoming::StreamError { id: 4, kind: ErrorKind::Quota, .. }));
     send(&mut ws, &mut codec, Outgoing::Unsubscribe { id: 3 }).await;
-    for version in 1..=2 {
+    for _ in 0..2 {
         pinged(&mut ws, &mut codec).await;
         drop(taken);
         let mut got = Vec::new();
@@ -398,7 +398,7 @@ async fn windows_wait_for_memory_beside_the_connection() {
         pinged(&mut ws, &mut codec).await;
         assert_eq!(held(&f).await, 0);
         taken = take().await;
-        f.gw.publish_window(f.tenant, "feed", "", f.space, &[]).await.unwrap();
+        version = f.gw.publish_window(f.tenant, "feed", "", f.space, &[]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     // A connection that ends gives its places up.
@@ -644,11 +644,12 @@ async fn a_read_with_no_memory_free_is_told_when_to_come_back() {
 
     // The windows it follows are published again, and there is no memory to read them for a while.
     let taken = take().await;
-    f.gw.publish_window(f.tenant, "feed", "", f.space, &[key]).await.unwrap();
+    let version = f.gw.publish_window(f.tenant, "feed", "", f.space, &[key]).await.unwrap();
     tokio::time::sleep(Duration::from_millis(700)).await;
     drop(taken);
     for _ in 0..2 {
-        assert!(matches!(answer(&mut ws, &mut codec).await, Incoming::Window { list_version: 2, .. }));
+        let got = answer(&mut ws, &mut codec).await;
+        assert!(matches!(got, Incoming::Window { list_version, .. } if list_version == version), "{got:?}");
     }
     // Now for longer than a window waits.
     let taken = take().await;
