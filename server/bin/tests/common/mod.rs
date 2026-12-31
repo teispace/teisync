@@ -74,8 +74,13 @@ pub(crate) fn copy_db(from: &Path, to: &Path) {
 /// Puts the database of the server in `dir` (kept on SQLite, and down) back as `backup` has it, and gives it a new
 /// epoch, as an operator restores one (design §6.5).
 pub(crate) fn restore_db(dir: &Path, backup: &Path) {
+    copy_db(backup, &dir.join("data.db"));
+    new_epoch(dir);
+}
+
+/// Gives the database of the server in `dir` (kept on SQLite, and down) a new epoch.
+pub(crate) fn new_epoch(dir: &Path) {
     let db = dir.join("data.db");
-    copy_db(backup, &db);
     let before = backend_epoch(&db);
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
         .arg("new-epoch")
@@ -90,7 +95,7 @@ pub(crate) fn restore_db(dir: &Path, backup: &Path) {
     let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let after = backend_epoch(&db);
     assert_eq!(printed["backend_epoch"], hex(&after), "{printed}");
-    assert_ne!(before, after, "the restored database has a new epoch");
+    assert_ne!(before, after, "the database has a new epoch");
 }
 
 /// The epoch of a server's SQLite database.
