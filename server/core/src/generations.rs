@@ -14,7 +14,7 @@ use teisync_schema::Schema;
 use teisync_storage::{RecordKey, SpaceWrite};
 
 use crate::CoreError;
-use crate::materialise::load;
+use crate::stored::Stored;
 
 /// The generation a backend's `Reset` names to go one past the field's (a reset that starts it over). No real
 /// generation gets there: the server refuses one more than one past the field's.
@@ -39,15 +39,21 @@ fn written(schema: &Schema, ops: &[Op]) -> Vec<Key> {
 }
 
 /// The stored generation of each of `keys`' fields (0 before any reset).
-async fn stored<W: SpaceWrite + Send>(w: &mut W, keys: &[Key]) -> Result<BTreeMap<Key, u64>, CoreError> {
-    let records = load(w, keys.iter().map(|(k, _)| *k).collect()).await?;
-    Ok(keys
-        .iter()
-        .map(|(rec, tag)| {
-            let generation = records.get(rec).and_then(Option::as_ref).and_then(|r| r.fields.get(tag));
-            ((*rec, *tag), generation.map_or(0, FieldState::generation))
+async fn current<W: SpaceWrite + Send>(
+    w: &mut W,
+    stored: &mut Stored,
+    keys: &[Key],
+) -> Result<BTreeMap<Key, u64>, CoreError> {
+    let mut out: BTreeMap<Key, u64> = keys.iter().map(|k| (*k, 0)).collect();
+    stored
+        .each(w, keys.iter().map(|(k, _)| *k).collect(), |key, rec| {
+            for ((_, tag), at) in out.range_mut((key, FieldTag(0))..=(key, FieldTag(u32::MAX))) {
+                *at = rec.as_ref().and_then(|r| r.fields.get(tag)).map_or(0, FieldState::generation);
+            }
+            Ok(())
         })
-        .collect())
+        .await?;
+    Ok(out)
 }
 
 /// One push's view of the generations of the resettable fields it writes, as the changes admitted so far leave them.
@@ -60,6 +66,7 @@ impl Generations {
     /// Reads the generations of the resettable fields `changes` reset: `None` when they reset none.
     pub(crate) async fn load<'c, W: SpaceWrite + Send>(
         w: &mut W,
+        stored: &mut Stored,
         schema: &Schema,
         changes: impl IntoIterator<Item = &'c ChangeSet>,
     ) -> Result<Option<Self>, CoreError> {
@@ -69,7 +76,7 @@ impl Generations {
         if keys.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Self(stored(w, &keys).await?)))
+        Ok(Some(Self(current(w, stored, &keys).await?)))
     }
 
     /// Whether every reset of `cs` goes at most one generation past its field's, as the changes admitted before it
@@ -103,12 +110,17 @@ impl Generations {
 /// The backend's `ops` with the generations it can't read filled in: a `set` of a resettable field becomes a
 /// `Reset` at the field's generation, and a `Reset` at [`RESET_NEXT`] goes one past it (each op seeing the ones
 /// before it).
-pub(crate) async fn fill<W: SpaceWrite + Send>(w: &mut W, schema: &Schema, ops: Vec<Op>) -> Result<Vec<Op>, CoreError> {
+pub(crate) async fn fill<W: SpaceWrite + Send>(
+    w: &mut W,
+    stored: &mut Stored,
+    schema: &Schema,
+    ops: Vec<Op>,
+) -> Result<Vec<Op>, CoreError> {
     let keys = written(schema, &ops);
     if keys.is_empty() {
         return Ok(ops);
     }
-    let mut at = stored(w, &keys).await?;
+    let mut at = current(w, stored, &keys).await?;
     Ok(ops
         .into_iter()
         .map(|op| {

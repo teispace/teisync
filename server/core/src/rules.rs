@@ -55,7 +55,8 @@ impl RuleAnswer {
     /// Asked for from the start, the answer's first page names no removals, and the device may have records deleted
     /// since from what it was sent before. If that page reaches commits whose removals `sent` still needs, the bucket
     /// starts over (`reset`). Otherwise the later pages name them, and the connection goes on from `sent` even when the
-    /// answer went further, so that a log pruned past what it needs still leads to a reset.
+    /// answer went further. (Removals pruned from the log between the two reads aren't named: retention keeps them
+    /// for days, and the two are moments apart.)
     pub fn after(&mut self, sent: &[(SpaceId, BucketId, BucketPos)]) {
         for (space, bucket, pos) in &mut self.positions {
             let Some((_, _, sent)) = sent.iter().find(|(s, b, p)| (s, b) == (&*space, &*bucket) && !p.is_start())

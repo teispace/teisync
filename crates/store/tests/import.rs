@@ -127,3 +127,47 @@ fn an_import_goes_from_a_local_space_to_a_synced_one() {
     assert_eq!((empty.records, empty.entries, empty.chunks), (0, 0, 0));
     assert_eq!(s.pending(synced, 10).unwrap(), vec![], "an empty import writes nothing");
 }
+
+/// Key-value entries, and edits of records the target has, go in changes a server takes: 1 MiB each at most.
+#[test]
+fn an_import_of_large_values_fits_the_byte_limit() {
+    let schema = Schema::from_toml(
+        r#"
+version = 1
+[collections.note]
+id = 1
+fields = { a = { tag = 1, type = "text", merge_group = "g" }, b = { tag = 2, type = "text", merge_group = "g" } }
+[collections.prefs]
+id = 2
+kind = "kv"
+"#,
+    )
+    .unwrap();
+    let mut s = Store::open_in_memory(Arc::new(schema), Arc::new(TestClock(AtomicU64::new(1_000)))).unwrap();
+    let guest = s.create_local_space("guest").unwrap();
+    let into = SpaceId::new_v7(1);
+    let large = |c: &str| Value::from(c.repeat(400 << 10));
+    let ids: Vec<_> = (0..3)
+        .map(|_| s.write(guest, |w| w.create("note", [("a", large("a")), ("b", large("b"))])).unwrap().0)
+        .collect();
+    for n in 0..100_u8 {
+        s.write(guest, |w| w.kv_put("prefs", &[n], "x".repeat(12 << 10), None)).unwrap();
+    }
+    s.import_local(guest, into).unwrap();
+    for id in &ids {
+        s.write(guest, |w| {
+            w.set("note", *id, "a", large("c"))?;
+            w.set("note", *id, "b", large("b"))
+        })
+        .unwrap();
+    }
+    s.import_local(guest, into).unwrap();
+    for cs in s.pending(into, 100).unwrap() {
+        let n = teisync_proto::change_bytes(&cs).unwrap().len();
+        assert!(n < 1 << 20, "{n} bytes in {} ops", cs.ops.len());
+    }
+    assert_eq!(
+        s.pending(into, 100).unwrap().iter().flat_map(|cs| &cs.ops).filter(|op| op.record().is_none()).count(),
+        100
+    );
+}

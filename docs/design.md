@@ -297,8 +297,9 @@ lock and one commit, judging each push as if it had taken the lock after the one
 rules policy and author binding), and answers each with its own results. A group holds one push per device (the
 leader's own first), so a device's pushes keep their order and a change sent twice is judged against its first
 answer. A change that waits for a field key, or doesn't fit the space's or account's bytes, holds back the rest of
-its own push only. One push of the group carries the commit's changes in seq order, so the commit
-is published once and no device reads a gap another push would fill later. If the pass can't finish (a key to fetch,
+its own push only. Pushes that touch too many stored bytes together for one pass (§8.4) run one by one. One push of
+the group carries the commit's changes in seq order, so the commit is published once and no device reads a gap another
+push would fill later. If the pass can't finish (a key to fetch,
 the space stopped taking writes, a storage error), nothing was written and the pushes run one by one. Nodes still
 take turns on the space's lock, each with its own group. `[sync] group_commit = false` turns it off. Metric:
 `teisync_push_group` (pushes that shared each push's commit). Many devices liking one post no longer wait for a
@@ -1168,7 +1169,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     - **Pinned:** a device never drops a membership entry or an epoch key it verified, and never seals below the
       newest epoch it holds a key of. On a new backend epoch it reads each private space's key log again from 0,
       comparing every membership entry with its own, and seals nothing there until the server's log extends its
-      own again.
+      own again. That includes a log it hadn't read up to the entry that names its account. For a space the
+      account left (or was removed from) it asks nothing; if the account is let back in, it reads that log from 0
+      the same way. So it does for a space a list dropped before it was back in step.
     - **Healed by relay:** when the server has the start of the device's log and not the rest, every member's
       device posts back the entries it holds past the server's, in order, whoever signed them (the server takes a
       `Member` entry another account signed from an active member, checked against its signer's account and card,
@@ -2575,12 +2578,17 @@ buffers.
 | Bus fan-out per topic and node (memory and Valkey) | 1024 events | A subscriber that far behind gets `Lagged` and pokes its device, which pulls from storage; the publisher never waits | `[bus] capacity` |
 | A connection's bus and window forwarders | as the outbound queue (frames) | The forwarder waits, so the bus channel above lags instead | `[connection] send_queue_frames` |
 | Changes per push (server) | 1000 | The first 1000 are judged in one transaction; the rest are answered `rejected { kind: quota, retryable }` and the device sends them again after its pause | `[sync] max_push_changes` |
+| Stored records one push writes (readable and server spaces) | 8 MiB, sized in the database before any is read. Of the records it only points strict refs at, the stored columns are read and not the body, except of rows of 1 KiB or less; one the push writes too is read whole | The changes up to there are judged; the rest are answered `rejected { kind: quota, retryable }` and come in the next push, at once. The first change goes alone up to the limit below, its records read 8 MiB at a time | `[sync] max_push_stored_bytes` |
+| Stored records one change writes (a device's, a handler's, the backend's) | 64 MiB, sized before any is read | `rejected { kind: too_large }` for good (`400` for the backend); the device's other changes go on. The app writes fewer records in a transaction. Records it only points strict refs at don't count | `[sync] max_change_stored_bytes` |
+| What one commit writes (changes, with what calls' handlers wrote, and the records they leave) | 16 MiB, and 4 MiB a record | A push past it goes a smaller part at a time; a change that is past it alone is `rejected { kind: too_large }` for good | fixed |
+| The events a push's changes make | 16 MiB in one commit | The push goes a part at a time; one change's events always go | fixed |
 | A pull page (changes, and key events) | 500 rows and 1 MiB | Paged: a partial page ends with a `Poke` at the head, so the device pulls again. A single larger change still goes, alone | `[sync] pull_rows`, `pull_bytes` |
 | A page of stored rows a read returns (records, key events, feed events, search hits) | 8 MiB of bodies, and at least one row | A short page; the caller asks for the rest (a search names only its best hits) | fixed |
 | A page or a window sent to a device | 16 MiB as a frame before compression, the most a device takes | A page of several rows (changes, a snapshot, a bucket) is cut where the frame is full, and the rest follows; a window is refused with `StreamError { kind: too_large }`, and a smaller one published later arrives on its own. Records the device already holds don't count | fixed |
 | Account-feed margin | 5 minutes | A handshake lists what moved since this long before the device's cursor (§6.3); it must outlast any write transaction | `[sync] feed_margin_ms` |
 | An inbound frame | 8 MiB (64 KiB to 16 MiB) | The WebSocket closes (the frame is never decoded) | `[limits] max_frame_bytes` |
 | A change | 1 MiB | `rejected { kind: too_large }` for good; the device's other changes go on | `[limits] max_change_bytes` |
+| Ops in a change (a device's, a handler's, the backend's) | 10,000 | `rejected { kind: too_large }` for good (`400` for the backend), before a record is read; the device's other changes go on | `[limits] max_change_ops` |
 | A JSON request body (admin, keys, devices, files, sessions) | 4 MiB | `413 Payload Too Large` before the body is read whole | `[limits] max_body_bytes` |
 | File bytes through the `fs` store | the size the URL was signed for | `413`; uploads stream to a temporary file (a chunk or manifest must hash to its address, else `400`) and downloads stream from disk 64 KiB at a time, from a `Range` when asked, so no file is held in memory | per URL |
 | Files one garbage-collection round looks at | 100, leased for 10 minutes | The next round takes the rest at once; a node that stops leaves its lease to lapse and another retries | fixed |
@@ -2594,6 +2602,7 @@ On the device (the engine and the Rust SDK; the bindings sit on top of them):
 | Where | Default | At the bound |
 |---|---|---|
 | One push from the outbox | 100 changes and 1 MiB of stored bodies | The rest wait for the next push; a single larger change goes alone. The batch stays well under the server's frame limit |
+| Ops in one write | 10,000 | The write fails with `too_large` and changes nothing. A move, an import or a copy of more, or of more than 1 MiB as sealed, goes as several changes, each record after those its strict refs lead to, through redirects too (§4.3). If writing one of them fails, those before it stay written, and calling again writes the rest. Records that point at each other in a circle go in one; a circle of more is written in steps where a later set does the same as the create, and refused whole where not (an `immutable` ref, write rules on the collection). A record, or such a circle, that is too large in bytes goes as it is and the server refuses it with `too_large`: its records stay in the source and the target keeps what it had, except that `move_records` leaves records new to the target live in neither space |
 | Writes waiting for the background task | one flag per space | Coalesced: "this space has something to push" |
 | Ephemeral messages waiting for the background task | the newest per space and channel, 64 channels | A newer message replaces the waiting one; past 64 channels a message is dropped (it would arrive stale anyway) |
 | A frame waiting for the connection | 30 s | The connection counts as gone; the engine reconnects with backoff |
@@ -2827,9 +2836,12 @@ export class TeisyncEvents {
       elements, and counters the target lacks.
     - kv entries merge by stamp.
     - Series chunks the target lacks are appended in order, one change each.
-    The writes are ordinary changes named `space.import` v1, at most 100 records each. The result lists likely
-    duplicates: target records with the same synced values under another id. A batch move is an import followed by
-    `delete_local_space`.
+    The writes are ordinary changes named `space.import` v1, at most 100 records and 1 MiB each (more only for one
+    record, or records whose strict refs point at each other). A record, or a circle of such refs, that is too large
+    in bytes goes as it is, and the server refuses it alone, listed in "Couldn't sync": its records stay in the local
+    space and the target keeps what it had (`move_records`, which marks its records moved without waiting for the
+    server, leaves those new to the target live in neither space). The result lists likely duplicates: target records
+    with the same synced values under another id. A batch move is an import followed by `delete_local_space`.
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
 - **History, undo and Trash** (#172; C ABI 380 to 382) are device features, so they work offline and in private
   spaces, where the server can't help:
@@ -2914,7 +2926,10 @@ export class TeisyncEvents {
   - each change still pending goes to "Couldn't sync" (`forbidden`, "this account no longer has access to the
     space"), and an empty change keeps its turn in the outbox, as `discard_pending` does. The server refuses that
     one for good, which takes the turn, so the device sequence for the space has no gap if the account comes back.
-    A turn it answers as taken was a change on its way whose answer was lost: it synced, and leaves "Couldn't sync";
+    A turn it answers as taken was a change on its way whose answer was lost: it synced, and leaves "Couldn't sync".
+    What is written later in a private space no list has goes the same way, when the space's log says the account is
+    out or the space waits for it to be let back in after a restore (§6.5): nothing seals it, so no server would
+    refuse it. The empty changes wait there too, and go if the account is back;
   - its records, kv entries, series, merge state (`local = true` fields too), applied change ids, quarantined
     changes, window and rule bookkeeping, a snapshot in progress and franking go, and live views hear of each. On an
     open connection the device asks for its subscriptions again, since the server counts what they held as still

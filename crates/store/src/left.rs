@@ -63,6 +63,21 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+
+    /// For a space the account is out of that no handshake lists: what was written in it since it was dropped goes to
+    /// "Couldn't sync", as [`Store::set_grants`] does when it drops a space. Nothing changes when a list has the space,
+    /// or nothing waits in it.
+    pub fn refuse_left(&mut self, space: SpaceId) -> Result<ChangeTags, StoreError> {
+        if self.space_kind(space)?.is_some() || !pending_in(&self.conn, space)? {
+            return Ok(ChangeTags::default());
+        }
+        let now = self.now_ms();
+        let tx = self.conn.transaction()?;
+        let tags = drop_left(&tx, &self.schema, space, "", now)?;
+        tx.commit()?;
+        self.notify(&tags);
+        Ok(tags)
+    }
 }
 
 /// Drops what this device holds of `space`, which the account lost access to, in the caller's transaction:

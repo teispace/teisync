@@ -288,3 +288,26 @@ fn a_space_never_listed_with_a_change_waiting_waits_for_the_server() {
     assert_eq!(names(&d, home), vec![]);
     assert_eq!(d.left_spaces().unwrap()[0].couldnt_sync, 0, "the server's refusal is in Couldn't sync already");
 }
+
+/// What is written in a space after it was dropped can't sync either; in one a list has, it waits.
+#[test]
+fn a_write_in_a_space_already_dropped_is_refused_too() {
+    let mut d = device();
+    let (home, vault) = (SpaceId::new_v7(1), SpaceId::new_v7(3));
+    let grants = [home, vault].map(|s| grant(s, "vault", SpaceMode::Private, SpaceStatus::Active));
+    d.set_grants(account(), &grants).unwrap();
+    d.apply_remote(vault, &log(vault, &["passwords"])).unwrap();
+    d.set_grants(account(), &grants[..1]).unwrap();
+    assert_eq!(d.left_spaces().unwrap()[0].couldnt_sync, 0);
+    for space in [home, vault] {
+        d.write(space, |w| w.create("task", [("name", "late".into())])).unwrap();
+        d.refuse_left(space).unwrap();
+    }
+    assert_eq!((names(&d, home), names(&d, vault)), (vec![Value::from("late")], vec![]));
+    let refused = d.couldnt_sync().unwrap();
+    assert_eq!(refused.iter().map(|r| (r.0.space_id, r.2.as_str())).collect::<Vec<_>>(), [(vault, LEFT_MESSAGE)]);
+    let left = d.left_spaces().unwrap();
+    assert_eq!((left.len(), left[0].couldnt_sync, left[0].kind.as_str()), (1, 1, "vault"));
+    assert_eq!(d.pending_summary().unwrap().iter().map(|p| p.space).collect::<Vec<_>>(), [home]);
+    assert!(d.refuse_left(vault).unwrap().is_empty(), "nothing waits there any more");
+}

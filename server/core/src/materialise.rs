@@ -1,13 +1,14 @@
 //! Validation against the schema, and the materialised records of readable and server spaces.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use teisync_foundation::{ErrorKind, FieldTag, Points, Seq, Stamp, Value};
 use teisync_merge::{ChangeSet, Counted, Op, Record};
 use teisync_schema::{CollectionKind, Schema, Stream, search};
-use teisync_storage::{BucketUpsert, RecordKey, RecordUpsert, SearchUpsert, SpaceWrite};
+use teisync_storage::{BucketUpsert, RecordKey, RecordUpsert, SearchUpsert, SpaceWrite, StoreCaps, StoreError};
 
 use crate::CoreError;
+use crate::stored::Stored;
 
 /// Every op names a collection the schema has, of the right kind, and fields it declares. Series ops (design §8b)
 /// go to append collections with a parent, which take nothing else; a change that adds chunks adds chunks of one
@@ -111,53 +112,62 @@ pub(crate) struct Folded {
 /// record moves between the buckets of `streams` (design §6.3): in every bucket it is in now (so devices get its
 /// new state), and out of every bucket it was in before but isn't any more. Records of collections the server
 /// searches get their terms (design §14.2 B6).
+///
+/// The records are merged one at a time, and it stops ([`StoreError::TooLarge`]) as soon as they don't fit the
+/// commit: `caps`, less the `spent` bytes the changes themselves take.
 pub(crate) async fn fold<W: SpaceWrite + Send>(
     w: &mut W,
+    stored: &mut Stored,
     schema: &Schema,
     accepted: &[(Seq, &ChangeSet)],
     streams: &[&Stream],
+    (caps, spent): (&StoreCaps, usize),
 ) -> Result<Folded, CoreError> {
-    let keys: Vec<RecordKey> = accepted.iter().flat_map(|(_, c)| &c.ops).filter_map(record_op).collect();
-    let stored = load(w, keys).await?;
-    if stored.is_empty() {
-        return Ok(Folded::default());
-    }
-    let mut before: BTreeMap<RecordKey, Record> = BTreeMap::new();
-    let mut records: BTreeMap<RecordKey, Record> = BTreeMap::new();
-    for (key, rec) in stored {
-        let rec = match rec {
-            Some(rec) => {
-                if streams.iter().any(|s| s.collection == key.coll) {
-                    before.insert(key, rec.clone());
-                }
-                rec
+    // Each record's ops, in log order, with the change each is of.
+    let mut ops: HashMap<RecordKey, Vec<(usize, &Op)>> = HashMap::new();
+    for (i, (_, cs)) in accepted.iter().enumerate() {
+        for op in &cs.ops {
+            if let Some(key) = record_op(op) {
+                ops.entry(key).or_default().push((i, op));
             }
-            None => Record::new(key.coll, key.rec),
-        };
-        records.insert(key, rec);
-    }
-    for (seq, cs) in accepted {
-        apply(schema, &mut records, cs, Some(*seq));
-    }
-    let mut buckets = Vec::new();
-    for (key, rec) in &records {
-        for stream in streams.iter().filter(|s| s.collection == key.coll) {
-            buckets.extend(moves(stream, *key, before.get(key), rec));
         }
     }
-    let search = records.iter().filter_map(|(key, rec)| search_row(schema, *key, rec)).collect();
-    let upserts = records
-        .into_iter()
-        .map(|(key, rec)| {
-            Ok(RecordUpsert {
-                key,
-                deleted: rec.is_deleted(),
-                redirect_to: rec.redirect,
-                body: postcard::to_allocvec(&rec).map_err(|_| CoreError::Encode)?,
-            })
+    let mut out = Folded::default();
+    let mut bytes = spent;
+    let keys = ops.keys().copied().collect();
+    stored
+        .each(w, keys, |key, rec| {
+            let before = rec.as_ref().filter(|_| streams.iter().any(|s| s.collection == key.coll)).cloned();
+            let mut rec = rec.unwrap_or_else(|| Record::new(key.coll, key.rec));
+            let mut of = None;
+            // A change counts once per counter field of a record, as the sum of its contributions.
+            let mut counted = Counted::default();
+            for &(i, op) in ops.get(&key).into_iter().flatten() {
+                let Some((seq, cs)) = accepted.get(i) else { continue };
+                if of.replace(i) != Some(i) {
+                    counted = Counted::default();
+                }
+                apply_one(schema, &mut rec, cs, op, Some(*seq), &mut counted);
+            }
+            for stream in streams.iter().filter(|s| s.collection == key.coll) {
+                out.buckets.extend(moves(stream, key, before.as_ref(), &rec));
+            }
+            out.search.extend(search_row(schema, key, &rec));
+            let body = postcard::to_allocvec(&rec).map_err(|_| CoreError::Encode)?;
+            if body.len() > caps.max_value_bytes {
+                let why = format!("a {}-byte record; the limit is {}", body.len(), caps.max_value_bytes);
+                return Err(StoreError::TooLarge(why).into());
+            }
+            bytes = bytes.saturating_add(body.len());
+            if bytes > caps.max_batch_bytes {
+                let why = format!("the records written take more than {} bytes in one commit", caps.max_batch_bytes);
+                return Err(StoreError::TooLarge(why).into());
+            }
+            out.records.push(RecordUpsert { key, deleted: rec.is_deleted(), redirect_to: rec.redirect, body });
+            Ok(())
         })
-        .collect::<Result<_, CoreError>>()?;
-    Ok(Folded { records: upserts, buckets, search })
+        .await?;
+    Ok(out)
 }
 
 /// A record's search row (design §14.2 B6), when the server indexes its collection: the terms of its searchable
@@ -205,44 +215,27 @@ pub(crate) fn stored_change(body: &[u8]) -> Option<ChangeSet> {
     Some(cs)
 }
 
-/// The stored records under `keys` (any order, repeats allowed), decoded; `None` for a key with no record yet.
-pub(crate) async fn load<W: SpaceWrite + Send>(
-    w: &mut W,
-    mut keys: Vec<RecordKey>,
-) -> Result<BTreeMap<RecordKey, Option<Record>>, CoreError> {
-    keys.sort_unstable();
-    keys.dedup();
-    if keys.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let rows = w.read_records(&keys).await?;
-    keys.into_iter()
-        .zip(rows)
-        .map(|(key, row)| {
-            let rec =
-                row.map(|r| crate::materialise::stored_record(&r.body).ok_or(CoreError::Corrupt(r.seq))).transpose()?;
-            Ok((key, rec))
-        })
-        .collect()
-}
-
 /// Applies one change's record ops to the records in `records`, the way every device does; ops on records not in
-/// it are left out. `seq`: where the commit puts the change in the log (`first_wins` fields read it); `None` to see
-/// what it would do before it has one.
-pub(crate) fn apply(schema: &Schema, records: &mut BTreeMap<RecordKey, Record>, cs: &ChangeSet, seq: Option<Seq>) {
-    let stamp = Stamp::new(cs.hlc, cs.device_id);
+/// it are left out. For what the change would do before it has a place in the log ([`fold`] gives it one).
+pub(crate) fn apply(schema: &Schema, records: &mut BTreeMap<RecordKey, Record>, cs: &ChangeSet) {
     // A change counts once per counter field of a record, as the sum of its contributions.
     let mut counted: BTreeMap<RecordKey, Counted> = BTreeMap::new();
     for op in &cs.ops {
         let Some(key) = record_op(op) else { continue };
-        let coll = schema.by_id(op.collection());
-        let kind_of = |t: FieldTag| coll.and_then(|c| c.merge_kind(t));
-        let policy = coll.map(|c| c.delete).unwrap_or_default();
         if let Some(r) = records.get_mut(&key) {
-            // An op that can't apply is skipped the same way on every device.
-            let _ = r.apply_op(op, stamp, cs.change_id, seq, &kind_of, policy, counted.entry(key).or_default());
+            apply_one(schema, r, cs, op, None, counted.entry(key).or_default());
         }
     }
+}
+
+/// Applies `op` of `cs` to its record. `seq`: where the commit puts the change in the log (`first_wins` fields read
+/// it).
+fn apply_one(schema: &Schema, rec: &mut Record, cs: &ChangeSet, op: &Op, seq: Option<Seq>, counted: &mut Counted) {
+    let coll = schema.by_id(op.collection());
+    let kind_of = |t: FieldTag| coll.and_then(|c| c.merge_kind(t));
+    let policy = coll.map(|c| c.delete).unwrap_or_default();
+    // An op that can't apply is skipped the same way on every device.
+    let _ = rec.apply_op(op, Stamp::new(cs.hlc, cs.device_id), cs.change_id, seq, &kind_of, policy, counted);
 }
 
 /// A record's bucket rows for one stream after a write: present in each bucket it is in now, removed from each it

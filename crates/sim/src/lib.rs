@@ -193,6 +193,8 @@ pub struct Config {
     pub revoke: bool,
     /// Changes the server takes per push (small: devices' batches are cut and the rest come again later).
     pub max_push_changes: usize,
+    /// Stored bytes of the records one push may touch (small: batches are cut here too).
+    pub max_push_stored_bytes: u64,
     /// Chance per step that a group of devices is cut off together (a partition).
     pub partition: f64,
     /// Longest partition in ms.
@@ -243,6 +245,7 @@ impl Config {
             poke: r.unit() * 0.5,
             revoke: false,
             max_push_changes: [2, 7, 1000][r.below(3) as usize],
+            max_push_stored_bytes: [100, 1_000, 8 << 20][Rng::new(seed ^ 0x9054_5eed_0000_0001).below(3) as usize],
             partition: 0.0,
             partition_ms: 0,
             stall: 0.0,
@@ -800,6 +803,7 @@ impl Sim {
         let config = teisync_server_core::Config {
             pull_rows: self.cfg.pull_rows,
             max_push_changes: self.cfg.max_push_changes,
+            max_push_stored_bytes: self.cfg.max_push_stored_bytes,
             ..Default::default()
         };
         let server = Server::new(Arc::new(store), Some(self.schema.clone()), Arc::new(clock)).with_config(config);

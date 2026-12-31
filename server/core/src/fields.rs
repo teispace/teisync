@@ -30,6 +30,7 @@ use teisync_merge::{ChangeSet, FieldState, Op, Record};
 use teisync_schema::{Collection, Schema, ServerEncrypt};
 use teisync_storage::{PAGE_BYTES, RecordKey, RecordSlot, SpaceInfo, SpaceMode, SpaceWrite, SyncStore};
 
+use crate::stored::Stored;
 use crate::{CoreError, Server, Verdict, materialise};
 
 /// How long a node opens values with a key before it looks again whether the key was destroyed.
@@ -690,6 +691,7 @@ impl<S: SyncStore> Server<S> {
     pub(crate) async fn seal_changes<W: SpaceWrite + Send>(
         &self,
         w: &mut W,
+        stored: &mut Stored,
         tenant: TenantId,
         info: &SpaceInfo,
         changes: &[Envelope],
@@ -728,7 +730,7 @@ impl<S: SyncStore> Server<S> {
             space: info.id,
             schema,
             fetched,
-            subjects: subjects(w, schema, tenant, &accepted).await?,
+            subjects: subjects(w, stored, schema, tenant, &accepted).await?,
             missing: BTreeSet::new(),
         };
         let mut out = Vec::with_capacity(changes.len());
@@ -900,17 +902,22 @@ fn subject_keys(schema: &Schema, changes: &[&[Op]]) -> Vec<RecordKey> {
 /// The subjects of the stored records the changes write to, in collections that seal by subject.
 async fn subjects<W: SpaceWrite + Send>(
     w: &mut W,
+    stored: &mut Stored,
     schema: &Schema,
     tenant: TenantId,
     changes: &[&[Op]],
 ) -> Result<HashMap<RecordKey, [u8; 16]>, CoreError> {
     let mut out = HashMap::new();
-    for (key, rec) in materialise::load(w, subject_keys(schema, changes)).await? {
-        let (Some(mut rec), Some(coll)) = (rec, schema.by_id(key.coll)) else { continue };
-        if let Some(id) = stored_subject(coll, tenant, &mut rec) {
-            out.insert(key, id);
-        }
-    }
+    stored
+        .each(w, subject_keys(schema, changes), |key, rec| {
+            if let (Some(mut rec), Some(coll)) = (rec, schema.by_id(key.coll))
+                && let Some(id) = stored_subject(coll, tenant, &mut rec)
+            {
+                out.insert(key, id);
+            }
+            Ok(())
+        })
+        .await?;
     Ok(out)
 }
 

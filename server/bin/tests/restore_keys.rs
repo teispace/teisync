@@ -280,3 +280,80 @@ async fn a_member_the_restore_lost_keeps_the_space_until_it_is_let_back_in() {
     drop((a, b, c));
     drop(server);
 }
+
+/// Bob was taken out of a family, and so out of its bike. The server gets a new epoch and lost nothing. What Bob writes
+/// in either space from then on goes to "Couldn't sync", as before a restore; let back in, he reads and writes both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_in_a_space_the_account_left_before_a_restore_is_listed() {
+    let sqlite = common::Options { sqlite: true, ..common::Options::default() };
+    let mut server = common::start_with(SCHEMA, &sqlite).await;
+    let dir = server.dir.clone();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let tenant: TenantId = TENANT.parse().unwrap();
+    let subs = [common::subject("alice"), common::subject("bob")];
+    let bob = teisync_auth::account_id(tenant, "https://auth.test", &subs[1]);
+    let roots = [(); 2].map(|()| *AccountKeys::generate().unwrap().root().expose());
+    let open = |i: usize, addr: &str| {
+        let c = Client::open(
+            Config::new(schema.clone())
+                .path(dir.join(format!("{i}.db")))
+                .token(token(&subs[i]))
+                .account(Arc::new(AccountKeys::from_root(Secret::from_bytes(roots[i]))))
+                .server(format!("http://{addr}")),
+            WsTransport::new(format!("ws://{addr}/v1/sync")),
+        )
+        .unwrap();
+        c.start();
+        c
+    };
+    let write = |c: &Client, space: SpaceId, text: &str| {
+        c.write(space, |w| w.create("note", [("body", text.into())])).unwrap().0
+    };
+    let add = async |a: &Client, space: SpaceId| {
+        for _ in 0..200 {
+            match a.add_account(space, bob, ROLE_WRITER).await {
+                Err(e) if e.kind() == ErrorKind::NotFound => tokio::time::sleep(Duration::from_millis(50)).await,
+                r => return r.unwrap(),
+            }
+        }
+        panic!("no card for bob");
+    };
+    let (a, b) = (open(0, &server.addr), open(1, &server.addr));
+    live(&a).await;
+    live(&b).await;
+    let (family, bike) =
+        (a.create_private_space("family").await.unwrap(), a.create_private_space("bike").await.unwrap());
+    let old = write(&a, bike, "bought used");
+    eventually("alice holds the bike's key", || a.has_key(bike).unwrap()).await;
+    a.attach_space(bike, family).await.unwrap();
+    add(&a, family).await;
+    eventually("bob reads the bike", || body(&b, bike, old).is_some()).await;
+    eventually("bob's list has both", || b.spaces().unwrap().len() == 2).await;
+    a.remove_account(family, bob).await.unwrap();
+    eventually("bob is out of both", || b.spaces().unwrap().is_empty()).await;
+
+    assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+    drop((a, b));
+    let backup = dir.join("backup.db");
+    common::copy_db(&dir.join("data.db"), &backup);
+    common::restore_db(&dir, &backup);
+    server.restart(&sqlite).await;
+    let (a, b) = (open(0, &server.addr), open(1, &server.addr));
+    live(&a).await;
+    live(&b).await;
+    for (space, n) in [(bike, 1), (family, 2)] {
+        let note = write(&b, space, "too late");
+        eventually("it is listed", || b.read(|s| Ok(s.couldnt_sync()?.len())).unwrap() == n).await;
+        assert_eq!(body(&b, space, note), None, "and undone");
+        assert!(b.unsynced().unwrap().is_empty());
+    }
+
+    add(&a, family).await;
+    eventually("bob reads the bike again", || body(&b, bike, old).is_some()).await;
+    for space in [bike, family] {
+        let back = write(&b, space, "back again");
+        eventually("alice reads bob", || body(&a, space, back).is_some()).await;
+    }
+    drop((a, b));
+    drop(server);
+}
