@@ -166,5 +166,8 @@ fn lost_addition(feed: bool) {
     assert_eq!(store.left_spaces().unwrap().len(), 0);
     connect(&mut store, vec![], 2, None);
     assert_eq!((store.left_spaces().unwrap().len(), store.couldnt_sync().unwrap().len()), (1, 1));
-    assert!(store.get(space, "note", note).unwrap().is_none() && ring.resyncing().is_empty());
+    assert!(store.get(space, "note", note).unwrap().is_none());
+    // It no longer holds the space open, but reads the server's log from its start if the account is let back in.
+    assert_eq!(ring.settling_spaces(), Vec::<SpaceId>::new());
+    assert_eq!(ring.resyncing(), vec![space]);
 }
