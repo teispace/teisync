@@ -288,9 +288,11 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     });
     let members =
         |e: &Engine| e.ok::<pb::MembersReply>(Method::Members, &pb::MembersRequest { space: space.clone() }).members;
-    let roles: Vec<_> = members(&alice).iter().map(pb::Member::role).collect();
-    assert_eq!(roles.len(), 2);
-    assert!(roles.contains(&pb::Role::Admin) && roles.contains(&pb::Role::Writer), "{roles:?}");
+    // Her device shows a change of hers once it has applied it: a moment later when another event reached the log first.
+    eventually("alice sees them both", || {
+        let roles: Vec<_> = members(&alice).iter().map(pb::Member::role).collect();
+        roles.len() == 2 && roles.contains(&pb::Role::Admin) && roles.contains(&pb::Role::Writer)
+    });
     eventually("bob gets the key", || has_key(&bob));
 
     // A payload sealed for the space's members opens for Bob with the same purpose and context, and names Alice.
@@ -334,7 +336,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let set_role = |who, role: pb::Role| pb::SetRoleRequest { space: space.clone(), who: Some(who), role: role.into() };
     let to_admin = set_role(set_role_request::Who::Account(bob_account.clone()), pb::Role::Admin);
     let _: pb::SetRoleReply = alice.ok(Method::SetRole, &to_admin);
-    assert!(members(&alice).iter().all(|m| m.role() == pb::Role::Admin));
+    eventually("bob is an admin", || members(&alice).iter().all(|m| m.role() == pb::Role::Admin));
     let back = set_role(set_role_request::Who::Identity(bob_card.identity.clone()), pb::Role::Writer);
     let _: pb::SetRoleReply = alice.ok(Method::SetRole, &back);
     let remove = pb::RemoveMemberRequest {
@@ -342,7 +344,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         who: Some(remove_member_request::Who::Identity(bob_card.identity)),
     };
     let _: pb::RemoveMemberReply = alice.ok(Method::RemoveMember, &remove);
-    assert_eq!(members(&alice).len(), 1);
+    eventually("bob is gone", || members(&alice).len() == 1);
     // Sealed under the new epoch once the removal's events are applied here (until then nothing is sealed with the
     // old one): Bob holds no key for it.
     let seal_req = pb::SealForSpaceRequest {
