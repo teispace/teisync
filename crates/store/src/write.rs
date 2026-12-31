@@ -11,6 +11,84 @@ use teisync_schema::{Collection, CollectionKind, Field, Schema, merge_name};
 use crate::store::{CountedIn, apply_visible, load_visible};
 use crate::{ChangeTags, StoreError};
 
+/// What completes the merge groups (design §4.2) that ops write part of on one record.
+struct GroupRest {
+    coll: CollectionId,
+    rec: RecordId,
+    /// The op that creates the record, when one does: the fields go in it.
+    create: Option<usize>,
+    fields: Vec<(FieldTag, Value)>,
+}
+
+/// The rest of every merge group `ops` write part of, with the values this device shows in `space` (null for one never
+/// written), whether `ops` are applied yet or not. Fails for a record that `ops` don't create and the device doesn't
+/// hold, or didn't before them (`held`).
+fn group_rests(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    ops: &[Op],
+    held: impl Fn((CollectionId, RecordId)) -> bool,
+) -> Result<Vec<GroupRest>, StoreError> {
+    let mut written: BTreeMap<(CollectionId, RecordId), (Option<usize>, BTreeSet<FieldTag>)> = BTreeMap::new();
+    for (i, op) in ops.iter().enumerate() {
+        match op {
+            Op::Set { coll, rec, tag, .. } => {
+                written.entry((*coll, *rec)).or_default().1.insert(*tag);
+            }
+            Op::Create { coll, rec, fields } => {
+                let (create, tags) = written.entry((*coll, *rec)).or_default();
+                create.get_or_insert(i);
+                tags.extend(fields.iter().map(|(t, _)| *t));
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for ((coll, rec), (create, tags)) in written {
+        let Some(c) = schema.by_id(coll) else { continue };
+        let rest = c.merge_group_rest(&tags);
+        if rest.is_empty() {
+            continue;
+        }
+        let shown = match load_visible(conn, schema, space, coll, rec)? {
+            None if create.is_some() && !crate::recent::is_evicted(conn, space, coll, rec)? => {
+                Some(Record::new(coll, rec))
+            }
+            shown => shown.filter(|_| create.is_some() || held((coll, rec))),
+        };
+        let Some(shown) = shown else {
+            let names: Vec<&str> = rest.iter().filter_map(|t| c.field_by_tag(*t)).map(|f| f.name.as_str()).collect();
+            return Err(StoreError::Invalid(format!(
+                "record {rec} of `{}` isn't on this device: write the rest of its merge group too ({})",
+                c.name,
+                names.join(", ")
+            )));
+        };
+        let fields = rest.into_iter().map(|t| (t, shown.get(t).unwrap_or(Value::Null))).collect();
+        out.push(GroupRest { coll, rec, create, fields });
+    }
+    Ok(out)
+}
+
+/// Adds to `ops`, not written yet, what a [`Writer`] would add to complete their merge groups: they then say all that
+/// the write carries.
+pub(crate) fn complete_groups(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    ops: &mut Vec<Op>,
+) -> Result<(), StoreError> {
+    for GroupRest { coll, rec, create, fields } in group_rests(conn, schema, space, ops, |_| true)? {
+        if let Some(Op::Create { fields: created, .. }) = create.and_then(|i| ops.get_mut(i)) {
+            created.extend(fields);
+        } else {
+            ops.extend(fields.into_iter().map(|(tag, value)| Op::Set { coll, rec, tag, value }));
+        }
+    }
+    Ok(())
+}
+
 /// Writes in one transaction of one space. Made by [`crate::Store::write`].
 pub struct Writer<'a> {
     conn: &'a Connection,
@@ -81,45 +159,14 @@ impl<'a> Writer<'a> {
         Ok((self.ops, self.mutation, self.tags, self.before))
     }
 
-    /// Writes the rest of every merge group (design §4.2) this transaction wrote part of, with the values this device
-    /// shows (null for one never written), so the whole group carries this change's stamp: concurrent writes to a
-    /// group never mix halves of two writes. A record created in this transaction gets them in its create. Fails when
-    /// the device didn't hold the record before this transaction: the app writes the whole group then.
+    /// Writes the rest of every merge group this transaction wrote part of ([`group_rests`]), so the whole group carries
+    /// this change's stamp: concurrent writes to a group never mix halves of two writes. A record created in this
+    /// transaction gets them in its create. Fails when the device didn't hold the record before this transaction: the
+    /// app writes the whole group then.
     fn complete_merge_groups(&mut self) -> Result<(), StoreError> {
-        let mut written: BTreeMap<(CollectionId, RecordId), BTreeSet<FieldTag>> = BTreeMap::new();
-        for op in &self.ops {
-            match op {
-                Op::Set { coll, rec, tag, .. } => {
-                    written.entry((*coll, *rec)).or_default().insert(*tag);
-                }
-                Op::Create { coll, rec, fields } => {
-                    written.entry((*coll, *rec)).or_default().extend(fields.iter().map(|(t, _)| *t));
-                }
-                _ => {}
-            }
-        }
-        for ((coll, rec), tags) in written {
-            let Some(c) = self.schema.by_id(coll) else { continue };
-            let rest = c.merge_group_rest(&tags);
-            if rest.is_empty() {
-                continue;
-            }
-            let create = self
-                .ops
-                .iter()
-                .position(|o| matches!(o, Op::Create { coll: oc, rec: or, .. } if *oc == coll && *or == rec));
-            let shown = load_visible(self.conn, self.schema, self.space, coll, rec)?;
-            let Some(shown) = shown.filter(|_| create.is_some() || self.held.get(&(coll, rec)) == Some(&true)) else {
-                let names: Vec<&str> =
-                    rest.iter().filter_map(|t| c.field_by_tag(*t)).map(|f| f.name.as_str()).collect();
-                return Err(StoreError::Invalid(format!(
-                    "record {rec} of `{}` isn't on this device: write the rest of its merge group too ({})",
-                    c.name,
-                    names.join(", ")
-                )));
-            };
-            let fields: Vec<(FieldTag, Value)> =
-                rest.into_iter().map(|t| (t, shown.get(t).unwrap_or(Value::Null))).collect();
+        let held = |key| self.held.get(&key) == Some(&true);
+        for GroupRest { coll, rec, create, fields } in group_rests(self.conn, self.schema, self.space, &self.ops, held)?
+        {
             if let Some(i) = create {
                 // Part of the create, so the change stays a create for permits and rules.
                 self.apply(&Op::Create { coll, rec, fields: fields.clone() })?;

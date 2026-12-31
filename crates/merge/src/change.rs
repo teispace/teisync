@@ -5,6 +5,10 @@ use teisync_foundation::{
     ChangeId, CollectionId, DeviceId, DeviceSeq, FieldTag, Hlc, RecordId, Seq, SeriesKey, SpaceId, Value,
 };
 
+/// The most ops a change may hold, unless a server's own setting says otherwise. Every device and server applies a
+/// change whole, so one change is one step of work for each of them.
+pub const MAX_CHANGE_OPS: usize = 10_000;
+
 /// A named, versioned intent (`task.finish@2`) that a server re-runs in readable and server spaces.
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MutationCall {

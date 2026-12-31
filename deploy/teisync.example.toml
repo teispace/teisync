@@ -72,6 +72,8 @@ listen = "0.0.0.0:9464"
 #                                   # set it before turning on an ip scope behind a load balancer
 # max_frame_bytes = 8388608         # largest frame a device may send (64 KiB to 16 MiB)
 # max_change_bytes = 1048576        # larger changes are refused for good (too_large)
+# max_change_ops = 10000            # ops in one change, a device's or the backend's; more are refused for good
+#                                   # (too_large; 1000 to 100000). Apps built with this SDK refuse past 10000 themselves
 # max_spaces_per_account = 10000    # spaces an account may be in when it creates one
 # max_private_spaces_per_account = 1000   # private spaces an account may administer when it creates one (no default limit)
 # max_private_space_bytes = 1073741824     # change bytes a private space stores; a push past it waits (quota)
@@ -120,6 +122,10 @@ listen = "0.0.0.0:9464"
 # pull_rows = 500              # changes per pull page (and key events per key pull)
 # pull_bytes = 1048576         # bytes per pull page; a single larger change still goes, alone
 # max_push_changes = 1000      # changes per push; the rest are answered "retry" and come again
+# max_push_stored_bytes = 8388608   # stored bytes of the records one push writes; the changes past them come
+#                              # again in the next push (1 MiB to 16 MiB)
+# max_change_stored_bytes = 67108864   # stored bytes of the records one change (or backend write) writes; a change to
+#                              # more is refused for good: the app writes fewer records at a time (16 MiB to 1 GiB)
 # feed_margin_ms = 300000      # the account feed reads from this long before a device's cursor (design §6.3)
 # group_commit = true          # pushes to one space waiting for its lock together share one commit (design §4.5)
 

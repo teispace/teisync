@@ -259,6 +259,10 @@ pub struct Limits {
     pub max_frame_bytes: usize,
     /// The largest change, in stored bytes; a larger one is refused with `too_large`.
     pub max_change_bytes: usize,
+    /// The most ops one change may hold in a readable or server space, the backend's writes included; a longer one is
+    /// refused with `too_large` before any record it touches is read. The SDK refuses a write past
+    /// [`MAX_CHANGE_OPS`](teisync_merge::MAX_CHANGE_OPS) itself, whatever this is.
+    pub max_change_ops: usize,
     /// The most spaces an account may be an active member of when it creates another.
     pub max_spaces_per_account: usize,
     /// The most private spaces an account may administer when it creates another (`None`: no limit beyond
@@ -295,6 +299,7 @@ impl Default for Limits {
             tenants: BTreeMap::new(),
             max_frame_bytes: 8 << 20,
             max_change_bytes: 1 << 20,
+            max_change_ops: teisync_merge::MAX_CHANGE_OPS,
             max_spaces_per_account: 10_000,
             max_private_spaces_per_account: None,
             max_private_space_bytes: None,

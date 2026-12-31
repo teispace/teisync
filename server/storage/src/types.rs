@@ -586,6 +586,17 @@ pub struct RecordRow {
     pub redirect_to: Option<RecordId>,
 }
 
+/// What a stored materialised record is without its body ([`SpaceWrite::record_heads`](crate::SpaceWrite::record_heads)).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RecordHead {
+    /// The size of its body in bytes.
+    pub bytes: u64,
+    /// Whether it is a tombstone.
+    pub deleted: bool,
+    /// The record that stands for this one, when a redirect made it a duplicate (design §4.3).
+    pub redirect_to: Option<RecordId>,
+}
+
 /// A record's search terms in a readable or server space (design §14.2 B6), written with a commit
 /// ([`CommitBatch::search`]) or by a build ([`SyncStore::search_index`](crate::SyncStore::search_index)): the ASCII
 /// words `teisync_schema::search::server_terms` makes of its searchable fields. `None` takes the record out of the

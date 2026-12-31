@@ -8,10 +8,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{
     ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, HlcClock, RecordId, Seq, SpaceId, SpaceMode, Stamp,
 };
-use teisync_merge::{ChangeSet, Counted, KvEntry, Op, Record};
+use teisync_merge::{ChangeSet, Counted, KvEntry, MAX_CHANGE_OPS, Op, Record};
 use teisync_schema::{CollectionKind, Schema, sqlite};
 
 use crate::codec::{dec, enc, to_column};
+use crate::split::{PART_BYTES, Room, split};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
 use crate::unknown::Place;
@@ -296,7 +297,9 @@ impl Store {
 
     /// Runs one local transaction in `space`. Every op `f` makes is applied and appended to the outbox in one commit,
     /// except local-only data (a local space, a `sync = false` collection), which is applied and never uploaded.
-    /// Returns `f`'s result and the change id (`None` when nothing goes to the server).
+    /// Returns `f`'s result and the change id (`None` when nothing goes to the server). A write of more than
+    /// [`MAX_CHANGE_OPS`] ops for the server, which would refuse it, fails with [`StoreError::TooLarge`] and changes
+    /// nothing.
     pub fn write<R>(
         &mut self,
         space: SpaceId,
@@ -379,6 +382,12 @@ impl Store {
             ops: std::mem::take(&mut ops),
         };
         cs.squash_adds();
+        if cs.ops.len() > MAX_CHANGE_OPS {
+            return Err(StoreError::TooLarge(format!(
+                "a write of {} ops; at most {MAX_CHANGE_OPS} go in one (write fewer records at a time)",
+                cs.ops.len()
+            )));
+        }
         tx.exec(
             "INSERT INTO _ts_outbox (change_id, space, body) VALUES (?1, ?2, ?3)",
             params![change.as_bytes(), space.as_bytes(), enc(&cs)?],
@@ -388,6 +397,33 @@ impl Store {
         tags.outbox = true;
         self.notify(&tags);
         Ok((out, Some(change)))
+    }
+
+    /// Writes `ops` into `space` in the name of `mutation`, in as many changes as it takes ([`crate::split`]) with at
+    /// most `records` records and [`PART_BYTES`] each. Writes nothing when they can't be cut into changes a server
+    /// takes; a record too large for a change goes in one of its own, for the server to judge. Each change is a
+    /// transaction of its own: when one fails, those before it stay written.
+    pub(crate) fn write_ops(
+        &mut self,
+        space: SpaceId,
+        mutation: &str,
+        args: &teisync_foundation::Value,
+        mut ops: Vec<Op>,
+        records: usize,
+    ) -> Result<(), StoreError> {
+        crate::write::complete_groups(&self.conn, &self.schema, space, &mut ops)?;
+        // The server can't read a private space, so it checks no refs there.
+        let strict = grant_mode(&self.conn, space)? != Some(SpaceMode::Private);
+        let redirect = |(coll, rec): (CollectionId, RecordId)| {
+            Ok(load_visible(&self.conn, &self.schema, space, coll, rec)?.and_then(|r| r.redirect))
+        };
+        for ops in split(&self.schema, ops, Room { records, bytes: PART_BYTES, strict: strict.then_some(&redirect) })? {
+            self.write(space, |w| {
+                w.mutation(mutation, 1, args.clone());
+                ops.into_iter().try_for_each(|op| w.push_op(op))
+            })?;
+        }
+        Ok(())
     }
 
     /// Applies changes the server delivered for `space`, in seq order. Our own changes move from the outbox to the

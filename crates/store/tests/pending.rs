@@ -4,7 +4,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use teisync_foundation::{ChangeId, Clock, Seq, SpaceId, Value};
+use teisync_foundation::{ChangeId, Clock, ErrorKind, Seq, SpaceId, Value};
+use teisync_merge::MAX_CHANGE_OPS;
 use teisync_schema::Schema;
 use teisync_store::{NewUpload, PendingTarget, Store};
 
@@ -239,4 +240,25 @@ fn a_closed_outbox_refuses_writes_that_would_sync() {
     let (_, change) = s.write(account, |w| w.create("task", [("name", "synced".into())])).unwrap();
     assert!(change.is_some());
     assert_eq!(s.pending_count().unwrap(), 1);
+}
+
+/// A write of more ops than a server takes in one change fails at once and changes nothing; the next one goes on. What
+/// never leaves the device has no limit.
+#[test]
+fn a_write_of_too_many_ops_is_refused_at_once() {
+    let mut s = device();
+    let space = SpaceId::new_v7(1);
+    let names = |s: &mut Store, space, n: usize| {
+        s.write(space, |w| (0..n).try_for_each(|i| w.create("task", [("name", format!("{i}").into())]).map(|_| ())))
+    };
+    let refused = names(&mut s, space, MAX_CHANGE_OPS + 1).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::TooLarge);
+    assert_eq!(refused.to_string(), "a write of 10001 ops; at most 10000 go in one (write fewer records at a time)");
+    assert_eq!((s.pending_count().unwrap(), s.list(space, "task", false).unwrap().len()), (0, 0));
+    names(&mut s, space, MAX_CHANGE_OPS).unwrap();
+    let sent = s.pending(space, 10).unwrap();
+    assert_eq!((sent.len(), sent[0].device_seq.0, sent[0].ops.len()), (1, 1, MAX_CHANGE_OPS));
+
+    let local = s.create_local_space("t").unwrap();
+    names(&mut s, local, MAX_CHANGE_OPS + 1).unwrap();
 }

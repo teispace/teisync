@@ -33,13 +33,13 @@ use teisync_storage::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
     KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MonthsBehind, MutationSwitch,
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos,
-    OutboxState, PAGE_BYTES, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordSlot, RecordUpsert, RecoveryPut,
-    RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow,
-    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError,
-    StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow, SupportChange,
-    SupportRequest, SyncStore, WINDOW_VERSIONS_FROM, expired_plan, feed_stats, outbox_error, outbox_ids, plan_commit,
-    plan_kv, reindex_plan, storage_size,
+    OutboxState, PAGE_BYTES, ParentUpdate, PushTarget, RecordHead, RecordKey, RecordRow, RecordSlot, RecordUpsert,
+    RecoveryPut, RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
+    StoreError, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow,
+    SupportChange, SupportRequest, SyncStore, WINDOW_VERSIONS_FROM, expired_plan, feed_stats, outbox_error, outbox_ids,
+    plan_commit, plan_kv, reindex_plan, storage_size,
 };
 
 /// Schema migrations, applied in order and recorded in `teisync_migrations`.
@@ -5984,6 +5984,28 @@ impl SpaceWrite for MyWrite {
             .await
             .my()?;
         u64::try_from(n.unwrap_or(0)).map_err(|_| corrupt("record count"))
+    }
+
+    async fn record_heads(&mut self, keys: &[RecordKey], _most: u64) -> Result<Vec<Option<RecordHead>>, StoreError> {
+        let (t, s) = (self.tenant, self.info.id);
+        let tx = self.tx()?;
+        let mut found: HashMap<RecordKey, RecordHead> = HashMap::with_capacity(keys.len());
+        for chunk in keys.chunks(CHUNK) {
+            let sql = format!(
+                "SELECT coll, rec, CAST(LENGTH(body) AS SIGNED), deleted, redirect_to FROM records
+                 WHERE tenant_id = ? AND space_id = ? AND (coll, rec) IN ({})",
+                marks(chunk.len(), 2)
+            );
+            let mut p = vec![b(t.as_bytes()), b(s.as_bytes())];
+            for k in chunk {
+                p.extend([int(k.coll.0), b(k.rec.as_bytes())]);
+            }
+            for r in tx.exec::<Row, _, _>(sql, p).await.my()? {
+                let (key, head) = row::head_at(&r, 0)?;
+                found.insert(key, head);
+            }
+        }
+        Ok(keys.iter().map(|k| found.get(k).copied()).collect())
     }
 
     async fn read_records(&mut self, keys: &[RecordKey]) -> Result<Vec<Option<RecordRow>>, StoreError> {
