@@ -184,7 +184,7 @@ POST /v1/admin/spaces/<space>/changes
 
 Only rides with a `distance` and no `distance_m` are written. The write goes in as the server device, so connected
 phones get it live, and the job is safe to stop and run again. Keep each change well under `[limits]
-max_change_bytes`: a few hundred ops is plenty.
+max_change_bytes` and `max_change_ops` (10,000): a few hundred ops is plenty.
 
 **Private spaces** are sealed end to end: the server can't read them or write into them. The app does their backfill
 on the device instead. Each time release 8 opens, it walks the rides it holds in private spaces and writes

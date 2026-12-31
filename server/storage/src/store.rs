@@ -18,11 +18,11 @@ use crate::types::{
     CommitOutcome, ContactAsk, DeviceLink, DeviceRegistration, FeedId, FeedStats, IdentityRepin, KeyAppend, KeyBatch,
     KeyEventKind, KeyPage, KnownChange, KvKey, KvLatestRow, KvPage, Limit, LinkStep, Member, MemberState, MonthsBehind,
     MutationSwitch, NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick,
-    OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow, RecordSlot, RecoveryPut, ScannedRecord, ScheduledNotify,
-    SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen, SnapshotPage,
-    SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, StorageSize,
-    StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow,
-    SupportChange, SupportRequest,
+    OutboxPos, OutboxState, PushTarget, RecordHead, RecordKey, RecordRow, RecordSlot, RecoveryPut, ScannedRecord,
+    ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow, SeriesKey, SessionRotation, ShareLink, ShareOpen,
+    SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate,
+    StorageSize, StoreCaps, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
+    StoredWindow, SupportChange, SupportRequest,
 };
 
 /// A server database. Every key starts with the tenant.
@@ -1668,6 +1668,15 @@ pub trait SpaceWrite {
 
     /// How many live (not deleted) materialised records collection `coll` holds in the space.
     fn live_records(&mut self, coll: CollectionId) -> impl Future<Output = Result<u64, StoreError>> + Send;
+
+    /// The records under `keys` without their bodies, one slot per key in their order; `None` for one the space
+    /// doesn't hold. The list may end after the record that takes the sizes past `most` bytes, where a database reads
+    /// a whole row to find it (SQLite). `keys` names no record twice.
+    fn record_heads(
+        &mut self,
+        keys: &[RecordKey],
+        most: u64,
+    ) -> impl Future<Output = Result<Vec<Option<RecordHead>>, StoreError>> + Send;
 
     /// Materialised records, one slot per key (readable and server spaces).
     fn read_records(

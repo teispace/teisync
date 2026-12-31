@@ -102,8 +102,9 @@ impl GoOn {
     ///
     /// Asked for from the start, that page names no removals, and the device may have records deleted since from what it
     /// was sent before. If the page reaches commits whose removals `sent` still needs, the bucket starts over (`reset`).
-    /// Otherwise the later pages name them, and the connection goes on from `sent` even when the answer went further, so
-    /// that a log pruned past what it needs still leads to a reset.
+    /// Otherwise the later pages name them, and the connection goes on from `sent` even when the answer went further.
+    /// (Removals pruned from the log between the two reads aren't named: retention keeps them for days, and the two are
+    /// moments apart.)
     pub fn after(first: &mut Incoming, sent: BucketPos) -> Self {
         let Incoming::Rows { after, upto, reset, .. } = first else { return Self::Further };
         if *reset || sent.is_start() {

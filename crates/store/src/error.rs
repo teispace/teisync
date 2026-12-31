@@ -23,6 +23,9 @@ pub enum StoreError {
     /// The call breaks a rule (a write to a retired field, raw SQL that writes…).
     #[error("{0}")]
     Invalid(String),
+    /// The write is too much for one change ([`teisync_merge::MAX_CHANGE_OPS`]): write fewer records at a time.
+    #[error("{0}")]
+    TooLarge(String),
     /// A merge refused an op.
     #[error("op refused: {0}")]
     Apply(#[from] teisync_merge::ApplyError),
@@ -61,6 +64,7 @@ impl StoreError {
             Self::Unknown { .. } | Self::Expired { .. } => ErrorKind::NotFound,
             Self::Invalid(_) | Self::Apply(_) | Self::WrongKey => ErrorKind::Invalid,
             Self::NoCipher => ErrorKind::Unsupported,
+            Self::TooLarge(_) => ErrorKind::TooLarge,
         }
     }
 }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use teisync_foundation::{AccountId, Clock, Seq, SpaceId, Value};
+use teisync_merge::{MAX_CHANGE_OPS, Op};
 use teisync_schema::Schema;
 use teisync_store::{Author, LEAVE_MUTATION, RecordRef, Store};
 
@@ -229,4 +230,43 @@ fields = { event = { tag = 1, type = "ref<event>", strict = true }, also = { tag
     assert_eq!((copy.get("event"), copy.get("also")), (Value::Null, id.clone()), "only the strict ref is cleared");
     s.copy_records(from, to, &[refs("rsvp", together), refs("event", event)]).unwrap();
     assert_eq!(s.get(to, "rsvp", together).unwrap().unwrap().get("event"), id);
+}
+
+/// A copy of more ops than one change takes goes as several, the records first; an import does the same.
+#[test]
+fn a_large_copy_or_import_goes_as_several_changes() {
+    for import in [false, true] {
+        let mut s = device_at(1_000);
+        let to = SpaceId::new_v7(2);
+        let from = if import { s.create_local_space("t").unwrap() } else { SpaceId::new_v7(1) };
+        // The target has the first 99 of 100 notes. Then each gets 110 tags in the source.
+        let note = |s: &mut Store| s.write(from, |w| w.create("note", [("body", "a".into())])).unwrap().0;
+        let mut refs: Vec<RecordRef> = Vec::new();
+        let copy = |s: &mut Store, refs: &[RecordRef]| {
+            let before = s.pending(to, 100).unwrap().len();
+            if import {
+                s.import_local(from, to).unwrap();
+            } else {
+                s.copy_records(from, to, refs).unwrap();
+            }
+            s.pending(to, 100).unwrap().split_off(before)
+        };
+        for n in 0..100 {
+            if n == 99 {
+                assert_eq!(copy(&mut s, &refs).len(), 1);
+            }
+            refs.push(RecordRef { collection: "note".into(), id: note(&mut s) });
+        }
+        for r in &refs {
+            let tag = |n: i64| Value::from(format!("{n}"));
+            s.write(from, |w| (0..110).try_for_each(|n| w.set_add("note", r.id, "tags", tag(n)))).unwrap();
+        }
+        let sent = copy(&mut s, &refs);
+        // 110 elements for each of the 99, and the last note whole.
+        assert_eq!(sent.iter().map(|cs| cs.ops.len()).collect::<Vec<_>>(), [MAX_CHANGE_OPS, 891]);
+        if !import {
+            assert!(matches!(sent[0].ops[0], Op::Create { rec, .. } if rec == refs[99].id));
+        }
+        assert_eq!(copy(&mut s, &refs), []);
+    }
 }

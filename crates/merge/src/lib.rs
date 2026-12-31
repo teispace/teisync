@@ -10,7 +10,8 @@ mod kv;
 mod record;
 
 pub use change::{
-    ChangeSet, MAX_MONTHS, MutationCall, Op, SeriesChunk, SeriesIndex, created_months, kv_key, series_index,
+    ChangeSet, MAX_CHANGE_OPS, MAX_MONTHS, MutationCall, Op, SeriesChunk, SeriesIndex, created_months, kv_key,
+    series_index,
 };
 pub use field::{COUNTER_RECENT, FieldState, MergeKind, SetElement, Tally};
 pub use kv::KvEntry;

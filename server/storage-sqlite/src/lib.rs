@@ -26,13 +26,13 @@ use teisync_storage::{
     FeedStats, IdentityRepin, KeyAppend, KeyBatch, KeyEventKind, KeyPage, KnownChange, KnownOutcome, KvKey,
     KvLatestRow, KvPage, KvPlan, Limit, LinkStep, MLS_TREES_KEPT, Member, MemberState, MonthsBehind, MutationSwitch,
     NewIdentity, NewOutboxEvent, NewSession, NewSpace, NotifyJob, NotifyStats, OutboxEvent, OutboxPick, OutboxPos,
-    OutboxState, PAGE_BYTES, ParentUpdate, PushTarget, RecordKey, RecordRow, RecordSlot, RecordUpsert, RecoveryPut,
-    RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert, SeriesChunkRow,
-    SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead, SpaceInfo,
-    SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps, StoreError,
-    StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent, StoredWindow,
-    SupportChange, SupportRequest, SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit, plan_kv,
-    reindex_plan, storage_size,
+    OutboxState, PAGE_BYTES, ParentUpdate, PushTarget, RecordHead, RecordKey, RecordRow, RecordSlot, RecordUpsert,
+    RecoveryPut, RestoreState, SIZED_TABLES, SPACE_TABLES, ScannedRecord, ScheduledNotify, SearchTerm, SearchUpsert,
+    SeriesChunkRow, SeriesKey, SessionRotation, ShareGate, ShareLink, ShareOpen, SnapshotPage, SpaceAuthor, SpaceHead,
+    SpaceInfo, SpaceInvite, SpaceLimits, SpaceMode, SpaceStatus, SpaceUpdate, SpaceWrite, StorageSize, StoreCaps,
+    StoreError, StoredChange, StoredDevice, StoredFeed, StoredFieldKey, StoredIdentityChange, StoredKeyEvent,
+    StoredWindow, SupportChange, SupportRequest, SyncStore, expired_plan, outbox_error, outbox_ids, plan_commit,
+    plan_kv, reindex_plan, storage_size,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -5443,6 +5443,39 @@ impl SpaceWrite for SqliteWrite {
                 .query_row(params![t.as_bytes(), s.as_bytes(), coll.0], |r| r.get(0))
                 .db()?;
             Ok(n as u64)
+        })
+        .await
+    }
+
+    async fn record_heads(&mut self, keys: &[RecordKey], most: u64) -> Result<Vec<Option<RecordHead>>, StoreError> {
+        let (t, s, keys) = (self.tenant, self.info.id, keys.to_vec());
+        self.run(move |conn| {
+            // The rows are in the primary key's b-tree, body included, and SQLite reads all of a row to compare its
+            // key: this takes as long as reading the bodies, though it keeps none. So it stops past `most`.
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT LENGTH(body), deleted, redirect_to FROM records
+                     WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec = ?4",
+                )
+                .db()?;
+            let (mut out, mut bytes) = (Vec::with_capacity(keys.len()), 0_u64);
+            for key in keys {
+                if bytes > most {
+                    break;
+                }
+                let p = params![t.as_bytes(), s.as_bytes(), key.coll.0, key.rec.as_bytes()];
+                let row: Option<(i64, bool, Option<Vec<u8>>)> =
+                    stmt.query_row(p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().db()?;
+                let head = row.map(|(n, deleted, to)| {
+                    let n = u64::try_from(n).map_err(|_| corrupt("record size"))?;
+                    let redirect_to = to.and_then(|b| RecordId::from_slice(&b));
+                    Ok::<_, StoreError>(RecordHead { bytes: n, deleted, redirect_to })
+                });
+                let head = head.transpose()?;
+                bytes = bytes.saturating_add(head.map_or(0, |h| h.bytes));
+                out.push(head);
+            }
+            Ok(out)
         })
         .await
     }
