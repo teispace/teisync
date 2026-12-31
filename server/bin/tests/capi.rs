@@ -47,6 +47,13 @@ unsafe extern "C" fn on_event(ctx: *mut c_void, status: TsyncStatus, data: *cons
     let _ = unsafe { &*ctx.cast::<mpsc::Sender<Event>>() }.send((status, bytes));
 }
 
+/// The callback of a unary call, which fires once: it frees the context, once `send` has returned. The waiting test
+/// can't, as it hears of the answer while `send` still uses the channel.
+unsafe extern "C" fn on_answer(ctx: *mut c_void, status: TsyncStatus, data: *const u8, len: usize) {
+    unsafe { on_event(ctx, status, data, len) };
+    drop(unsafe { Box::from_raw(ctx.cast::<mpsc::Sender<Event>>()) });
+}
+
 /// An engine behind the C ABI, closed on drop, and its device id.
 struct Engine(*mut TsyncHandle, Vec<u8>);
 
@@ -67,10 +74,9 @@ impl Engine {
         let ctx = Box::into_raw(Box::new(tx));
         let bytes = req.encode_to_vec();
         let id =
-            unsafe { tsync_v1_call(self.0, method as u32, bytes.as_ptr(), bytes.len(), Some(on_event), ctx.cast()) };
+            unsafe { tsync_v1_call(self.0, method as u32, bytes.as_ptr(), bytes.len(), Some(on_answer), ctx.cast()) };
         assert_ne!(id, 0);
         let (status, out) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        drop(unsafe { Box::from_raw(ctx) });
         match status {
             TsyncStatus::Ok => Ok(R::decode(out.as_slice()).unwrap()),
             TsyncStatus::Error => Err(pb::Error::decode(out.as_slice()).unwrap()),
@@ -79,13 +85,13 @@ impl Engine {
     }
 
     /// Starts a call without waiting for it (for two calls that wait on each other); its outcome arrives on the
-    /// receiver. The context is leaked (the test ends soon after).
+    /// receiver.
     fn begin(&self, method: Method, req: &impl Message) -> mpsc::Receiver<Event> {
         let (tx, rx) = mpsc::channel::<Event>();
         let ctx = Box::into_raw(Box::new(tx));
         let bytes = req.encode_to_vec();
         let id =
-            unsafe { tsync_v1_call(self.0, method as u32, bytes.as_ptr(), bytes.len(), Some(on_event), ctx.cast()) };
+            unsafe { tsync_v1_call(self.0, method as u32, bytes.as_ptr(), bytes.len(), Some(on_answer), ctx.cast()) };
         assert_ne!(id, 0);
         rx
     }
@@ -282,9 +288,11 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     });
     let members =
         |e: &Engine| e.ok::<pb::MembersReply>(Method::Members, &pb::MembersRequest { space: space.clone() }).members;
-    let roles: Vec<_> = members(&alice).iter().map(pb::Member::role).collect();
-    assert_eq!(roles.len(), 2);
-    assert!(roles.contains(&pb::Role::Admin) && roles.contains(&pb::Role::Writer), "{roles:?}");
+    // Her device shows a change of hers once it has applied it: a moment later when another event reached the log first.
+    eventually("alice sees them both", || {
+        let roles: Vec<_> = members(&alice).iter().map(pb::Member::role).collect();
+        roles.len() == 2 && roles.contains(&pb::Role::Admin) && roles.contains(&pb::Role::Writer)
+    });
     eventually("bob gets the key", || has_key(&bob));
 
     // A payload sealed for the space's members opens for Bob with the same purpose and context, and names Alice.
@@ -307,6 +315,8 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         };
         e.call::<pb::OpenSealedReply>(Method::OpenSealed, &req)
     };
+    // When another event reached the log just before her add, she seals nothing until her own events are applied here.
+    eventually("alice has the key again", || has_key(&alice));
     let sealed = seal(&alice, b"r1", b"flat tyre");
     assert_eq!((sealed.epoch, sealed.sealed.len()), (0, 9 + 124));
     let opened = open(&bob, b"r1", &sealed.sealed).unwrap();
@@ -326,7 +336,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
     let set_role = |who, role: pb::Role| pb::SetRoleRequest { space: space.clone(), who: Some(who), role: role.into() };
     let to_admin = set_role(set_role_request::Who::Account(bob_account.clone()), pb::Role::Admin);
     let _: pb::SetRoleReply = alice.ok(Method::SetRole, &to_admin);
-    assert!(members(&alice).iter().all(|m| m.role() == pb::Role::Admin));
+    eventually("bob is an admin", || members(&alice).iter().all(|m| m.role() == pb::Role::Admin));
     let back = set_role(set_role_request::Who::Identity(bob_card.identity.clone()), pb::Role::Writer);
     let _: pb::SetRoleReply = alice.ok(Method::SetRole, &back);
     let remove = pb::RemoveMemberRequest {
@@ -334,7 +344,7 @@ fn the_c_abi_reaches_windows_files_private_spaces_presence_invitations_and_recov
         who: Some(remove_member_request::Who::Identity(bob_card.identity)),
     };
     let _: pb::RemoveMemberReply = alice.ok(Method::RemoveMember, &remove);
-    assert_eq!(members(&alice).len(), 1);
+    eventually("bob is gone", || members(&alice).len() == 1);
     // Sealed under the new epoch once the removal's events are applied here (until then nothing is sealed with the
     // old one): Bob holds no key for it.
     let seal_req = pb::SealForSpaceRequest {
