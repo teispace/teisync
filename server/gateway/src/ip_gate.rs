@@ -22,28 +22,34 @@ use teisync_server_core::{Limited, Limiter, Who};
 
 use tokio::net::TcpListener;
 
+use crate::lifecycle::Sending;
 use crate::rest::limited;
 use crate::{IdleListener, TlsListener};
 
 /// The TCP peer of a request: give `into_make_service_with_connect_info::<Peer>()` to `axum::serve`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Peer(pub SocketAddr);
+#[derive(Clone, Debug)]
+pub struct Peer {
+    /// Its address.
+    pub addr: SocketAddr,
+    /// When the answers its connection sends have to be gone (an [`IdleListener`]'s).
+    pub(crate) sending: Option<Sending>,
+}
 
 impl Connected<IncomingStream<'_, TcpListener>> for Peer {
     fn connect_info(stream: IncomingStream<'_, TcpListener>) -> Self {
-        Self(*stream.remote_addr())
+        Self { addr: *stream.remote_addr(), sending: None }
     }
 }
 
 impl<L: Listener<Addr = SocketAddr>> Connected<IncomingStream<'_, IdleListener<L>>> for Peer {
     fn connect_info(stream: IncomingStream<'_, IdleListener<L>>) -> Self {
-        Self(*stream.remote_addr())
+        Self { addr: *stream.remote_addr(), sending: Some(stream.io().sending().clone()) }
     }
 }
 
-impl<L: Listener<Addr = SocketAddr>> Connected<IncomingStream<'_, TlsListener<L>>> for Peer {
-    fn connect_info(stream: IncomingStream<'_, TlsListener<L>>) -> Self {
-        Self(*stream.remote_addr())
+impl<L: Listener<Addr = SocketAddr>> Connected<IncomingStream<'_, TlsListener<IdleListener<L>>>> for Peer {
+    fn connect_info(stream: IncomingStream<'_, TlsListener<IdleListener<L>>>) -> Self {
+        Self { addr: *stream.remote_addr(), sending: Some(stream.io().get_ref().0.sending().clone()) }
     }
 }
 
@@ -153,7 +159,7 @@ pub struct IpGate {
 /// API routes inside [`crate::observe`] (so refusals are counted by route), with
 /// `into_make_service_with_connect_info::<Peer>()`; without the peer it does nothing.
 pub async fn ip_gate(State(gate): State<Arc<IpGate>>, mut req: Request, next: Next) -> Response {
-    let peer = req.extensions().get::<ConnectInfo<Peer>>().map(|c| c.0.0.ip());
+    let peer = req.extensions().get::<ConnectInfo<Peer>>().map(|c| c.0.addr.ip());
     let Some(ip) = peer.map(|p| gate.trusted.client(p, req.headers())) else { return next.run(req).await };
     req.extensions_mut().insert(ClientIp(ip));
     if let Some(op) = op_of(req.uri().path())

@@ -4,6 +4,8 @@ use teisync_fieldkeys::CipherError;
 use teisync_foundation::{ErrorKind, Seq};
 use teisync_storage::StoreError;
 
+use crate::ReadsFull;
+
 /// Why a request failed. The connection stays open; send [`CoreError::kind`] to the client.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -31,6 +33,9 @@ pub enum CoreError {
     /// good (design §8b).
     #[error("unauthorized: this device was removed")]
     DeviceRevoked,
+    /// The node holds all it may for reads (design §8.4), and no room came free in time: ask again after its wait.
+    #[error(transparent)]
+    ReadsFull(#[from] ReadsFull),
 }
 
 impl CoreError {
@@ -44,6 +49,7 @@ impl CoreError {
             Self::FieldKey(_) => ErrorKind::Retry,
             Self::Encode => ErrorKind::Internal,
             Self::DeviceRevoked => ErrorKind::Unauthorized,
+            Self::ReadsFull(_) => ErrorKind::Quota,
         }
     }
 }

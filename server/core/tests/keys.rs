@@ -379,7 +379,11 @@ async fn an_account_moves_to_a_new_identity_only_from_the_pinned_one() {
     .await;
     let add = ring_a.add_events(space, &ring_b.card().unwrap(), ROLE_WRITER).unwrap();
     post_and_apply(&server, tenant, &alice, space, &mut [(&ring_a, &mut store_a)], add).await;
-    let page = server.store().key_events_after(tenant, space, bob, Seq::ZERO, 1000).await.unwrap();
+    let page = server
+        .store()
+        .key_events_after(tenant, space, bob, Seq::ZERO, teisync_storage::Limit::page(1000))
+        .await
+        .unwrap();
     for e in page.events {
         ring_b.receive(&mut store_b, space, e.seq, &e.payload).unwrap();
     }
@@ -487,7 +491,11 @@ async fn an_account_starts_fresh_on_its_sign_in_and_members_only_hear_of_it() {
     assert_eq!(reset.posted.len(), 1);
     let posted = &reset.posted[0];
     assert!(posted.deliveries.iter().any(|(a, _)| *a == alice.account));
-    let page = server.store().key_events_after(tenant, space, alice.account, Seq::ZERO, 1000).await.unwrap();
+    let page = server
+        .store()
+        .key_events_after(tenant, space, alice.account, Seq::ZERO, teisync_storage::Limit::page(1000))
+        .await
+        .unwrap();
     let notice = page.events.last().unwrap();
     assert!(ring_a.receive(&mut store_a, space, notice.seq, &notice.payload).unwrap());
     assert!(!ring_a.receive(&mut store_a, space, Seq(notice.seq.0 + 1), &notice.payload).unwrap(), "once");

@@ -729,11 +729,19 @@ pub async fn pages_of_large_rows<S: SyncStore>(store: &S, relay: Option<&Relay>)
     let full = PAGE_BYTES as usize / ROW;
     let sizes = |r: &[RecordRow]| r.iter().map(|r| r.body.len()).sum::<usize>();
     let named = |r: &[RecordRow]| r.iter().map(|r| r.key.rec).collect::<Vec<_>>();
-    let p = reads(relay, store.snapshot_page(t, s, coll, None, 500), |p| sizes(&p.records)).await;
+    let p = reads(relay, store.snapshot_page(t, s, coll, None, Limit::page(500)), |p| sizes(&p.records)).await;
     assert_eq!((named(&p.records), p.as_of, p.next), (recs[..full].to_vec(), Seq(ROWS + 1), Some(recs[full - 1])));
     assert!(p.records.iter().enumerate().all(|(n, r)| r.body == noise(n as u64, ROW)));
-    let p = reads(relay, store.snapshot_page(t, s, coll, p.next, 500), |p| sizes(&p.records)).await;
+    let p = reads(relay, store.snapshot_page(t, s, coll, p.next, Limit::page(500)), |p| sizes(&p.records)).await;
     assert_eq!((named(&p.records), p.next), (recs[full..].to_vec(), None));
+    // And no more than asked for, where a byte limit is.
+    for (bytes, n) in limits {
+        let (limit, n) = (Limit { rows: 500, bytes: bytes as u32 }, n as usize);
+        let p = reads(relay, store.snapshot_page(t, s, coll, Some(recs[0]), limit), |p| sizes(&p.records)).await;
+        assert_eq!((named(&p.records), p.next), (recs[1..=n].to_vec(), Some(recs[n])));
+        let p = store.snapshot_page(t, s, coll, Some(recs[ROWS as usize - 1 - n]), limit).await.unwrap();
+        assert_eq!((p.records.len(), p.next), (n, None));
+    }
     let p = reads(relay, store.trash_page(t, s, coll, None, 500), |p| sizes(p)).await;
     assert_eq!(named(&p), recs[..full]);
     assert_eq!(named(&store.trash_page(t, s, coll, Some(recs[full - 1]), 500).await.unwrap()), recs[full..]);
@@ -808,11 +816,19 @@ pub async fn pages_of_large_rows<S: SyncStore>(store: &S, relay: Option<&Relay>)
     store.key_append(t, s, half(0)).await.unwrap();
     store.key_append(t, s, half(10)).await.unwrap();
     let size = |p: &crate::KeyPage| p.events.iter().map(|e| e.payload.len()).sum();
-    let p = reads(relay, store.key_events_after(t, s, alice, Seq::ZERO, 500), size).await;
+    let p = reads(relay, store.key_events_after(t, s, alice, Seq::ZERO, Limit::page(500)), size).await;
     assert_eq!((p.events.len(), p.upto, p.has_more), (full, Seq(full as u64), true));
     assert!(p.events.iter().enumerate().all(|(n, e)| e.seq == Seq(n as u64 + 1) && e.payload == payload(n)));
-    let p = reads(relay, store.key_events_after(t, s, alice, p.upto, 500), size).await;
+    let p = reads(relay, store.key_events_after(t, s, alice, p.upto, Limit::page(500)), size).await;
     assert_eq!((p.events.len(), p.upto, p.has_more), (20 - full, Seq(20), false));
+
+    for (bytes, n) in limits {
+        let limit = Limit { rows: 500, bytes: bytes as u32 };
+        let p = reads(relay, store.key_events_after(t, s, alice, Seq(3), limit), size).await;
+        assert_eq!((p.events.len() as u64, p.upto, p.has_more), (n, Seq(3 + n), true));
+        let p = store.key_events_after(t, s, alice, Seq(20 - n), limit).await.unwrap();
+        assert_eq!((p.events.len() as u64, p.upto, p.has_more), (n, Seq(20), false));
+    }
 
     let feed = FeedId(format!("large-{}", ChangeId::new_random()));
     store.feed_put(&feed, "{}", NOW_MS).await.unwrap();
@@ -2640,20 +2656,20 @@ pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
     assert_eq!(store.membership_log(t, s).await.unwrap(), vec![vec![1; 3], vec![2; 3]]);
 
     let seqs = |p: &crate::KeyPage| p.events.iter().map(|e| e.seq.0).collect::<Vec<_>>();
-    let all = store.key_events_after(t, s, alice, Seq::ZERO, 100).await.unwrap();
+    let all = store.key_events_after(t, s, alice, Seq::ZERO, Limit::page(100)).await.unwrap();
     assert_eq!((seqs(&all), all.upto, all.has_more), (vec![1, 2, 3, 5], Seq(5), false), "not bob's key");
     assert_eq!((all.events[2].kind, all.events[2].epoch, &all.events[2].payload), (Epoch, 3, &vec![3; 3]));
-    let b = store.key_events_after(t, s, bob, Seq(2), 100).await.unwrap();
+    let b = store.key_events_after(t, s, bob, Seq(2), Limit::page(100)).await.unwrap();
     assert_eq!((seqs(&b), b.upto), (vec![4, 5], Seq(5)));
-    let first = store.key_events_after(t, s, carol, Seq::ZERO, 1).await.unwrap();
+    let first = store.key_events_after(t, s, carol, Seq::ZERO, Limit::page(1)).await.unwrap();
     assert_eq!((seqs(&first), first.upto, first.has_more), (vec![1], Seq(1), true));
-    let rest = store.key_events_after(t, s, carol, first.upto, 1).await.unwrap();
+    let rest = store.key_events_after(t, s, carol, first.upto, Limit::page(1)).await.unwrap();
     assert_eq!((seqs(&rest), rest.upto, rest.has_more), (vec![2], Seq(2), true));
-    let tail = store.key_events_after(t, s, carol, Seq(2), 1).await.unwrap();
+    let tail = store.key_events_after(t, s, carol, Seq(2), Limit::page(1)).await.unwrap();
     assert_eq!((seqs(&tail), tail.upto, tail.has_more), (vec![5], Seq(5), false), "skips others' keys");
-    let none = store.key_events_after(t, s, carol, Seq(9), 10).await.unwrap();
+    let none = store.key_events_after(t, s, carol, Seq(9), Limit::page(10)).await.unwrap();
     assert_eq!((none.events.len(), none.upto), (0, Seq(9)));
-    let other = store.key_events_after(TenantId::new_random(), s, alice, Seq::ZERO, 10).await.unwrap();
+    let other = store.key_events_after(TenantId::new_random(), s, alice, Seq::ZERO, Limit::page(10)).await.unwrap();
     assert!(other.events.is_empty(), "per tenant");
 
     // Rules policies (design §7.3): the last one of the space, and the last one of an epoch.
@@ -2714,7 +2730,7 @@ pub async fn record_redirects_round_trip<S: SyncStore>(store: &S) {
     let mut w = store.begin_write(t, s).await.unwrap();
     assert_eq!(targets(&w.read_records(&keys).await.unwrap()), vec![None, Some(winner)]);
     drop(w);
-    let page = store.snapshot_page(t, s, coll, None, 10).await.unwrap();
+    let page = store.snapshot_page(t, s, coll, None, Limit::page(10)).await.unwrap();
     assert_eq!(page.records.iter().map(|r| r.redirect_to).collect::<Vec<_>>(), vec![None, Some(winner)]);
     let scan = store.records_scan(coll, Some((t, s, RecordId::nil())), 10).await.unwrap();
     let scanned: Vec<_> = scan.iter().filter(|r| (r.tenant, r.space) == (t, s)).map(|r| r.row.redirect_to).collect();
@@ -2767,16 +2783,16 @@ pub async fn mls_key_events_store_and_deliver<S: SyncStore>(store: &S) {
     };
     assert_eq!(store.key_append(t, s, batch).await.unwrap(), KeyAppend::Appended((1..=6).map(Seq).collect()));
     let kinds = |p: &crate::KeyPage| p.events.iter().map(|e| (e.seq.0, e.kind)).collect::<Vec<_>>();
-    let a = store.key_events_after(t, s, alice, Seq::ZERO, 100).await.unwrap();
+    let a = store.key_events_after(t, s, alice, Seq::ZERO, Limit::page(100)).await.unwrap();
     assert_eq!(kinds(&a), [(1, M), (2, MlsCommit), (4, MlsGroupInfo), (5, MlsCommit), (6, MlsGroupInfo)]);
-    let b = store.key_events_after(t, s, bob, Seq(1), 100).await.unwrap();
+    let b = store.key_events_after(t, s, bob, Seq(1), Limit::page(100)).await.unwrap();
     assert_eq!(kinds(&b)[..2], [(2, MlsCommit), (3, MlsWelcome)], "the welcome to bob reaches him");
     let info = store.key_event_last(t, s, MlsGroupInfo, None).await.unwrap().unwrap();
     assert_eq!((info.seq, info.kind, info.epoch, info.payload), (Seq(6), MlsGroupInfo, 3, vec![3; 3]));
     let batch = KeyBatch { events: vec![key_event(MlsKeyPackage, None, None, bob, 3)], ..KeyBatch::default() };
     assert_eq!(store.key_append(t, s, batch).await.unwrap(), KeyAppend::Appended(vec![Seq(7)]));
     for who in [alice, bob] {
-        let page = store.key_events_after(t, s, who, Seq(6), 100).await.unwrap();
+        let page = store.key_events_after(t, s, who, Seq(6), Limit::page(100)).await.unwrap();
         assert_eq!(kinds(&page)[..1], [(7, MlsKeyPackage)], "a key package reaches every member");
     }
     let package = store.key_event_last(t, s, MlsKeyPackage, None).await.unwrap().unwrap();
@@ -2873,15 +2889,15 @@ pub async fn records_and_snapshot_pages<S: SyncStore>(store: &S) {
     assert_eq!((tomb.seq, tomb.deleted, tomb.body.as_slice()), (Seq(2), true, [9u8].as_slice()));
     drop(w);
 
-    let p1 = store.snapshot_page(t, s, coll, None, 2).await.unwrap();
+    let p1 = store.snapshot_page(t, s, coll, None, Limit::page(2)).await.unwrap();
     assert_eq!(p1.as_of, Seq(2));
     assert_eq!(p1.records.iter().map(|r| r.key.rec).collect::<Vec<_>>(), recs[..2]);
-    let p2 = store.snapshot_page(t, s, coll, p1.next, 2).await.unwrap();
+    let p2 = store.snapshot_page(t, s, coll, p1.next, Limit::page(2)).await.unwrap();
     assert_eq!(p2.records.iter().map(|r| r.key.rec).collect::<Vec<_>>(), recs[2..4]);
-    let p3 = store.snapshot_page(t, s, coll, p2.next, 2).await.unwrap();
+    let p3 = store.snapshot_page(t, s, coll, p2.next, Limit::page(2)).await.unwrap();
     assert_eq!(p3.records.iter().map(|r| r.key.rec).collect::<Vec<_>>(), recs[4..]);
     assert_eq!(p3.next, None);
-    assert_eq!(store.snapshot_page(t, s, CollectionId(8), None, 10).await.unwrap().records, vec![]);
+    assert_eq!(store.snapshot_page(t, s, CollectionId(8), None, Limit::page(10)).await.unwrap().records, vec![]);
 }
 
 /// Search rows (design §14.2 B6): written with a commit and taken out by one, matched when every word has any of
@@ -3944,7 +3960,7 @@ pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
     assert_eq!(store.members(t, s).await.unwrap(), vec![]);
     assert_eq!(store.account_spaces(t, owner.account).await.unwrap(), vec![(k, owner)]);
     // Backends differ on a missing space here (SQLite: empty, Postgres: not found); neither has records.
-    assert!(store.snapshot_page(t, s, rec.coll, None, 10).await.map_or(true, |p| p.records.is_empty()));
+    assert!(store.snapshot_page(t, s, rec.coll, None, Limit::page(10)).await.map_or(true, |p| p.records.is_empty()));
     assert_eq!(store.key_head(t, s).await.unwrap(), Seq::ZERO);
     assert_eq!(store.blob_spaces(t, shared).await.unwrap(), vec![k]);
     assert_eq!(store.blob_spaces(t, own).await.unwrap(), vec![]);
@@ -3969,7 +3985,7 @@ pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
         store.changes_after(t, k, Seq::ZERO, Limit { rows: 10, bytes: 1 << 20 }).await.unwrap().changes.len(),
         1
     );
-    assert_eq!(store.snapshot_page(t, k, rec.coll, None, 10).await.unwrap().records.len(), 1);
+    assert_eq!(store.snapshot_page(t, k, rec.coll, None, Limit::page(10)).await.unwrap().records.len(), 1);
     store
         .create_space(t, NewSpace { account: None, capped: false, id: s, ..new_space(SpaceMode::Readable, vec![]) })
         .await
@@ -4446,7 +4462,7 @@ pub async fn purge_trash_empties_old_tombstones<S: SyncStore>(store: &S) {
     }
     assert_eq!(store.purge_trash(TenantId::new_random(), Hlc::new(10_000, 0)).await.unwrap(), 0);
     assert_eq!(store.purge_trash(t, Hlc::new(2_000, 0)).await.unwrap(), 1);
-    let left = store.snapshot_page(t, s, coll, None, 10).await.unwrap().records;
+    let left = store.snapshot_page(t, s, coll, None, Limit::page(10)).await.unwrap().records;
     assert_eq!(left.iter().map(|r| r.key.rec).collect::<Vec<_>>(), vec![new, live]);
     assert_eq!(store.purge_trash(t, Hlc::new(2_000, 0)).await.unwrap(), 0, "idempotent");
 }
@@ -4483,11 +4499,15 @@ pub async fn trash_expiry_drops_tombstones_still_unchanged<S: SyncStore>(store: 
     let due = [(k(a), Seq(1)), (k(b), Seq(1)), (k(c), Seq(1)), (k(live), Seq(1))];
     assert_eq!(store.trash_expire(t, s, &due).await.unwrap(), 1);
     assert_eq!(store.trash_expire(t, s, &due).await.unwrap(), 0, "idempotent");
-    let left = store.snapshot_page(t, s, coll, None, 10).await.unwrap().records;
+    let left = store.snapshot_page(t, s, coll, None, Limit::page(10)).await.unwrap().records;
     assert_eq!(left.iter().map(|r| r.key.rec).collect::<Vec<_>>(), vec![b, c, live]);
     assert_eq!(store.trash_expire(t, s, &[(k(c), Seq(2))]).await.unwrap(), 1);
     assert_eq!(store.trash_page(t, s, coll, None, 10).await.unwrap(), vec![]);
-    assert_eq!(store.snapshot_page(t, s, other, None, 10).await.unwrap().records.len(), 1, "other collections stay");
+    assert_eq!(
+        store.snapshot_page(t, s, other, None, Limit::page(10)).await.unwrap().records.len(),
+        1,
+        "other collections stay"
+    );
 
     let mut w = store.begin_write(t, s).await.unwrap();
     let mut expired = w.expired(&[k(a), k(b), k(c), k(live), RecordKey { coll: other, rec: a }]).await.unwrap();

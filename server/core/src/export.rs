@@ -32,7 +32,8 @@ use teisync_schema::json::{field_json, untyped_json};
 use teisync_schema::{Collection, CollectionKind, Privacy, Schema};
 use teisync_storage::{Limit, SpaceInfo, SpaceMode, SyncStore};
 
-use crate::{CoreError, SeriesRange, Server};
+use crate::series::SeriesWalk;
+use crate::{CoreError, Server};
 
 /// Records or changes read per page.
 const PAGE: u32 = 500;
@@ -80,6 +81,8 @@ pub struct ExportLines<'a, S> {
     phase: Phase,
     kv: BTreeMap<(CollectionId, Vec<u8>), Option<KvEntry>>,
     series: BTreeSet<SeriesKey>,
+    /// The series being written, some chunks at a time.
+    walk: Option<(SeriesKey, SeriesWalk)>,
     counts: ExportCounts,
 }
 
@@ -135,6 +138,7 @@ impl<S: SyncStore> Server<S> {
             phase,
             kv: BTreeMap::new(),
             series: BTreeSet::new(),
+            walk: None,
             counts: ExportCounts::default(),
         })
     }
@@ -178,7 +182,13 @@ impl<S: SyncStore> ExportLines<'_, S> {
                         self.kv_lines(c, &mut out, file);
                         None
                     }
-                    CollectionKind::Append if c.parent.is_some() => self.series_lines(c, after, &mut out).await?,
+                    CollectionKind::Append if c.parent.is_some() => {
+                        let next = self.series_lines(c, after, &mut out).await?;
+                        if self.walk.is_some() {
+                            return Ok(Some(out));
+                        }
+                        next
+                    }
                     _ => self.record_lines(c, after, &mut out, file).await?,
                 };
                 self.phase = match next {
@@ -274,8 +284,8 @@ impl<S: SyncStore> ExportLines<'_, S> {
         }
     }
 
-    /// The chunks of the next series of `c` after the parent `after`; returns that parent, or `None` when the
-    /// collection is done.
+    /// The next chunks of the series being written, else of the next series of `c` after the parent `after`. Returns
+    /// the series' parent once it is done, `None` when the collection is.
     async fn series_lines(
         &mut self,
         c: &Collection,
@@ -283,12 +293,19 @@ impl<S: SyncStore> ExportLines<'_, S> {
         out: &mut Vec<u8>,
     ) -> Result<Option<RecordId>, CoreError> {
         let next = match after {
+            _ if self.walk.is_some() => None,
             Some(p) => self.series.range(SeriesKey { coll: c.id, parent: p }..).find(|k| k.parent != p),
             None => self.series.range(SeriesKey { coll: c.id, parent: RecordId::from_bytes([0; 16]) }..).next(),
         };
-        let Some(&key) = next.filter(|k| k.coll == c.id) else { return Ok(None) };
-        let read = self.server.read_series(self.tenant, self.space.id, key, SeriesRange::default()).await?;
-        for part in &read.parts {
+        let (key, mut walk) = match (self.walk.take(), next.filter(|k| k.coll == c.id)) {
+            (Some(on), _) => on,
+            (None, Some(&key)) => (key, SeriesWalk::new(key)),
+            (None, None) => return Ok(None),
+        };
+        let parts = self.server.walk_series(self.tenant, self.space.id, &mut walk, &|_| true, usize::MAX).await?;
+        let Some(parts) = parts else { return Ok(Some(key.parent)) };
+        self.walk = Some((key, walk));
+        for part in &parts {
             let rows: Vec<&[i64]> = part.points.rows().collect();
             line(
                 out,
@@ -310,7 +327,7 @@ impl<S: SyncStore> ExportLines<'_, S> {
         out: &mut Vec<u8>,
         file: &mut (dyn FnMut(&BlobRefBytes) -> Json + Send),
     ) -> Result<Option<RecordId>, CoreError> {
-        let page = self.server.store.snapshot_page(self.tenant, self.space.id, c.id, after, PAGE).await?;
+        let page = self.server.store.snapshot_page(self.tenant, self.space.id, c.id, after, Limit::page(PAGE)).await?;
         let fields: Vec<_> = c.live_fields().into_iter().filter(|f| f.may_export()).collect();
         let mut recs = Vec::with_capacity(page.records.len());
         for row in &page.records {

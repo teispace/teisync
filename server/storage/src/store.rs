@@ -130,14 +130,14 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// One page of a collection's materialised records after `after`, by record id. Pages are resumable across
     /// calls; the device pulls the log after the first page's `as_of` (field merges make re-applying safe). At most
-    /// `limit` records and, past the first, [`PAGE_BYTES`](crate::PAGE_BYTES) of bodies.
+    /// `limit.rows` records and, past the first, `limit.bytes` of bodies.
     fn snapshot_page(
         &self,
         tenant: TenantId,
         space: SpaceId,
         coll: CollectionId,
         after: Option<RecordId>,
-        limit: u32,
+        limit: Limit,
     ) -> impl Future<Output = Result<SnapshotPage, StoreError>> + Send;
 
     /// One account's membership of a space: its own active (or banned) row, else the one it inherits from the space's
@@ -957,14 +957,14 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<KeyAppend, StoreError>> + Send;
 
     /// The key events after `after` that `account` may see (those for every member and those addressed to it),
-    /// at most `limit` and, past the first, [`PAGE_BYTES`](crate::PAGE_BYTES) of payloads.
+    /// at most `limit.rows` and, past the first, `limit.bytes` of payloads.
     fn key_events_after(
         &self,
         tenant: TenantId,
         space: SpaceId,
         account: AccountId,
         after: Seq,
-        limit: u32,
+        limit: Limit,
     ) -> impl Future<Output = Result<KeyPage, StoreError>> + Send;
 
     /// The space's membership log entries (payloads), by index.

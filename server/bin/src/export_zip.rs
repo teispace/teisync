@@ -207,8 +207,13 @@ async fn write<S: SyncStore, A: Authenticator, B: Bus>(
     let mut lines = server.export_lines(tenant, space)?;
     let mut files = BTreeMap::new();
     sink.zip.start_file("data.jsonl", deflated())?;
-    while let Some(chunk) = lines.next(&mut |b| file_json(b, &mut files)).await? {
+    loop {
+        // Room for one page at a time (design §8.4).
+        let mut room = crate::export::room(server.reads()).await?;
+        let Some(chunk) = lines.next(&mut |b| file_json(b, &mut files)).await? else { break };
+        room.settle(chunk.len());
         sink.write(&chunk).await?;
+        drop((chunk, room));
         sink.keepalive().await?;
     }
     let (counts, withheld) = (lines.counts(), lines.withheld().to_vec());
