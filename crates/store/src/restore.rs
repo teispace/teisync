@@ -4,6 +4,8 @@
 //! space again from the start and pushes them again ahead of its outbox. The server takes back what it lost and
 //! answers `duplicate` for the rest; past what the device kept, the server lets its sequence go on past the gap.
 
+use std::collections::BTreeMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{ChangeId, Seq, SpaceId, Stamp};
 use teisync_merge::{ChangeSet, Op};
@@ -12,8 +14,10 @@ use teisync_schema::{Schema, SyncMode};
 use crate::codec::{dec, enc};
 use crate::rules::sync_of;
 use crate::sql::Cached;
-use crate::store::{CountedIn, apply_base, mark_applied, meta, rebuild, set_meta};
-use crate::{ChangeTags, Store, StoreError};
+use crate::store::{
+    CountedIn, apply_base, mark_applied, meta, outbox_get, pending_of, rebuild, rebuild_records, set_meta,
+};
+use crate::{ChangeTags, Store, StoreError, asof};
 
 /// How long a device keeps a change set the server accepted, to push it again after a server restore: 14 days.
 pub const ACKED_RETAIN_MS: u64 = 14 * 86_400_000;
@@ -55,7 +59,9 @@ impl Store {
         set_meta(&tx, EPOCH, &epoch)?;
         let restored = known.is_some();
         if restored {
-            tx.exec("UPDATE _ts_space SET applied_seq = 0", [])?;
+            crate::recent::let_go_unread(&tx, &self.schema, asof::log(&tx)?)?;
+            asof::next_log(&tx)?;
+            tx.exec("UPDATE _ts_space SET applied_seq = 0, own_seq = 0, sent_seq = 0", [])?;
             // The keyring reads private spaces' key logs again ([`Store::key_restore_due`]), even after a crash now.
             set_meta(&tx, KEYS_DUE, &[1])?;
             // Spaces read from their log, which may come as a snapshot (not those that sync by rules: they read
@@ -88,13 +94,19 @@ impl Store {
             // applied seq of the log read again past changes it hasn't brought yet, which the device then never
             // applies (#423). The log read again brings each the restored server has once more, at its seq there.
             tx.exec("DELETE FROM _ts_quarantine", [])?;
+            // One pushed again since the last restore without its answer may be past there in this server's log too:
+            // nothing says where.
+            tx.exec("UPDATE _ts_repush SET seq = CASE WHEN sent IS NULL THEN seq END, gone = 0, sent = NULL", [])?;
             tx.exec(
-                "INSERT OR IGNORE INTO _ts_repush (change_id, space, device_seq, body) \
-                 SELECT change_id, space, device_seq, body FROM _ts_acked WHERE acked_ms >= ?1",
+                "INSERT OR IGNORE INTO _ts_repush (change_id, space, device_seq, body, seq) \
+                 SELECT change_id, space, device_seq, body, \
+                 (SELECT a.seq FROM _ts_applied a WHERE a.change_id = _ts_acked.change_id) \
+                 FROM _ts_acked WHERE acked_ms >= ?1",
                 [since],
             )?;
             // Pushed before the restore with no answer back: the old server may have taken them (#445).
-            tx.exec("UPDATE _ts_outbox SET sent = 2 WHERE sent IS NOT NULL", [])?; // `first_wins` claims rank by the old log's seqs, which the restored server may give to other changes:
+            tx.exec("UPDATE _ts_outbox SET sent = 2, known = NULL WHERE sent IS NOT NULL", [])?;
+            // `first_wins` claims rank by the old log's seqs, which the restored server may give to other changes:
             // they go pending until the log read again gives them their seqs anew (design §4.2).
             crate::claims::unsequence(&tx, &self.schema)?;
         }
@@ -132,22 +144,59 @@ impl Store {
     }
 
     /// The server answered `changes` as not taken (refused for now, or not reached in its push): the old server didn't
-    /// take them on this push, so they don't count as going again after a restore unless they went before one.
+    /// take them on this push, so they don't count as going again after a restore unless they went before one. A record
+    /// the server sent since the push doesn't hold them either: they show on top of it again.
     pub fn not_taken(&mut self, changes: &[ChangeId]) -> Result<(), StoreError> {
-        let mut st = self.conn.prepare_cached("UPDATE _ts_outbox SET sent = NULL WHERE change_id = ?1 AND sent = 1")?;
-        for c in changes {
-            st.execute([c.as_bytes()])?;
+        if changes.is_empty() {
+            return Ok(());
         }
+        let tx = self.conn.transaction()?;
+        let mut left_out: BTreeMap<SpaceId, asof::Records> = BTreeMap::new();
+        for c in changes {
+            let pushed = match outbox_get(&tx, *c)? {
+                Some(p) => Some(p),
+                None => queued(&tx, *c)?,
+            };
+            if let Some((space, cs)) = pushed {
+                left_out.entry(space).or_default().extend(asof::maybe_holding(&tx, space, *c, &cs.ops)?);
+            }
+            tx.exec(
+                "UPDATE _ts_outbox SET sent = NULL, known = NULL WHERE change_id = ?1 AND sent = 1",
+                [c.as_bytes()],
+            )?;
+            tx.exec("UPDATE _ts_repush SET sent = NULL WHERE change_id = ?1", [c.as_bytes()])?;
+        }
+        let mut tags = ChangeTags::default();
+        for (space, recs) in left_out.into_iter().filter(|(_, recs)| !recs.is_empty()) {
+            tags.merge(rebuild_records(&tx, &self.schema, space, &pending_of(&tx, space)?, recs)?);
+        }
+        tx.commit()?;
+        self.notify(&tags);
         Ok(())
     }
 
     /// The engine pushed `changes`: once a server restore is noticed, those still in the outbox with no answer back
     /// go again as changes the old server may have taken ([`Store::pushed_again`]).
     pub fn pushed(&mut self, changes: &[ChangeId]) -> Result<(), StoreError> {
-        let mut st =
-            self.conn.prepare_cached("UPDATE _ts_outbox SET sent = 1 WHERE change_id = ?1 AND sent IS NULL")?;
+        let mut unsent = self.conn.prepare_cached(
+            "SELECT space FROM _ts_outbox WHERE change_id = ?1 AND sent IS NULL \
+             UNION ALL SELECT space FROM _ts_repush WHERE change_id = ?1 AND sent IS NULL",
+        )?;
+        let mut known: BTreeMap<Vec<u8>, i64> = BTreeMap::new();
         for c in changes {
-            st.execute([c.as_bytes()])?;
+            let Some(space) = unsent.query_row([c.as_bytes()], |r| r.get::<_, Vec<u8>>(0)).optional()? else {
+                continue;
+            };
+            let at = match known.get(&space) {
+                Some(at) => *at,
+                None => *known.entry(space.clone()).or_insert(asof::furthest(&self.conn, &space)?),
+            };
+            for sql in [
+                "UPDATE _ts_outbox SET sent = 1, known = ?2 WHERE change_id = ?1 AND sent IS NULL",
+                "UPDATE _ts_repush SET sent = ?2 WHERE change_id = ?1 AND sent IS NULL",
+            ] {
+                self.conn.exec(sql, params![c.as_bytes(), at])?;
+            }
         }
         Ok(())
     }
@@ -196,16 +245,56 @@ pub(crate) fn queued(conn: &Connection, change: ChangeId) -> Result<Option<(Spac
     body.map(|b| dec::<ChangeSet>(&b).map(|cs| (cs.space_id, cs))).transpose()
 }
 
+/// The changes of `space` queued to go again after a restore that are in the confirmed state, but last met in a log
+/// before `log`, oldest first: a record the server sent from that log or a later one may lack them.
+pub(crate) fn queued_before(conn: &Connection, space: SpaceId, log: i64) -> Result<Vec<ChangeSet>, StoreError> {
+    let mut st = conn.prepare_cached(
+        "SELECT r.body FROM _ts_repush r JOIN _ts_applied a ON a.change_id = r.change_id \
+         WHERE r.space = ?1 AND a.log < ?2 ORDER BY r.device_seq",
+    )?;
+    let rows = st.query_map(params![space.as_bytes(), log], |r| r.get::<_, Vec<u8>>(0))?;
+    rows.map(|b| dec(&b?)).collect()
+}
+
+/// Whether changes of `space` are queued to go again after a restore.
+pub(crate) fn any_queued(conn: &Connection, space: SpaceId) -> Result<bool, StoreError> {
+    Ok(conn.row("SELECT EXISTS (SELECT 1 FROM _ts_repush WHERE space = ?1)", [space.as_bytes()], |r| r.get(0))?)
+}
+
+/// Runs for each change of a log, however many are queued: it reads only those of its seq (`_ts_repush_seq`).
+pub(crate) const ANOTHER_THERE: &str =
+    "UPDATE _ts_repush SET gone = 1 WHERE space = ?1 AND seq = ?2 AND change_id <> ?3 AND gone = 0 RETURNING body";
+
+/// The restored log has `change` at `seq`. One queued to go again that had that seq in the log before isn't in the part
+/// of it the backup had, then: a record the server sent doesn't hold it ([`asof::Places`]). Its ops go into `lacking`,
+/// whose records are to be rebuilt.
+pub(crate) fn another_there(
+    conn: &Connection,
+    space: SpaceId,
+    seq: Seq,
+    change: ChangeId,
+    lacking: &mut Vec<Op>,
+) -> Result<(), StoreError> {
+    let at = i64::try_from(seq.0).unwrap_or(i64::MAX);
+    let mut st = conn.prepare_cached(ANOTHER_THERE)?;
+    let bodies = st.query_map(params![space.as_bytes(), at, change.as_bytes()], |r| r.get::<_, Vec<u8>>(0))?;
+    for body in bodies {
+        lacking.extend(dec::<ChangeSet>(&body?)?.ops);
+    }
+    Ok(())
+}
+
 /// A change queued to go again after a restore, taken off the queue: its space, the change set, and whether its
-/// effects are in the confirmed state (it is marked applied: no snapshot replaced that state since).
-fn take(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet, bool)>, StoreError> {
+/// effects are in the confirmed state (it is marked applied, with the last log it was met in: no snapshot replaced
+/// that state since; a record that came back without it lacks it, see [`asof`]).
+fn take(conn: &Connection, change: ChangeId) -> Result<Option<(SpaceId, ChangeSet, Option<i64>)>, StoreError> {
     let body: Option<Vec<u8>> =
         conn.row("SELECT body FROM _ts_repush WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0)).optional()?;
     let Some(body) = body else { return Ok(None) };
     conn.exec("DELETE FROM _ts_repush WHERE change_id = ?1", [change.as_bytes()])?;
     let cs: ChangeSet = dec(&body)?;
-    let applied: bool =
-        conn.row("SELECT EXISTS (SELECT 1 FROM _ts_applied WHERE change_id = ?1)", [change.as_bytes()], |r| r.get(0))?;
+    let applied: Option<i64> =
+        conn.row("SELECT log FROM _ts_applied WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0)).optional()?;
     Ok(Some((cs.space_id, cs, applied)))
 }
 
@@ -234,20 +323,28 @@ pub(crate) fn repush_taken(
     if crate::store::is_discarded(&cs) && ops.is_none() {
         return Ok(ChangeTags::default());
     }
+    let mut tags = ChangeTags::default();
     let mut touched = cs.ops.clone();
-    let apply = match ops {
-        Some(ops) => ops,
-        None if applied => Vec::new(),
-        None => cs.ops,
+    let apply = match (ops, applied) {
+        (Some(ops), _) => ops,
+        (None, Some(met)) => {
+            tags.merge(asof::apply_lacking(conn, schema, space, seq, &cs, met, now_ms)?);
+            Vec::new()
+        }
+        (None, None) => cs.ops,
     };
-    let (stamp, mut counted, mut tags) = (Stamp::new(cs.hlc, cs.device_id), CountedIn::new(), ChangeTags::default());
-    let mut before = (!applied).then(|| crate::history::Before::confirmed(true));
+    let (stamp, mut counted) = (Stamp::new(cs.hlc, cs.device_id), CountedIn::new());
+    let mut before = applied.is_none().then(|| crate::history::Before::confirmed(true));
     let claims = crate::claims::Watch::before(conn, schema, space, &apply)?;
     let cut = crate::rules::Cut::before(conn, schema, space, seq, &apply)?;
     let all: Vec<&Op> = apply.iter().collect();
     for (idx, op) in apply.iter().enumerate() {
         // A record this device let go of for its age (load by recency): a fetch brings it back with the change.
         if crate::recent::skip(conn, schema, space, op, (seq, stamp), &mut tags)? {
+            continue;
+        }
+        // The server sent the record since it took this.
+        if asof::holds(conn, schema, space, op, seq)? {
             continue;
         }
         if let Some(b) = before.as_mut() {
@@ -276,10 +373,17 @@ pub(crate) fn repush_taken(
     Ok(tags)
 }
 
-/// The server already had a change queued to go again: it leaves the queue, and the confirmed state stays as it is
+/// The server already had a change queued to go again, at `seq`: it leaves the queue, and the confirmed state stays as it is
 /// (it holds the change, or will once the snapshot or the log brings it).
-pub(crate) fn repush_held(conn: &Connection, schema: &Schema, change: ChangeId) -> Result<ChangeTags, StoreError> {
+pub(crate) fn repush_held(
+    conn: &Connection,
+    schema: &Schema,
+    change: ChangeId,
+    seq: Seq,
+) -> Result<ChangeTags, StoreError> {
     let Some((space, cs, _)) = take(conn, change)? else { return Ok(ChangeTags::default()) };
+    // Where another restore looks for it. Not the log it is met in: that is the one the confirmed state has it from.
+    conn.exec("UPDATE _ts_applied SET seq = ?2 WHERE change_id = ?1", params![change.as_bytes(), seq.0 as i64])?;
     rebuild(conn, schema, space, &cs.ops)
 }
 
@@ -306,8 +410,9 @@ pub(crate) fn repush_refused(
     )?;
     // Its effects stay in the confirmed state, where the server accepted it once: the whole change stays kept, so
     // another restore (from before this one) takes it back too.
-    if applied {
-        return Ok(ChangeTags::default());
+    // A record that came back without it showed it until now.
+    if applied.is_some() {
+        return rebuild(conn, schema, space, &cs.ops);
     }
     // Undone now, it goes again after another restore only to take its turn.
     conn.exec(

@@ -35,6 +35,9 @@ pub const DEFAULT_READ_PAGE: u32 = 100;
 /// set has more after it.
 const SCAN_PAGES: usize = 10;
 
+/// How often one fetch by id reads its records at most, while changes come in between ([`Server::begin_fetch`]).
+const FETCH_READS: usize = 4;
+
 /// The most records one fetch by id names ([`Server::fetch_records`]).
 pub const MAX_FETCH: usize = 100;
 
@@ -78,7 +81,8 @@ pub struct MonthsStep {
 /// What a fetch by id found ([`Server::fetch_records`]).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct FetchedRecords {
-    /// The space's head before the records were read: each record holds at least every change up to it.
+    /// The space's head as the records were read: each holds every change up to it, and none after it unless the space
+    /// is written to all the time ([`Server::fetch_records`] reads a few times then).
     pub as_of: Seq,
     /// The records the reader may see, each its whole merged state (Trash included), followed by the records the
     /// redirects of any of them lead to (design §4.3).
@@ -326,6 +330,9 @@ impl<S: SyncStore> Server<S> {
     /// keys ([`ErrorKind::TooLarge`] past it). A key of a
     /// collection the server keeps no readable records of comes back in `removed`, as an unknown or hidden record
     /// does. Refusals as [`Server::read_records`]'s gate.
+    ///
+    /// The device skips the log's changes up to `as_of` for these records and applies the later ones, so a change
+    /// that came between the two reads is a reason to read again.
     pub async fn begin_fetch(
         &self,
         tenant: TenantId,
@@ -333,12 +340,31 @@ impl<S: SyncStore> Server<S> {
         reader: Reader,
         keys: &[(CollectionId, RecordId)],
     ) -> Result<(FetchedRecords, Option<SeriesRest>), CoreError> {
+        for _ in 1..FETCH_READS {
+            let (out, rest, newest) = self.fetch_once(tenant, space, reader, keys).await?;
+            if newest <= out.as_of {
+                return Ok((out, rest));
+            }
+        }
+        let (out, rest, _) = self.fetch_once(tenant, space, reader, keys).await?;
+        Ok((out, rest))
+    }
+
+    /// One read of [`Server::begin_fetch`], and the seq of the newest change in the records it read.
+    async fn fetch_once(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        reader: Reader,
+        keys: &[(CollectionId, RecordId)],
+    ) -> Result<(FetchedRecords, Option<SeriesRest>, Seq), CoreError> {
         let schema = self.schema.as_ref().ok_or_else(|| refused(ErrorKind::NotFound, "the server has no schema"))?;
         if keys.len() > MAX_FETCH {
             return Err(refused(ErrorKind::TooLarge, "a fetch names at most 100 records"));
         }
         let (info, member) = self.read_gate(tenant, space, reader).await?;
         let mut out = FetchedRecords { as_of: info.seq, ..FetchedRecords::default() };
+        let mut newest = Seq(0);
         let mut wanted = Vec::with_capacity(keys.len());
         let mut named = BTreeSet::new();
         for &(coll, rec) in keys.iter().filter(|k| named.insert(**k)) {
@@ -376,10 +402,10 @@ impl<S: SyncStore> Server<S> {
             };
             let room = RECORD_PAGE_BYTES.saturating_sub(bytes);
             let who = (&info, member.as_ref(), reader);
-            let mut got = self.fetch_record(tenant, space, who, coll, &row, &sent, Some(room)).await?;
+            let mut got = self.fetch_record(tenant, space, who, coll, &row, &sent, Some(room), &mut newest).await?;
             if matches!(got, Fetched::NoRoom) && out.records.is_empty() {
                 // The first record goes whatever it holds, its series after the answer.
-                got = self.fetch_record(tenant, space, who, coll, &row, &sent, None).await?;
+                got = self.fetch_record(tenant, space, who, coll, &row, &sent, None, &mut newest).await?;
                 if let Fetched::Whole { records, .. } = &got {
                     rest = Some(SeriesRest::new(records.iter().flat_map(|r| self.series_of(coll, r.id)), out.as_of));
                     full = true;
@@ -400,14 +426,15 @@ impl<S: SyncStore> Server<S> {
             }
         }
         out.more = left.iter().any(|k| !sent.contains(k));
-        Ok((out, rest))
+        Ok((out, rest, newest))
     }
 
     /// The record of `row` for [`Server::fetch_records`], with the changes holding its series, and the same of the
     /// records its redirects lead to (design §4.3), so the device reads it as the one that stands for it: all of it, or
     /// [`Fetched::NoRoom`] when it holds more than `room` bytes. With no `room` given, whatever its size, the series
     /// left out. A device takes back each record an answer names, so
-    /// none goes without its series. `sent` is what the answer has already: a redirect to one of them ends there.
+    /// none goes without its series. `sent` is what the answer has already: a redirect to one of them ends there. `newest`
+    /// becomes the highest seq of the records read, if it is lower.
     #[allow(clippy::too_many_arguments)]
     async fn fetch_record(
         &self,
@@ -418,10 +445,12 @@ impl<S: SyncStore> Server<S> {
         row: &RecordRow,
         sent: &BTreeSet<(CollectionId, RecordId)>,
         room: Option<u64>,
+        newest: &mut Seq,
     ) -> Result<Fetched, CoreError> {
         let (mut records, mut series, mut bytes) = (Vec::<Record>::new(), Vec::new(), 0);
         let mut next = Some(Cow::Borrowed(row));
         while let Some(row) = next.take() {
+            *newest = row.seq.max(*newest);
             bytes += row.body.len() as u64;
             if room.is_some_and(|r| bytes > r) {
                 return Ok(Fetched::NoRoom);

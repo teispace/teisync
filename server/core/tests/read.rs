@@ -159,3 +159,91 @@ async fn accounts_read_what_their_rules_allow_and_the_backend_reads_all() {
     assert_eq!(refused(Reader::Account(stranger), "note", private).await, ErrorKind::Forbidden);
     let _ = std::fs::remove_file(&path);
 }
+
+/// Members read the space, and as each of the first `left` checks runs, a change comes in: after the read of the
+/// space's head, before that of its records.
+#[derive(Default)]
+struct Busy {
+    server: std::sync::OnceLock<Server<SqliteStore>>,
+    like: std::sync::OnceLock<(TenantId, RecordId)>,
+    left: std::sync::atomic::AtomicU32,
+}
+
+impl Access for Busy {
+    fn can_read(&self, space: &SpaceInfo, member: Option<&Member>) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let left = self.left.load(Relaxed);
+        if left > 0 {
+            self.left.store(left - 1, Relaxed);
+            let (server, &(tenant, rec)) = (self.server.get().unwrap(), self.like.get().unwrap());
+            let like = Op::Add { coll: NOTE, rec, tag: FieldTag(2), delta: 1 };
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(server.write_as_server(tenant, space.id, vec![like]))
+            })
+            .unwrap();
+        }
+        MemberAccess.can_read(space, member)
+    }
+
+    fn can_write(
+        &self,
+        space: &SpaceInfo,
+        member: Option<&Member>,
+        change: &Envelope,
+    ) -> Result<(), (ErrorKind, String)> {
+        MemberAccess.can_write(space, member, change)
+    }
+}
+
+/// A fetch by id says up to which change of the log its records hold: a change that comes in while it reads isn't in
+/// a record past that, or a device would count it once more when its log brings it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_holds_the_log_up_to_its_seq_and_no_more() {
+    let path = std::env::temp_dir().join(format!("teisync-read-{}.db", uuid::Uuid::new_v4()));
+    let store = Arc::new(SqliteStore::open(&path).await.unwrap());
+    store.migrate().await.unwrap();
+    let schema = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" } }
+"#;
+    let schema = Arc::new(Schema::from_toml(schema).unwrap());
+    let busy = Arc::new(Busy::default());
+    let plain = || Server::new(store.clone(), Some(schema.clone()), Arc::new(SystemClock));
+    let server = plain().with_access(busy.clone());
+    let (tenant, reader, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
+    let new = NewSpace {
+        account: None,
+        capped: false,
+        id: space,
+        kind: "notes".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members: vec![Member { account: reader, role: ROLE_READER, state: MemberState::Active }],
+    };
+    server.store().create_space(tenant, new).await.unwrap();
+    let note = RecordId::new_v7(1);
+    let create = Op::Create { coll: NOTE, rec: note, fields: vec![(FieldTag(1), Value::from("a note"))] };
+    server.write_as_server(tenant, space, vec![create]).await.unwrap();
+    assert!(busy.server.set(plain()).is_ok() && busy.like.set((tenant, note)).is_ok());
+
+    for (came, reads) in [(0, 0), (1, 1), (3, 4)] {
+        busy.left.store(came, std::sync::atomic::Ordering::Relaxed);
+        let got = server.fetch_records(tenant, space, Reader::Account(reader), &[(NOTE, note)]).await.unwrap();
+        // The create is seq 1, and each like after it one more.
+        assert_eq!(got.as_of.0, 1 + reads, "{came} came in");
+        let likes = got.records[0].get(FieldTag(2)).unwrap_or(Value::I64(0));
+        assert_eq!(likes, Value::I64(i64::try_from(reads).unwrap()));
+    }
+    // The same of a record that one asked for redirects to: seqs 6 and 7, then the like.
+    let old = RecordId::new_v7(2);
+    let create = Op::Create { coll: NOTE, rec: old, fields: vec![(FieldTag(1), Value::from("a copy"))] };
+    server.write_as_server(tenant, space, vec![create]).await.unwrap();
+    server.write_as_server(tenant, space, vec![Op::Redirect { coll: NOTE, rec: old, to: note }]).await.unwrap();
+    busy.left.store(1, std::sync::atomic::Ordering::Relaxed);
+    let got = server.fetch_records(tenant, space, Reader::Account(reader), &[(NOTE, old)]).await.unwrap();
+    assert_eq!((got.as_of.0, got.records.len()), (8, 2));
+    assert_eq!(got.records[1].get(FieldTag(2)), Some(Value::I64(5)));
+}

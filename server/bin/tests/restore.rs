@@ -42,20 +42,11 @@ async fn live(c: &Client) {
         .unwrap();
 }
 
-/// The server's SQLite files, copied from `from` to `to` (the server is down).
-fn copy_db(from: &Path, to: &Path) {
-    for suffix in ["", "-wal", "-shm"] {
-        let (f, t) = (format!("{}{suffix}", from.display()), format!("{}{suffix}", to.display()));
-        let _ = std::fs::remove_file(&t);
-        if Path::new(&f).exists() {
-            std::fs::copy(&f, &t).unwrap();
-        }
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn devices_push_again_what_a_restore_lost_and_sync_on() {
-    let mut server = common::start(SCHEMA).await;
+    // On SQLite even in the MySQL and Postgres jobs: the restore copies the database file.
+    let sqlite = common::Options { sqlite: true, ..common::Options::default() };
+    let mut server = common::start_with(SCHEMA, &sqlite).await;
     let (one, two, three) = (common::subject("restore"), common::subject("restore"), common::subject("restore"));
     let body = format!(
         r#"{{"tenant":"{TENANT}","kind":"team","mode":"readable","members":[{{"subject":"{one}","role":1}},
@@ -93,8 +84,8 @@ async fn devices_push_again_what_a_restore_lost_and_sync_on() {
     // The backup: the server stopped, its database copied, started again.
     let backup = dir.join("backup.db");
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
-    copy_db(&dir.join("data.db"), &backup);
-    server.restart(&common::Options::default()).await;
+    common::copy_db(&dir.join("data.db"), &backup);
+    server.restart(&sqlite).await;
     let (a, b, r) = {
         drop((a, b, r));
         (open(&one, "a.db", &server.addr), open(&two, "b.db", &server.addr), open(&three, "r.db", &server.addr))
@@ -121,18 +112,8 @@ async fn devices_push_again_what_a_restore_lost_and_sync_on() {
     a.write(space, |w| w.create("note", [("body", "offline".into())])).unwrap();
 
     // The restore: the backup put back, a new epoch, the server started again.
-    copy_db(&backup, &dir.join("data.db"));
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
-        .arg("new-epoch")
-        .arg(dir.join("teisync.toml"))
-        .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
-        .env("RUST_LOG", "warn")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(printed["backend_epoch"].as_str().unwrap().len(), 32, "{printed}");
-    server.restart(&common::Options::default()).await;
+    common::restore_db(&dir, &backup);
+    server.restart(&sqlite).await;
     let (a, b, r) = {
         drop((a, b, r));
         (open(&one, "a.db", &server.addr), open(&two, "b.db", &server.addr), open(&three, "r.db", &server.addr))
@@ -263,7 +244,7 @@ async fn the_ledger_applies_again_what_a_restore_brought_back() {
     let backup = dir.join("backup.db");
     ledger_drained(&server.addr).await;
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
-    copy_db(&dir.join("data.db"), &backup);
+    common::copy_db(&dir.join("data.db"), &backup);
     server.restart(&sqlite).await;
 
     // After it, the backend deletes the note, removes `two` and erases `gone`; the ledger takes each.
@@ -286,16 +267,7 @@ async fn the_ledger_applies_again_what_a_restore_brought_back() {
     // The restore: the backup put back with a new epoch. Everything above is back in the database until the
     // server applies the ledger again at start.
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
-    copy_db(&backup, &dir.join("data.db"));
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
-        .arg("new-epoch")
-        .arg(dir.join("teisync.toml"))
-        .env_remove("TEISYNC_DATABASE_URL")
-        .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
-        .env("RUST_LOG", "warn")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    common::restore_db(&dir, &backup);
     server.restart(&sqlite).await;
 
     // The note stays deleted, `two` stays removed, `gone` stays erased and its own space deleted.

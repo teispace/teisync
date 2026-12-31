@@ -742,12 +742,55 @@ since the server opens old values by it.
   - **Merging.** A change to an evicted record is not applied: the server holds it, and the fetch brings the
     record back whole. The fetch answers with the state as of `snapshot_seq` (the space's head before the read); a
     device that skipped a change past it meanwhile doesn't take the answer (the record stays evicted and is fetched
-    again), so nothing that arrived during a fetch is lost, and a change applied twice changes nothing (§4.2). After
+    again), so nothing that arrived during a fetch is lost. The same goes for an answer older than what this device
+    had applied when it let the record go. A readable or server space's answer holds the log up to `snapshot_seq` and
+    no more: the server reads the records again when a change came in between (four reads at most). After
     a server restore (§6.5) the seqs skipped are of the old log and are forgotten: those of the new log count, a
     skipped change met again at a new seq among them, and an answer the old server sent is not taken. A change of its
     own the device pushes again leaves an evicted record evicted, and a whole snapshot drops the markers of records it
     doesn't name. The marker keeps the stamps that set its `by` value and its Trash state: a skipped write of `by`, a
     delete or a restore changes them only when newer, so a change read again after a restore (#385) undoes nothing.
+    - **What a record from the server holds.** The device tells changes apart by id, for all records at once
+      (`_ts_applied`). That doesn't say what a record holds whose state the server sent since: a fetch may be ahead of
+      this device's log, and a restored server's state may lack changes the device applied before. A counter remembers
+      only the ids of its latest 64 changes, so there one applied twice may count twice. So `_ts_base` keeps with
+      each state the server sent (a fetch, a snapshot, a window, a bucket) which log it is from and the seq up to
+      which it holds every change; logs are numbered on the device, one more after each restore, since a restored
+      server gives the same seqs again. `_ts_applied` keeps the last log each change was met in. A change at or below
+      that seq of that log is in the record and doesn't apply to it. One last met in an older log, which the log
+      brings past that seq or a later log brings, applies to that record, and to no other it touches. Until the server
+      takes it, a change of this device's own that a record came back without shows on top of it. A record the
+      restored server didn't have takes its creation when that goes again.
+    - **Own changes without an answer yet.** The state may hold a change of this device's own before the server answers
+      for it, and a counter may have forgotten its id. For one the server may have taken, the device keeps how far it
+      knew the log as it pushed it (`_ts_outbox.known`): a state as of there or before lacks it. One going again
+      after a restore (`_ts_repush`) is also lacking where its seq in the old log is past the state, or the restored
+      log has another change there: a restored server keeps the seqs of what its backup had. What a state lacks counts
+      on top. While that isn't certain (the state is from further on, is a window's, or a second restore came before
+      the answer), a counter that knows the change or may have forgotten it leaves it out. So of these changes a
+      counter can be short, never over, until the log or the server's answer comes; then it is exact. The exception is
+      a window that holds one already: it names no seq, so the change applies again when it comes, and counts twice
+      ("What stays open"). When the server answers that it doesn't take a change for now (`rejected`, retryable), no
+      state it sent so far holds the change (unless that went up before a restore too): it counts on top again at once.
+    - **When it isn't known** whether the state holds a change this device met (a window names no seq; a database from
+      before this was kept), the change applies again: that changes nothing the record holds, except in a counter that
+      remembers 64 changes with larger ids and not this one, which leaves it out. So adds that a restore lost can stay
+      missing from such a counter.
+    - **What stays open.** A counter with more than 64 changes may count some twice when a state holds changes this
+      device never met and can't tell so: a window read ahead of the log (it names no seq), also of this device's own
+      changes, pushed and not yet answered; a snapshot whose later pages are read after a change comes in (the log
+      after the snapshot's seq brings it); a server restored to a log that starts below a snapshot the device took; a
+      fetch whose fourth read still finds a change past `snapshot_seq`; and a database from before this was kept,
+      upgraded while a fetched record was ahead of its log. A record that a restored server's snapshot doesn't name
+      stays with all it held before the restore while a change of this device's own to it is queued: what only the lost
+      log had stays in it. And an answer names no server database: one a restored server gives before the device
+      notices the restore (its next handshake) is taken as one of the old log, so a change the restore lost may not
+      apply to that record when it goes again.
+    - **A restore before the log caught up.** A record fetched ahead of the log holds changes this device never met,
+      which the restored log may bring at any seq: it is let go of and fetched again.
+    - **In a private space** the answer is changes, and the device takes only those it applied or keeps for the record
+      (above), so the log brings each of the rest once.
+
     A write on this device to an evicted record goes to the outbox as usual and shows on top once the record is back.
     A change that writes `by` marks the record due: the device fetches due records in the background as changes
     arrive (a chat with a new message comes back unopened), as it does after a pin or a schema that drops the
@@ -1061,6 +1104,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     from before the refusal waits for that turn, and the empty copy takes it again ("Couldn't sync" keeps the change
     as the refusal listed it, and nothing is undone or applied again, whatever the restored server answers). It
     notes the epoch from every `Welcome`. When it changes, the device:
+    - registers its signing key again, which the restored server may not have: nothing sealed goes up before the
+      server answers that. A server that lost the registration and kept its epoch says so in its answer to a sealed
+      change, and the device registers again then too, for that answer at most once in five minutes;
     - queues the kept change sets (`_ts_repush`) to go again, by device seq, ahead of its outbox, and pushes before
       it reads. A push says how many of its changes, from the first, go again (`Push.again`): those queued, and
       those of its outbox it pushed before the restore with no answer back (the old server may have taken them; one
@@ -1076,7 +1122,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     - reads every space again from the start: its applied seqs go to 0, snapshots in progress are forgotten, and
       each sync-rule subscription reads its buckets again with a reset (what it held shows again as its pages come). From the log, what it holds stays and
       merges with what comes, and changes it has already applied are skipped by change id, so a counter counts
-      each add once and a delete it saw stays. `first_wins` claims go pending first and take the seq the new log
+      each add once and a delete it saw stays (a record whose state came from the restored server takes those it
+      lacks: §6.3, what a record from the server holds). `first_wins` claims go pending first and take the seq the new log
       gives their change, applied before or not. One whose dedupe row was pruned (`_ts_applied`, §8b) applies again
       and changes nothing: it has no counter in it. Changes held in quarantine came at the old log's seqs and are let
       go of: the log read again brings each the restored server has at its new seq (opened at the old one, a change
@@ -2771,7 +2818,7 @@ export class TeisyncEvents {
   |---|---|
   | `_ts_outbox` | change sets waiting for upload |
   | `_ts_cursor` | sync position per space |
-  | `_ts_applied` | ids of changes already applied, with their seq. Pruned once an hour (#385): a row goes when the space's applied seq is at or past it (the log never brings it again) and its change has no counter in it (applying it again after a server restore changes nothing; a counter keeps only its latest changes' ids), unless it is one of the device's own kept to go again after a restore, or in quarantine |
+  | `_ts_applied` | ids of changes already applied, with their seq and the number of the server's log each was last met in. Pruned once an hour (#385): a row goes when the space's applied seq is at or past it (the log never brings it again) and its change has no counter in it (applying it again after a server restore changes nothing; a counter keeps only its latest changes' ids), unless it is one of the device's own kept to go again after a restore, or in quarantine |
   | `_ts_lost_claim` | this device's `first_wins` writes that lost to an earlier one in the server's order (§4.2): change, record, field, the claimed value and the winner's, until the app dismisses them |
   | `_ts_couldnt_sync` | changes the server refused, with the reason |
   | `_ts_left` | spaces the account lost access to, whose data the device dropped |
@@ -3310,7 +3357,8 @@ lines each.
 - **For app screens:**
   - `sync_info()` (`SYNC_INFO`): the status, how many local changes and file uploads wait to reach the server, how
     many changes it refused, and why sync last stopped working (an unreachable server, a refused token, a rate
-    limit) until it is live again. The changes stream sets `outbox` when what waits moves (a write, the server
+    limit) until it is live again, or that the server didn't register this device: its changes to private spaces
+    wait then, nothing is undone. The changes stream sets `outbox` when what waits moves (a write, the server
     taking or refusing a change, a discard, an upload queued or finished), alone when no data changed;
     `observeSyncInfo` re-reads on that and on every status.
   - `conflicts(space, collection, id)` and `conflicted(space, collection)` (`CONFLICTS`, `CONFLICTED`): the open
