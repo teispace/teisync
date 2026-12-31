@@ -248,7 +248,8 @@ async fn leaving_goes_on_after_a_refused_record_is_made_smaller() {
     assert_eq!((live_notes(&a, team).len(), live_notes(&a, mine).len()), (0, 2));
 }
 
-/// Two clients, Alice and Bob, both admins of a private group with a note of hers in it, and a private space of her own.
+/// Two clients, Alice and Bob, both admins of a private group with a note of hers in it, and a private space of her
+/// own.
 async fn a_group_to_leave() -> (common::Running, Client, Client, SpaceId, SpaceId, RecordId) {
     let server = common::start(SCHEMA).await;
     let addr = server.addr.clone();
@@ -275,6 +276,7 @@ async fn a_group_to_leave() -> (common::Running, Client, Client, SpaceId, SpaceI
     let group = a.create_private_space("notes").await.unwrap();
     let own = a.create_private_space("notes").await.unwrap();
     eventually("alice holds both keys", || a.has_key(group).unwrap() && a.has_key(own).unwrap()).await;
+    eventually("alice's device lists the group", || a.spaces().unwrap().iter().any(|g| g.space == group)).await;
     let bob = teisync_auth::account_id(tenant, "https://auth.test", &names[1]);
     for _ in 0..100 {
         match a.add_account(group, bob, ROLE_WRITER).await {
@@ -339,11 +341,13 @@ async fn an_app_that_never_stops_writing_is_not_left_behind() {
             i
         }
     );
-    assert_eq!((out.moved, out.pending, out.refused, out.left), (0, 1, 0, false), "the note is still to move");
+    // An edit may come right after the note got its tombstone: it is to bring over as well.
+    assert_eq!((out.pending, out.refused, out.left), (1, 0, false), "the note or its last edit is still to move");
+    let moved = out.moved;
     assert!(last >= 5, "{last} edits");
     assert!(a.spaces().unwrap().iter().any(|g| g.space == group), "she is still in it");
     let out = a.leave_with(group, own, Duration::from_secs(20)).await.unwrap();
-    assert_eq!((out.moved, out.pending, out.refused, out.left), (1, 0, 0, true));
+    assert_eq!((moved + out.moved, out.pending, out.refused, out.left), (1, 0, 0, true));
     assert_eq!(note(&a, own, n).map(|n| n.1), Some(format!("edit {last}").into()));
 }
 
@@ -361,12 +365,12 @@ async fn a_write_that_succeeds_while_leaving_is_never_lost() {
         },
         async {
             let mut taken = vec![n];
-            // Up to ten more, each a little later after the last one left.
-            for i in 0..10 {
-                while !done.load(std::sync::atomic::Ordering::Relaxed) && !live_notes(&a, group).is_empty() {
+            // One at once, and up to ten more, each a little later after the last one left.
+            for i in 0..=10_u64 {
+                while i > 0 && !done.load(std::sync::atomic::Ordering::Relaxed) && !live_notes(&a, group).is_empty() {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(i * 9)).await;
+                tokio::time::sleep(Duration::from_millis(i.saturating_sub(1) * 9)).await;
                 let gone = || !a.spaces().unwrap().iter().any(|g| g.space == group);
                 if done.load(std::sync::atomic::Ordering::Relaxed) || gone() {
                     break;

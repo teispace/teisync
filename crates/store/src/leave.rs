@@ -3,8 +3,7 @@
 //!
 //! Each record becomes a create in the target with the same id and its current values (a record the target already
 //! has from an earlier try gets the values it lacks, the difference of each counter, and comes out of Trash), and a
-//! `Move` tombstone in the
-//! source that names the target. Other members' edits go with the values as merged; the history stays in the
+//! `Move` tombstone in the source that names the target. Other members' edits go with the values as merged; the history stays in the
 //! source's log. The two halves are separate local transactions ([`Store::copy_records`], then
 //! [`Store::mark_moved`], which marks only records whose copy is live in the target), so the SDK can wait for the
 //! server to take the copies before the source lets go; a crash between them leaves records in both, and moving
@@ -163,9 +162,9 @@ impl Store {
     /// Brings the copies in `to` of records of `author` that have left `from` already up to what `from` holds:
     ///
     /// - The strict refs a move by an earlier build left out of them: it moved records in the order of their creation,
-    /// and wrote null for a ref to one that came in a later chunk. Only a null the copy was made with is written over,
-    /// and only when the record it pointed at is live in `to`. ([`Store::copy_records`] does the same for records still
-    /// live in `from`.)
+    ///   and wrote null for a ref to one that came in a later chunk. Only a null the copy was made with is written over,
+    ///   and only when the record it pointed at is live in `to`. ([`Store::copy_records`] does the same for records
+    ///   still live in `from`.)
     /// - What was written in `from` after the record left it, by an editor still open on it, say: fields and map keys
     ///   the copy holds older. In a collection where an edit brings a deleted record back it is live in `from` again
     ///   instead, and moves once more.
@@ -242,9 +241,18 @@ impl Store {
 
     /// Writes what [`Store::date`] put by, each stamp in changes of its own. Returns how many ops it wrote.
     fn write_dated(&mut self, to: SpaceId, dated: Dated) -> Result<usize, StoreError> {
+        if dated.is_empty() {
+            return Ok(0);
+        }
+        // Values of a change the server refused are told by its stamp ([`wrote`]): what goes in its place needs another.
+        let refused: BTreeSet<Hlc> =
+            self.couldnt_sync()?.iter().filter(|(cs, ..)| cs.space_id == to).map(|(cs, ..)| cs.hlc).collect();
         let mut n = 0;
-        for (at, ops) in dated {
+        for (mut at, ops) in dated {
             n += ops.len();
+            while refused.contains(&at) {
+                at = at.successor();
+            }
             self.write_ops(to, (LEAVE_MUTATION, &Value::from(to.to_string())), ops, LEAVE_CHUNK, Some(at))?;
         }
         Ok(n)

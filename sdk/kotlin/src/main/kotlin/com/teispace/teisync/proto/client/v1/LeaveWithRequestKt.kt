@@ -17,7 +17,9 @@ public inline fun leaveWithRequest(block: com.teispace.teisync.proto.client.v1.L
  * in changes of at most 200 records. Records others created stay, and so do key-value entries and series chunks;
  * only records this device holds move. The copies in `to` go first and the server takes them (it waits up to
  * `timeout_ms` in all; sync must be on) before the tombstones in `from` do; a refused copy stops it there. In a
- * private space it then leaves, unless the server refused a change of the move.
+ * private space it then leaves, unless the server refused a change of the move. Nothing is written before the device
+ * is connected and has caught up. The app may go on writing in `from`: what it writes comes along, and from the last
+ * check on, writes in a private `from` fail with INVALID until the account is out.
  * A readable or server space's membership is the app's backend's, so there it stops after the moves. Files attached
  * to moved records stay held by `from` alone. Call it again when `pending` is above 0 or leaving failed:
  * it moves nothing twice. Fails with INVALID when the account isn't known yet (before the first connection, or a

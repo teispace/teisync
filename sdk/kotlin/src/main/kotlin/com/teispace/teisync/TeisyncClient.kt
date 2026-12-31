@@ -2363,7 +2363,9 @@ public class TeisyncClient(
      * records per change. Records others created stay, and so do key-value entries and series chunks; only records
      * this device holds move. The copies in [to] go first and the server takes them (it waits up to [timeoutMs] in
      * all; sync must be on) before [from] lets go; a refused copy (`refused`) stops it there. It leaves [from] when it
-     * is private and nothing was refused. Files of moved records stay held by [from] alone. A readable or server space's membership is the app's
+     * is private and nothing was refused. What the app writes in [from] meanwhile comes along; from the last check on,
+     * writes in a private [from] throw INVALID until the account is out. Files of moved records stay held by [from]
+     * alone. A readable or server space's membership is the app's
      * backend's, so there it stops after the moves. Call it again when `pending` is above 0 or leaving failed: it moves
      * nothing twice. Throws INVALID before the account is known (the first connection, or `accountRoot` for a private
      * space) or when [from] and [to] are the same.

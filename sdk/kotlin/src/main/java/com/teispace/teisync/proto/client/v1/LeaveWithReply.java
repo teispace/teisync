@@ -62,7 +62,8 @@ public  final class LeaveWithReply extends
   private long pending_;
   /**
    * <pre>
-   * Changes of the two spaces the server didn't have yet when it stopped waiting.
+   * What was left when it stopped: changes of the two spaces the server didn't have yet or this device hadn't read, or
+   * the records still to move when it never got connected or the app kept writing in `from`. Above 0, call again.
    * </pre>
    *
    * <code>uint64 pending = 2;</code>
@@ -74,7 +75,8 @@ public  final class LeaveWithReply extends
   }
   /**
    * <pre>
-   * Changes of the two spaces the server didn't have yet when it stopped waiting.
+   * What was left when it stopped: changes of the two spaces the server didn't have yet or this device hadn't read, or
+   * the records still to move when it never got connected or the app kept writing in `from`. Above 0, call again.
    * </pre>
    *
    * <code>uint64 pending = 2;</code>
@@ -86,7 +88,8 @@ public  final class LeaveWithReply extends
   }
   /**
    * <pre>
-   * Changes of the two spaces the server didn't have yet when it stopped waiting.
+   * What was left when it stopped: changes of the two spaces the server didn't have yet or this device hadn't read, or
+   * the records still to move when it never got connected or the app kept writing in `from`. Above 0, call again.
    * </pre>
    *
    * <code>uint64 pending = 2;</code>
@@ -315,7 +318,8 @@ public  final class LeaveWithReply extends
 
     /**
      * <pre>
-     * Changes of the two spaces the server didn't have yet when it stopped waiting.
+     * What was left when it stopped: changes of the two spaces the server didn't have yet or this device hadn't read, or
+     * the records still to move when it never got connected or the app kept writing in `from`. Above 0, call again.
      * </pre>
      *
      * <code>uint64 pending = 2;</code>
@@ -327,7 +331,8 @@ public  final class LeaveWithReply extends
     }
     /**
      * <pre>
-     * Changes of the two spaces the server didn't have yet when it stopped waiting.
+     * What was left when it stopped: changes of the two spaces the server didn't have yet or this device hadn't read, or
+     * the records still to move when it never got connected or the app kept writing in `from`. Above 0, call again.
      * </pre>
      *
      * <code>uint64 pending = 2;</code>
@@ -341,7 +346,8 @@ public  final class LeaveWithReply extends
     }
     /**
      * <pre>
-     * Changes of the two spaces the server didn't have yet when it stopped waiting.
+     * What was left when it stopped: changes of the two spaces the server didn't have yet or this device hadn't read, or
+     * the records still to move when it never got connected or the app kept writing in `from`. Above 0, call again.
      * </pre>
      *
      * <code>uint64 pending = 2;</code>
