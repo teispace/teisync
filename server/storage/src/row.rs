@@ -17,9 +17,9 @@ use teisync_foundation::{
 
 use crate::{
     ApiKeyRow, ContactAsk, DeviceLink, FeedId, KeyEventKind, KeyPage, KvKey, KvLatestRow, Member, MemberState,
-    MonthsBehind, MutationSwitch, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordKey, RecordRow,
-    RecordSlot, ScheduledNotify, ShareLink, SnapshotPage, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus, StoreError,
-    StoredChange, StoredFieldKey, StoredKeyEvent, SupportRequest, SupportState,
+    MonthsBehind, MutationSwitch, NotifyJob, OutboxEvent, OutboxPos, OutboxState, PushTarget, RecordHead, RecordKey,
+    RecordRow, RecordSlot, ScheduledNotify, ShareLink, SnapshotPage, SpaceInfo, SpaceInvite, SpaceMode, SpaceStatus,
+    StoreError, StoredChange, StoredFieldKey, StoredKeyEvent, SupportRequest, SupportState,
 };
 
 /// One row a backend read, its columns by position (from 0).
@@ -175,11 +175,27 @@ pub fn record_at<B>(r: &impl Columns<B>, at: usize) -> Result<RecordRow, StoreEr
         seq: r.seq(at + 2)?,
         deleted: r.bool(at + 3)?,
         body: r.bytes(at + 4)?,
-        redirect_to: r
-            .opt_bytes(at + 5)?
-            .map(|b| RecordId::from_slice(&b).ok_or_else(|| corrupt("redirect target")))
-            .transpose()?,
+        redirect_to: target(r, at + 5)?,
     })
+}
+
+/// A record's key and head from five columns at `at`: collection, record, the body's size, deleted, redirect target.
+pub fn head_at<B>(r: &impl Columns<B>, at: usize) -> Result<(RecordKey, RecordHead), StoreError> {
+    let key = RecordKey {
+        coll: CollectionId(r.int_as(at, "collection id")?),
+        rec: r.id(at + 1, RecordId::from_slice, "record id")?,
+    };
+    let head = RecordHead {
+        bytes: r.int_as(at + 2, "record size")?,
+        deleted: r.bool(at + 3)?,
+        redirect_to: target(r, at + 4)?,
+    };
+    Ok((key, head))
+}
+
+/// A redirect target, if the column holds one.
+fn target<B>(r: &impl Columns<B>, at: usize) -> Result<Option<RecordId>, StoreError> {
+    r.opt_bytes(at)?.map(|b| RecordId::from_slice(&b).ok_or_else(|| corrupt("redirect target"))).transpose()
 }
 
 /// The columns [`outbox_event`] reads, in its order.

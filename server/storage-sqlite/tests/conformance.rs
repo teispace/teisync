@@ -66,6 +66,54 @@ async fn sqlite_backend_epoch_survives_reopen() {
     assert_eq!(marked, 0, "every sequence is marked");
 }
 
+/// Finding a large row costs as much as reading it, so records past the size asked for aren't looked at.
+#[tokio::test]
+async fn record_heads_stop_past_the_size_asked_for() {
+    use teisync_foundation::{ChangeId, CollectionId, DeviceId, DeviceSeq, Hlc, RecordId, SpaceId, TenantId};
+    use teisync_storage::{
+        BatchEntry, CommitBatch, NewChange, NewSpace, RecordKey, RecordUpsert, SpaceMode, SpaceWrite,
+    };
+
+    let db = TempDb::new();
+    let store = SqliteStore::open(&db.0).await.unwrap();
+    store.migrate().await.unwrap();
+    let (t, s) = (TenantId::new_random(), SpaceId::new_v7(1));
+    let space = NewSpace {
+        account: None,
+        capped: false,
+        id: s,
+        kind: "notes".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members: vec![],
+    };
+    store.create_space(t, space).await.unwrap();
+    let keys: Vec<RecordKey> =
+        (1..=10).map(|n| RecordKey { coll: CollectionId(1), rec: RecordId::from_bytes([n; 16]) }).collect();
+    let change = NewChange {
+        change_id: ChangeId::new_random(),
+        device_id: DeviceId::new_random(),
+        device_seq: DeviceSeq(1),
+        hlc: Hlc::new(1, 0),
+        body: vec![0],
+        series: None,
+        kv: None,
+        months: vec![],
+    };
+    let record = |key: &RecordKey| RecordUpsert { key: *key, deleted: false, body: vec![1; 100], redirect_to: None };
+    let batch = CommitBatch {
+        entries: vec![BatchEntry::Accept(change)],
+        records: keys.iter().map(record).collect(),
+        ..CommitBatch::default()
+    };
+    store.begin_write(t, s).await.unwrap().commit(batch).await.unwrap();
+    let mut w = store.begin_write(t, s).await.unwrap();
+    for (most, n) in [(0, 1), (99, 1), (100, 2), (250, 3), (1_000, 10)] {
+        assert_eq!(w.record_heads(&keys, most).await.unwrap().len(), n, "{most}");
+    }
+}
+
 /// A refusal stored before the server kept messages, or by a node of the older build beside a newer one, reads as
 /// its code alone.
 #[tokio::test]
