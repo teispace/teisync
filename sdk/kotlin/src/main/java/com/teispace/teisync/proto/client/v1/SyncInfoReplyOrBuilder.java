@@ -52,6 +52,7 @@ public interface SyncInfoReplyOrBuilder extends
   /**
    * <pre>
    * Why sync last stopped working (an unreachable server, a refused token, a rate limit), until it is live again;
+   * also while live, when the server refused to register this device, so its changes to private spaces can't go up;
    * absent when nothing went wrong. The message is for developers, not for display.
    * </pre>
    *
@@ -62,6 +63,7 @@ public interface SyncInfoReplyOrBuilder extends
   /**
    * <pre>
    * Why sync last stopped working (an unreachable server, a refused token, a rate limit), until it is live again;
+   * also while live, when the server refused to register this device, so its changes to private spaces can't go up;
    * absent when nothing went wrong. The message is for developers, not for display.
    * </pre>
    *

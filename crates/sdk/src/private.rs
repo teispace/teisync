@@ -66,7 +66,8 @@ use teisync_store::Store;
 use tokio::sync::{Notify, mpsc, watch};
 
 use crate::http::{hex, json, unhex};
-use crate::{Cmd, Error};
+use crate::sync_info::LastError;
+use crate::{Cmd, Error, SyncError};
 
 /// The longest the key task sleeps when nothing happens: a safety net for an event it missed. Events wake it at
 /// once (keys or membership changed, a token, start and stop, a reconnect, a box key due), so an idle phone isn't
@@ -76,6 +77,9 @@ const IDLE: Duration = Duration::from_secs(60 * 60);
 /// once.
 const RETRY: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
+/// The longest pause while the client is live and this device's registration is on its way: its changes to private
+/// spaces wait for it.
+const REGISTER_RETRY_MAX: Duration = Duration::from_secs(15);
 /// While wraps wait for a box key this device has no grant of yet (it joined after the account's box moved), it
 /// asks for the account box again after this, doubling up to [`BOX_RETRY_MAX`]: another device of the account
 /// adds a grant once it sees this one announce itself.
@@ -260,6 +264,10 @@ pub(crate) struct Keys {
     mls_looked: AtomicU64,
     /// Counts key events this device received (see [`Keys::caught_up`]).
     received: Arc<watch::Sender<u64>>,
+    /// Why sync last stopped working, as the app reads it: a refused registration is one.
+    last_error: LastError,
+    /// The registration refused last, as `last_error` says it.
+    refused: Mutex<Option<SyncError>>,
     /// The account moved to another root key here: this client does no more key work (open it again with the new
     /// key).
     retired: AtomicBool,
@@ -297,10 +305,12 @@ pub(crate) struct KeysParts {
     pub(crate) cmds: mpsc::UnboundedSender<Cmd>,
     pub(crate) changed: Arc<Notify>,
     pub(crate) received: Arc<watch::Sender<u64>>,
+    pub(crate) last_error: LastError,
 }
 
 impl Keys {
     pub(crate) fn new(p: KeysParts) -> Result<Self, Error> {
+        p.ring.await_registration();
         Ok(Self {
             http: crate::http::client()?,
             url: p.url.trim_end_matches('/').to_owned(),
@@ -318,6 +328,8 @@ impl Keys {
             #[cfg(feature = "mls")]
             mls_looked: AtomicU64::new(0),
             received: p.received,
+            last_error: p.last_error,
+            refused: Mutex::new(None),
             retired: AtomicBool::new(false),
             start_refused: Mutex::new(HashSet::new()),
             policy_refused: Mutex::new(HashSet::new()),
@@ -349,17 +361,20 @@ impl Keys {
         self.changed.notify_one();
     }
 
-    /// Registers this device's certificate and the account's card once per token.
+    /// Registers this device's certificate and the account's card once per token, and again when the server lost them
+    /// ([`StoreKeyring::registration_lost`]).
     pub(crate) async fn ensure_registered(&self) -> Result<(), Error> {
         let mut done = self.registered.lock().await;
-        if *done {
+        if *done && self.ring.registered() {
             return Ok(());
         }
+        *done = false;
         let cert = self.ring.cert(self.clock.now_ms()).to_bytes().map_err(keys_err)?;
         let card = self.ring.card().map_err(Error::Keys)?.to_bytes().map_err(keys_err)?;
         let body = json!({ "cert": hex(&cert), "card": hex(&card) });
-        json(self.http.post(format!("{}/v1/devices", self.url)).bearer_auth(self.token()).json(&body).send().await)
-            .await?;
+        let sent =
+            self.http.post(format!("{}/v1/devices", self.url)).bearer_auth(self.token()).json(&body).send().await;
+        self.registration_answered(json(sent).await.map(drop))?;
         *done = true;
         drop(done);
         // The server lists this device with its ML-KEM key from now on, so a classic grant to it is a downgrade.
@@ -370,6 +385,37 @@ impl Keys {
         // Catch up with a box key the account moved to while this device was away.
         self.sync_box().await?;
         Ok(())
+    }
+
+    /// The server answered the registration. Taken, or refused (400, 403): sealed changes go up from now on, and the
+    /// server says what becomes of them. After any other failure they wait for the next try. A refusal shows in
+    /// [`crate::SyncInfo::last_error`] until the registration is taken, and so does any other answer that won't change
+    /// by itself (a proxy's, or a wrong URL's).
+    fn registration_answered(&self, answer: Result<(), Error>) -> Result<(), Error> {
+        let refused = match &answer {
+            Ok(()) => None,
+            Err(Error::Server { status: 401 | 408 | 429, .. }) => return answer,
+            Err(e @ Error::Server { status: status @ (400..=499 | 501), message, .. }) => {
+                let why = if message.is_empty() { format!("HTTP {status}") } else { message.clone() };
+                Some(SyncError { kind: e.kind(), message: format!("the server didn't register this device: {why}") })
+            }
+            Err(_) => return answer,
+        };
+        let before = {
+            let mut last = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *last, refused.clone())
+        };
+        {
+            let mut shown = self.last_error.lock().unwrap_or_else(PoisonError::into_inner);
+            if refused.is_some() || before.is_some() && *shown == before {
+                *shown = refused;
+            }
+        }
+        let judged = matches!(answer, Ok(()) | Err(Error::Server { status: 400 | 403, .. }));
+        if judged && self.ring.registration_answered() {
+            let _ = self.cmds.send(Cmd::KeysChanged);
+        }
+        answer
     }
 
     /// Takes the account's newest box keys from the server, when it has newer ones than this device.
@@ -826,12 +872,13 @@ impl Keys {
                     let started = std::time::Instant::now();
                     #[cfg(feature = "mls")]
                     k.mls_looked.store(k.clock.now_ms(), Ordering::Relaxed);
-                    if k.announce().await.is_ok() {
+                    if let Err(e) = k.announce().await {
+                        failures = failures.saturating_add(1);
+                        let live = *status.borrow() == SyncStatus::Live;
+                        Some(k.failed_wait(failures, started, live, e.retry_after()))
+                    } else {
                         failures = 0;
                         Some(k.box_wait())
-                    } else {
-                        failures = failures.saturating_add(1);
-                        Some(k.failed_wait(failures, started))
                     }
                 } else {
                     // Stopped: nothing to do until it starts again (which wakes the task).
@@ -887,12 +934,14 @@ impl Keys {
 
     /// How long to sleep after a pass that failed, the last of `failures` in a row, begun at `started`: its back-off,
     /// or less when a timer is due before ([`Keys::box_wait`]), so one space's trouble doesn't hold up the others. Not
-    /// for a timer this pass was to serve and failed before: it is due still, and the task would spin.
-    fn failed_wait(&self, failures: u32, started: std::time::Instant) -> Duration {
+    /// for a timer this pass was to serve and failed before: it is due still, and the task would spin. While `live`,
+    /// changes may wait for this device's registration, so it is tried again sooner. Never less than the server `asked`.
+    fn failed_wait(&self, failures: u32, started: std::time::Instant, live: bool, asked: Option<Duration>) -> Duration {
         let unserved =
             self.ring.wants_box() && self.box_retry.lock().unwrap_or_else(PoisonError::into_inner).0 <= started;
         let timers = if unserved { self.turn_wait() } else { self.box_wait() };
-        retry_after(failures).min(timers)
+        let max = if live && !self.ring.registered() { REGISTER_RETRY_MAX } else { RETRY_MAX };
+        retry_after(failures).min(timers).min(max).max(asked.unwrap_or_default())
     }
 
     async fn announce(&self) -> Result<(), Error> {
@@ -1699,6 +1748,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
+    /// As if the server had taken this device's registration.
+    async fn registered(keys: &Keys) {
+        *keys.registered.lock().await = true;
+        keys.ring.registration_answered();
+    }
+
     /// Keys on a fresh device whose server doesn't answer, and their wake-up.
     fn offline_keys() -> (Arc<Keys>, Arc<Notify>) {
         offline_keys_of(Arc::new(AccountKeys::generate().unwrap()))
@@ -1720,6 +1775,7 @@ mod tests {
             cmds,
             changed: changed.clone(),
             received: Arc::new(watch::channel(0).0),
+            last_error: LastError::default(),
         })
         .unwrap();
         (Arc::new(keys), changed)
@@ -1756,7 +1812,7 @@ mod tests {
         let (keys, _) = offline_keys();
         let mut keys = Arc::into_inner(keys).unwrap();
         keys.url = format!("http://{}", listener.local_addr().unwrap());
-        *keys.registered.lock().await = true;
+        registered(&keys).await;
         keys.ring.set_group_keys_policy(
             teisync_client::group_keys::GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(0),
         );
@@ -1816,7 +1872,7 @@ mod tests {
             let (keys, _) = offline_keys();
             let mut keys = Arc::into_inner(keys).unwrap();
             keys.url = format!("http://{}", listener.local_addr().unwrap());
-            *keys.registered.lock().await = true;
+            registered(&keys).await;
             keys.ring.set_group_keys_policy(
                 teisync_client::group_keys::GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(0),
             );
@@ -1888,7 +1944,7 @@ mod tests {
         let (keys, changed) = offline_keys();
         let mut keys = Arc::into_inner(keys).unwrap();
         keys.url = url;
-        *keys.registered.lock().await = true;
+        registered(&keys).await;
         keys.ring.set_group_keys_policy(policy());
         let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
         let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
@@ -2063,12 +2119,16 @@ mod tests {
 
         let due = |at| keys.box_retry.lock().unwrap().0 = at;
         let now = std::time::Instant::now();
+        due(now);
+        assert_eq!(keys.failed_wait(5, now, true, None), REGISTER_RETRY_MAX, "changes may wait for the registration");
+        assert_eq!(keys.failed_wait(5, now, false, None), retry_after(5), "nothing could go up: offline, say");
+        assert!(keys.ring.registration_answered() && !keys.ring.registration_answered());
         due(now + Duration::from_secs(8));
-        assert_eq!(keys.failed_wait(1, now), RETRY, "the back-off ends first");
-        let wait = keys.failed_wait(5, now);
+        assert_eq!(keys.failed_wait(1, now, true, None), RETRY, "the back-off ends first");
+        let wait = keys.failed_wait(5, now, true, None);
         assert!(wait <= Duration::from_secs(8) && wait > Duration::from_secs(4), "{wait:?}");
         due(now);
-        assert_eq!(keys.failed_wait(5, now), retry_after(5), "due already when the pass began");
+        assert_eq!(keys.failed_wait(5, now, true, None), retry_after(5), "due already when the pass began");
 
         // The server doesn't answer: one pass now, one when the box key is due, then the back-off.
         due(std::time::Instant::now() + Duration::from_millis(400));
@@ -2176,7 +2236,7 @@ mod tests {
     async fn an_idle_client_does_no_periodic_work() {
         let (keys, changed) = offline_keys();
         // Registered, in no space, nothing pending: a pass needs no network.
-        *keys.registered.lock().await = true;
+        registered(&keys).await;
         let (status_tx, status) = watch::channel(SyncStatus::Live);
         let task = tokio::spawn(Keys::run(Arc::downgrade(&keys), changed.clone(), status));
         let passes = |k: &Keys| k.passes.load(Ordering::Relaxed);
@@ -2228,5 +2288,81 @@ mod tests {
         let waits: Vec<u64> = (1..=9).map(|n| retry_after(n).as_secs()).collect();
         assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
         assert_eq!(retry_after(u32::MAX), RETRY_MAX);
+    }
+
+    /// A restored server gets the registration again at once, before anything sealed; one that says it has none too, but
+    /// not for each such answer.
+    #[tokio::test]
+    async fn a_lost_registration_is_sent_again() {
+        use teisync_client::Keyring;
+        let (keys, changed) = offline_keys();
+        let ring = crate::Ring {
+            inner: keys.ring.clone(),
+            changed: changed.clone(),
+            received: keys.received.clone(),
+            unregistered: Mutex::new(None),
+        };
+        let woken = || async { tokio::time::timeout(Duration::from_millis(20), changed.notified()).await.is_ok() };
+        registered(&keys).await;
+        assert!(keys.ensure_registered().await.is_ok() && ring.registered() && !woken().await);
+
+        for _ in 0..2 {
+            ring.restore(&mut keys.store.lock().unwrap()).unwrap();
+            assert!(!ring.registered() && woken().await);
+            assert!(keys.ensure_registered().await.is_err(), "it asks the server, which isn't there");
+            registered(&keys).await;
+        }
+
+        ring.unregistered();
+        assert!(!ring.registered() && woken().await);
+        registered(&keys).await;
+        ring.unregistered();
+        assert!(ring.registered() && !woken().await, "it said so a moment ago");
+        let long_ago = std::time::Instant::now().checked_sub(crate::REGISTER_AGAIN).unwrap();
+        *ring.unregistered.lock().unwrap() = Some(long_ago);
+        ring.unregistered();
+        assert!(!ring.registered() && woken().await);
+    }
+
+    /// A server that names a wait gets it, whatever else would end the pause sooner; a shorter one changes nothing.
+    #[test]
+    fn a_failed_pass_waits_as_long_as_the_server_asked() {
+        let (keys, _) = offline_keys();
+        let now = std::time::Instant::now();
+        let wait = |failures, asked| keys.failed_wait(failures, now, true, Some(Duration::from_secs(asked))).as_secs();
+        assert!(!keys.ring.registered());
+        assert_eq!([wait(1, 60), wait(5, 60), wait(5, 600)], [60, 60, 600]);
+        assert_eq!([wait(1, 1), wait(5, 1)], [5, 15]);
+        assert!(keys.ring.registration_answered());
+        assert_eq!([wait(1, 60), wait(5, 60)], [60, 80]);
+    }
+
+    /// Sealed changes wait while the registration fails for now, and go up once the server took it or refused it for good;
+    /// a refusal is shown until it is taken, and never clears another error.
+    #[test]
+    fn a_registration_that_fails_for_now_holds_sealed_changes() {
+        let (keys, _) = offline_keys();
+        let answer = |status: u16| {
+            let kind = None;
+            let e = Error::Server { status, message: "no".into(), kind, retry_after_ms: None };
+            keys.registration_answered(if status == 204 { Ok(()) } else { Err(e) }).is_ok()
+        };
+        let shown = || keys.last_error.lock().unwrap().as_ref().map(|e| e.kind);
+        for status in [401, 408, 429, 500, 503] {
+            assert!(!answer(status) && !keys.ring.registered() && shown().is_none(), "{status}");
+        }
+        // A proxy or a wrong URL, most likely: they wait on, and the app sees why.
+        for status in [404, 405, 409, 413, 422, 501] {
+            assert!(!answer(status) && !keys.ring.registered() && shown().is_some(), "{status}");
+            assert!(!answer(503) && shown().is_some(), "{status}: nothing changed since");
+        }
+        assert!(answer(204) && keys.ring.registered() && shown().is_none());
+        assert!(!answer(403) && keys.ring.registered());
+        assert_eq!(shown(), Some(ErrorKind::Forbidden));
+        assert!(answer(204));
+        assert_eq!(shown(), None);
+        *keys.last_error.lock().unwrap() = Some(SyncError::local(ErrorKind::Io, "offline"));
+        assert!(answer(204));
+        assert_eq!(shown(), Some(ErrorKind::Io), "not the registration's");
     }
 }

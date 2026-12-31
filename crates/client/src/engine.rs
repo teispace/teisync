@@ -719,6 +719,10 @@ impl SyncEngine {
                     {
                         self.pull_keys(space, have, Seq::ZERO, out);
                     }
+                    // A sealed change is told to try again for one reason: the server can't check its signature yet.
+                    if kind == ErrorKind::Retry && self.keyring.is_private(space) {
+                        self.keyring.unregistered();
+                    }
                     let n = self.retry.get(&space).map_or(0, |r| r.1).saturating_add(1);
                     let wait = RETRY_MIN_MS.saturating_mul(1 << (n - 1).min(5)).min(RETRY_MAX_MS);
                     self.retry.insert(space, (self.now_ms.saturating_add(wait), n));
@@ -1295,6 +1299,7 @@ impl SyncEngine {
             || waiting
             || self.resnapshot.contains(&space)
             || self.key_gate.contains(&space)
+            || self.keyring.is_private(space) && !self.keyring.registered()
         {
             return Ok(());
         }

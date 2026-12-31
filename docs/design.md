@@ -1104,6 +1104,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     from before the refusal waits for that turn, and the empty copy takes it again ("Couldn't sync" keeps the change
     as the refusal listed it, and nothing is undone or applied again, whatever the restored server answers). It
     notes the epoch from every `Welcome`. When it changes, the device:
+    - registers its signing key again, which the restored server may not have: nothing sealed goes up before the
+      server answers that. A server that lost the registration and kept its epoch says so in its answer to a sealed
+      change, and the device registers again then too, for that answer at most once in five minutes;
     - queues the kept change sets (`_ts_repush`) to go again, by device seq, ahead of its outbox, and pushes before
       it reads. A push says how many of its changes, from the first, go again (`Push.again`): those queued, and
       those of its outbox it pushed before the restore with no answer back (the old server may have taken them; one
@@ -3313,7 +3316,8 @@ lines each.
 - **For app screens:**
   - `sync_info()` (`SYNC_INFO`): the status, how many local changes and file uploads wait to reach the server, how
     many changes it refused, and why sync last stopped working (an unreachable server, a refused token, a rate
-    limit) until it is live again. The changes stream sets `outbox` when what waits moves (a write, the server
+    limit) until it is live again, or that the server didn't register this device: its changes to private spaces
+    wait then, nothing is undone. The changes stream sets `outbox` when what waits moves (a write, the server
     taking or refusing a change, a discard, an upload queued or finished), alone when no data changed;
     `observeSyncInfo` re-reads on that and on every status.
   - `conflicts(space, collection, id)` and `conflicted(space, collection)` (`CONFLICTS`, `CONFLICTED`): the open

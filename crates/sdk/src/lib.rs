@@ -447,13 +447,20 @@ pub(crate) enum Cmd {
     Wake(SpaceId),
 }
 
-/// The keyring the engine uses: wakes the keys task when keys change (to announce this device in new spaces).
+/// How often at most a server that says it has no registration of this device gets it again: one that takes it and says
+/// so still isn't asked for ever.
+const REGISTER_AGAIN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// The keyring the engine uses: wakes the keys task when keys change (to announce this device in new spaces), and when
+/// the server lost this device's registration.
 #[derive(Debug)]
 struct Ring {
     inner: Arc<teisync_client::StoreKeyring>,
     changed: Arc<tokio::sync::Notify>,
     /// Counts key events received, so a membership change that met a conflict knows when the log moved here.
     received: Arc<watch::Sender<u64>>,
+    /// When the server last said it had no registration of this device, and it was sent again.
+    unregistered: Mutex<Option<std::time::Instant>>,
 }
 
 impl teisync_client::Keyring for Ring {
@@ -468,6 +475,16 @@ impl teisync_client::Keyring for Ring {
     }
     fn device_keys(&self) -> Option<Arc<teisync_crypto::keys::DeviceKeys>> {
         self.inner.device_keys()
+    }
+    fn registered(&self) -> bool {
+        self.inner.registered()
+    }
+    fn unregistered(&self) {
+        let mut last = self.unregistered.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_none_or(|at| at.elapsed() >= REGISTER_AGAIN) && self.inner.registration_lost() {
+            *last = Some(std::time::Instant::now());
+            self.changed.notify_one();
+        }
     }
     fn device_public(&self, space: SpaceId, device: DeviceId) -> Option<keys::SignPublic> {
         self.inner.device_public(space, device)
@@ -492,7 +509,9 @@ impl teisync_client::Keyring for Ring {
         self.received.send_modify(|n| *n = n.wrapping_add(1));
         Ok(changed)
     }
+    /// The restored server may be from before this device registered: the keys task registers it again.
     fn restore(&self, store: &mut Store) -> Result<(), StoreError> {
+        self.inner.registration_lost();
         self.inner.restore(store)?;
         self.changed.notify_one();
         Ok(())
@@ -606,6 +625,7 @@ impl Client {
                 inner: r.clone(),
                 changed: keys_changed.clone(),
                 received: received.clone(),
+                unregistered: Mutex::new(None),
             }));
         }
         let (eph_tx, _) = broadcast::channel(EVENT_BUFFER);
@@ -632,6 +652,7 @@ impl Client {
                     cmds: cmds.clone(),
                     changed: keys_changed.clone(),
                     received,
+                    last_error: d.last_error(),
                 })?);
                 rt.spawn(private::Keys::run(Arc::downgrade(&k), keys_changed, status.clone()));
                 Some(k)
