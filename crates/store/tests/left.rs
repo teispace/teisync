@@ -248,6 +248,30 @@ fn a_change_the_server_took_after_all_comes_off_couldnt_sync() {
     assert_eq!((again[0].left_ms, again[0].couldnt_sync, again[0].kind.as_str()), (first.left_ms, 1, "family"));
 }
 
+/// The account is back, and the log brings the change before the answer to its turn's push: it shows, and it did sync.
+#[test]
+fn a_change_on_its_way_as_its_space_was_dropped_shows_when_the_log_brings_it() {
+    let mut d = device();
+    let home = SpaceId::new_v7(1);
+    let listed = [grant(home, "family", SpaceMode::Readable, SpaceStatus::Active)];
+    d.set_grants(account(), &listed).unwrap();
+    let mut log = log(home, &["groceries"]);
+    d.apply_remote(home, &log).unwrap();
+    let (_, mine) = d.write(home, |w| w.create("task", [("name", "mine".into())])).unwrap();
+    let sent = d.pending(home, 1).unwrap().remove(0);
+    d.pushed(&[sent.change_id]).unwrap();
+    d.set_grants(account(), &[]).unwrap();
+    assert_eq!(d.couldnt_sync().unwrap().len(), 1);
+
+    d.set_grants(account(), &listed).unwrap();
+    log.push((Seq(3), sent));
+    d.apply_remote(home, &log).unwrap();
+    assert_eq!(names(&d, home).len(), 2, "both show");
+    assert!(d.couldnt_sync().unwrap().is_empty(), "the server has it");
+    d.ack_duplicate(mine.unwrap(), Seq(3)).unwrap();
+    assert_eq!((names(&d, home).len(), d.pending_count().unwrap()), (2, 0));
+}
+
 /// A space never listed whose log this device read, with a change made here: the change goes up first, and the
 /// server's answer decides. Once it is refused, the next list drops the space.
 #[test]

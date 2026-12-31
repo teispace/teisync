@@ -21,6 +21,7 @@ pub struct SyncInfo {
     /// Changes the server refused, kept for the app to show ([`Store::couldnt_sync`]).
     pub couldnt_sync: u64,
     /// Why sync last stopped working (an unreachable server, a refused token, a rate limit), until it is live again.
+    /// Also while live: the server refused to register this device, so its changes to private spaces can't go up.
     pub last_error: Option<SyncError>,
 }
 

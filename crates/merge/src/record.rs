@@ -56,6 +56,26 @@ pub enum ApplyError {
 pub struct Counted(BTreeMap<(FieldTag, Option<String>), bool>);
 
 impl Counted {
+    /// For a change that `rec` may hold already: it doesn't count again in a counter that knows it, or may have folded
+    /// it. That stays so while other changes are applied to `rec` first, which can have the counter forget it.
+    #[must_use]
+    pub fn maybe_in(rec: &Record, change: ChangeId) -> Self {
+        let mut out = BTreeMap::new();
+        for (tag, state) in &rec.fields {
+            match state {
+                FieldState::Counter(t) if t.may_count(change) => {
+                    out.insert((*tag, None), false);
+                }
+                FieldState::MapCounter(m) => {
+                    let there = m.iter().filter(|(_, t)| t.may_count(change));
+                    out.extend(there.map(|(k, _)| ((*tag, Some(k.clone())), false)));
+                }
+                _ => {}
+            }
+        }
+        Self(out)
+    }
+
     /// Counts `delta` from `change` in `t` (the counter field `tag`, or its key `key` in a `map<counter>`), the
     /// first contribution of the change or a later one.
     fn count(&mut self, t: &mut Tally, (tag, key): (FieldTag, Option<&str>), change: ChangeId, delta: i64) {
@@ -176,7 +196,19 @@ impl Record {
         kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
         policy: DeletePolicy,
     ) {
-        self.apply_change_at(cs, None, kind_of, policy);
+        self.apply_change_at(cs, None, kind_of, policy, Counted::default());
+    }
+
+    /// [`Record::apply_change`] for a change the record may hold already: `counted` says in which counters it counts
+    /// no more ([`Counted::maybe_in`]).
+    pub fn apply_change_again(
+        &mut self,
+        cs: &ChangeSet,
+        kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
+        policy: DeletePolicy,
+        counted: Counted,
+    ) {
+        self.apply_change_at(cs, None, kind_of, policy, counted);
     }
 
     /// Applies every op of `cs` that is for this record, in order, as the server sequenced it at `seq`: only
@@ -188,7 +220,7 @@ impl Record {
         kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
         policy: DeletePolicy,
     ) {
-        self.apply_change_at(cs, Some(seq), kind_of, policy);
+        self.apply_change_at(cs, Some(seq), kind_of, policy, Counted::default());
     }
 
     fn apply_change_at(
@@ -197,9 +229,9 @@ impl Record {
         seq: Option<Seq>,
         kind_of: &dyn Fn(FieldTag) -> Option<MergeKind>,
         policy: DeletePolicy,
+        mut counted: Counted,
     ) {
         let stamp = Stamp::new(cs.hlc, cs.device_id);
-        let mut counted = Counted::default();
         let (coll, id) = (self.coll, self.id);
         for op in cs.ops.iter().filter(|o| o.collection() == coll && o.record() == Some(id)) {
             let _ = self.apply_op(op, stamp, cs.change_id, seq, kind_of, policy, &mut counted);
@@ -604,6 +636,36 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A change that may be in a counter already doesn't count again where the counter forgot its older changes, and
+    /// counts where it still knows them all.
+    #[test]
+    fn a_change_maybe_counted_counts_once() {
+        let rec = RecordId::from_bytes([1; 16]);
+        let like = |n: u8| {
+            let ops = vec![Op::Add { coll: C, rec, tag: LIKES, delta: 1 }];
+            ChangeSet { change_id: ChangeId::from_bytes([n; 16]), ..change(1, 5, ops) }
+        };
+        let again = |r: &Record, cs: &ChangeSet| {
+            let (mut r, mut counted) = (r.clone(), Counted::maybe_in(r, cs.change_id));
+            let stamp = Stamp::new(cs.hlc, cs.device_id);
+            r.apply_op(&cs.ops[0], stamp, cs.change_id, None, &kinds, DeletePolicy::default(), &mut counted).unwrap();
+            r.get(LIKES)
+        };
+        let all: Vec<ChangeSet> = (10..200).map(like).collect();
+        let few = apply_all(rec, &all[..30].iter().collect::<Vec<_>>(), DeletePolicy::default());
+        assert_eq!(again(&few, &all[0]), Some(Value::I64(30)), "it is among the recent ones");
+        assert_eq!(again(&few, &like(1)), Some(Value::I64(31)), "none was forgotten, so it is new");
+        let many = apply_all(rec, &all.iter().collect::<Vec<_>>(), DeletePolicy::default());
+        assert_eq!(again(&many, &all[0]), Some(Value::I64(190)));
+        assert_eq!(again(&many, &like(250)), Some(Value::I64(191)), "later than one it still knows");
+        // One it knows, that others laid on top of it first have the counter forget.
+        let (mut top, first) = (many.clone(), &all[all.len() - 64]);
+        for cs in (200..205).map(like).chain([first.clone()]) {
+            top.apply_change_again(&cs, &kinds, DeletePolicy::default(), Counted::maybe_in(&many, cs.change_id));
+        }
+        assert_eq!(top.get(LIKES), Some(Value::I64(195)));
     }
 
     #[test]

@@ -227,8 +227,10 @@ pub struct Session {
     pub device: DeviceId,
     /// The spaces the account was a member of at the handshake.
     pub spaces: Vec<SpaceId>,
-    /// The device's registered signing key, loaded at the handshake.
+    /// The device's registered signing key, loaded at the handshake (or by a push after it, once it is registered).
     pub sign_key: Option<SignPublic>,
+    /// The device was removed after the handshake, before a push looked its key up.
+    pub removed: bool,
     /// The schema version the device writes, from `Hello`: a private space's rules policy may need a newer one
     /// (design §7.3).
     pub schema: u32,
@@ -554,6 +556,7 @@ impl<S: SyncStore> Server<S> {
             device: *device,
             spaces: spaces.clone(),
             sign_key,
+            removed: false,
             schema: *schema,
             asleep: None,
         };
@@ -1106,8 +1109,10 @@ impl<S: SyncStore> Server<S> {
     ) -> Result<Pushed, CoreError> {
         // A device that registered its key after the handshake (sign-in, then registration) gets it now.
         let session = if session.sign_key.is_none() && changes.iter().any(|e| matches!(e, Envelope::Sealed(_))) {
-            let key = self.store.device_key(session.tenant, session.account, session.device).await?;
-            Session { sign_key: key.map(SignPublic), ..session.clone() }
+            let device = self.store.device(session.tenant, session.account, session.device).await?;
+            let removed = device.as_ref().is_some_and(|d| d.revoked_ms.is_some());
+            let sign_key = device.filter(|_| !removed).map(|d| SignPublic(d.sign_key));
+            Session { sign_key, removed, ..session.clone() }
         } else {
             session.clone()
         };
@@ -1992,6 +1997,17 @@ impl<S: SyncStore> Server<S> {
                             policies.min_rules, session.schema
                         ),
                     )
+                } else if matches!(e, Envelope::Sealed(_))
+                    && info.mode == SpaceMode::Private
+                    && crate::access::active(member)
+                    && self.awaits_registration(session)
+                {
+                    // A device connects and registers side by side: its key comes, and nothing can be checked before.
+                    // This space waits; the device's others sync on.
+                    Verdict::Later(
+                        ErrorKind::Retry,
+                        "this device isn't registered yet: its signing key is missing".into(),
+                    )
                 } else if let Envelope::Sealed(s) = e
                     && crate::access::active(member)
                     && let Some(why) = policies.stale(s.header.epoch)
@@ -2393,12 +2409,19 @@ impl<S: SyncStore> Server<S> {
         self.policies(session.tenant, space, epochs).await
     }
 
+    /// Whether the device never registered a signing key, though its sealed changes need one. A removed one doesn't
+    /// wait: it can't register again.
+    const fn awaits_registration(&self, session: &Session) -> bool {
+        self.config.require_device_keys && session.sign_key.is_none() && !session.removed
+    }
+
     /// A sealed change's signature, checked with the writer's registered key and no space key.
     fn check_sealed(&self, session: &Session, s: &SealedChange) -> Result<(), (ErrorKind, String)> {
         let bad = |_| (ErrorKind::Invalid, "the sealed change's signature doesn't verify".to_owned());
         match &session.sign_key {
             Some(key) => s.verify(key).map_err(bad),
             None if !self.config.require_device_keys => devices::well_formed(s).map_err(bad),
+            None if session.removed => Err((ErrorKind::Forbidden, "this device was removed".into())),
             None => Err((ErrorKind::Forbidden, "this device has no registered signing key".into())),
         }
     }
