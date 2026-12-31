@@ -1168,7 +1168,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
     - **Pinned:** a device never drops a membership entry or an epoch key it verified, and never seals below the
       newest epoch it holds a key of. On a new backend epoch it reads each private space's key log again from 0,
       comparing every membership entry with its own, and seals nothing there until the server's log extends its
-      own again.
+      own again. That includes a log it hadn't read up to the entry that names its account. For a space the
+      account left (or was removed from) it asks nothing; if the account is let back in, it reads that log from 0
+      the same way.
     - **Healed by relay:** when the server has the start of the device's log and not the rest, every member's
       device posts back the entries it holds past the server's, in order, whoever signed them (the server takes a
       `Member` entry another account signed from an active member, checked against its signer's account and card,
