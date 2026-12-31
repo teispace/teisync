@@ -3,11 +3,11 @@
 //!
 //! Each record becomes a create in the target with the same id and its current values (a record the target already
 //! has from an earlier try gets the values it lacks, the difference of each counter, and comes out of Trash), and a
-//! `Move` tombstone in the source that names the target. Other members' edits go with the values as merged; the history stays in the
-//! source's log. The two halves are separate local transactions ([`Store::copy_records`], then
+//! `Move` tombstone in the source that names the target. Other members' edits go with the values as merged; the history
+//! stays in the source's log. The two halves are separate local transactions ([`Store::copy_records`], then
 //! [`Store::mark_moved`], which marks only records whose copy is live in the target), so the SDK can wait for the
-//! server to take the copies before the source lets go; a crash between them leaves records in both, and moving
-//! again finishes the job without writing them twice.
+//! server to take the copies before the source lets go; a crash between them leaves records in both, and moving again
+//! finishes the job without writing them twice.
 //!
 //! The two halves meet edits made in between: `mark_moved` leaves a record that copying it now would add something to,
 //! comparing and marking under one lock, so the SDK copies and marks in rounds until nothing is left.
