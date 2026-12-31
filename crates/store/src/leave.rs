@@ -102,10 +102,11 @@ impl Store {
         Ok(())
     }
 
-    /// `records` of `from` in the chunks to move them to `to` in, about [`LEAVE_CHUNK`] each: as they are, but each record
-    /// with those its strict refs lead to (through redirects too, design §4.3) or after them, and records that point at each other in a circle in one
-    /// chunk, however many they are. So [`Store::copy_records`] of one chunk after the other leaves out no strict ref
-    /// to a record that moves. Fails with [`StoreError::Unknown`] for a collection the schema lacks.
+    /// `records` of `from` in the chunks to move them to `to` in, about [`LEAVE_CHUNK`] each: as they are, but each
+    /// record with those its strict refs lead to (through redirects too, design §4.3) or after them, and records that
+    /// point at each other in a circle in one chunk, however many they are. So [`Store::copy_records`] of one chunk
+    /// after the other leaves out no strict ref to a record that moves. Fails with [`StoreError::Unknown`] for a
+    /// collection the schema lacks.
     pub fn move_chunks(
         &self,
         from: SpaceId,
@@ -161,10 +162,10 @@ impl Store {
 
     /// Brings the copies in `to` of records of `author` that have left `from` already up to what `from` holds:
     ///
-    /// - The strict refs a move by an earlier build left out of them: it moved records in the order of their creation, and
-    ///   wrote null for a ref to one that came in a later chunk. Only a null the copy was made with is written over, and
-    ///   only when the record it pointed at is live in `to`. ([`Store::copy_records`] does the same for records still live
-    ///   in `from`.)
+    /// - The strict refs a move by an earlier build left out of them: it moved records in the order of their creation,
+    /// and wrote null for a ref to one that came in a later chunk. Only a null the copy was made with is written over,
+    /// and only when the record it pointed at is live in `to`. ([`Store::copy_records`] does the same for records still
+    /// live in `from`.)
     /// - What was written in `from` after the record left it, by an editor still open on it, say: fields and map keys
     ///   the copy holds older. In a collection where an edit brings a deleted record back it is live in `from` again
     ///   instead, and moves once more.
@@ -175,8 +176,8 @@ impl Store {
         self.write_dated(to, dated)
     }
 
-    /// How many records of `author` a move from `from` to `to` has yet to bring over or to finish: those live in `from`,
-    /// and those [`Store::finish_moved`] would write.
+    /// How many records of `author` a move from `from` to `to` has yet to bring over or to finish: those live in
+    /// `from`, and those [`Store::finish_moved`] would write.
     pub fn left_to_move(&self, from: SpaceId, to: SpaceId, author: Author) -> Result<usize, StoreError> {
         Ok(self.records_created_by(from, author)?.len() + self.unfinished(from, to, author)?.1)
     }
@@ -208,11 +209,11 @@ impl Store {
         Ok((dated, n))
     }
 
-    /// Puts those of `ops`, which bring `theirs` up to `mine`, that write a field or a map key in `dated`, and returns the
-    /// others. A change with a stamp of now would win over whatever another device wrote in the target that this one
-    /// hasn't heard of yet, so a value goes with the stamp it has in the source (the next one, where that wouldn't win
-    /// over what the copy holds), and a ref the copy was made without goes right after its create: a later edit of it,
-    /// or someone clearing the ref, still wins.
+    /// Puts those of `ops`, which bring `theirs` up to `mine`, that write a field or a map key in `dated`, and returns
+    /// the others. A change with a stamp of now would win over whatever another device wrote in the target that this
+    /// one hasn't heard of yet, so a value goes with the stamp it has in the source (the next one, where that wouldn't
+    /// win over what the copy holds), and a ref the copy was made without goes right after its create: a later edit of
+    /// it, or someone clearing the ref, still wins.
     fn date(&self, mine: &Record, theirs: &Record, ops: Vec<Op>, dated: &mut Dated) -> Vec<Op> {
         let mut rest = Vec::new();
         for op in ops {
@@ -336,7 +337,10 @@ impl Store {
     /// [`teisync_merge::MAX_CHANGE_OPS`] ops, or more bytes than a server takes in a change by default (1 MiB), it
     /// writes several changes, each record after those its strict refs point at. When writing one fails, those before
     /// it stay written, and calling again writes the rest. A record too large for a change goes in one of its own: a
-    /// server that refuses it (`too_large` in [`Store::couldnt_sync`]) leaves the others alone.
+    /// server that refuses it (`too_large` in [`Store::couldnt_sync`]) leaves the others alone. A circle of strict refs
+    /// that is too large in bytes and can't be written in steps goes as it is, and is refused as a whole. The records
+    /// refused stay live in `from`, and `to` keeps what it had; [`Store::move_records`] marks them moved all the same,
+    /// which leaves those new to `to` live in neither space.
     ///
     /// A strict ref to a record that is neither among `records` nor live in `to` is left out. Copying in the chunks
     /// [`Store::move_chunks`] makes leaves out only those to records that stay behind. Fails with
@@ -456,8 +460,8 @@ impl Store {
     }
 
     /// `ops` without the strict refs (design §4.2) that lead, through redirects too, to records that neither come along
-    /// nor live in `to`: null in a create, no write in an update. The server of a readable or server space refuses a reference to no live record,
-    /// which would stop the move for good.
+    /// nor live in `to`: null in a create, no write in an update. The server of a readable or server space refuses a
+    /// reference to no live record, which would stop the move for good.
     fn hooked(
         &self,
         to: SpaceId,
@@ -533,8 +537,8 @@ impl Store {
 /// The ops that bring `to`'s copy of a record (if any) up to `mine`: a create when it has none. Otherwise, after an
 /// earlier move cut short or a record moved there before: a restore when it is in Trash, the values it lacks or
 /// holds older, and for each counter (and each key of a `map<counter>`) the difference, so edits made in the source
-/// meanwhile come along and nothing counts twice. A `map<set>` gets the elements it lacks, as a `set` does. A register written in the source with a stamp older than the target's copy loses, as any write
-/// would.
+/// meanwhile come along and nothing counts twice. A `map<set>` gets the elements it lacks, as a `set` does. A register
+/// written in the source with a stamp older than the target's copy loses, as any write would.
 fn move_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) -> Vec<Op> {
     let Some(theirs) = theirs else { return merge_ops(c, mine, None) };
     let (coll, rec) = (c.id, mine.id);

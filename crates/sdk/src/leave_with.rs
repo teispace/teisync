@@ -1,6 +1,7 @@
 //! Leaving a space with one's own records (#156): the records this account created in a space move to another one,
 //! a chunk at a time ([`teisync_store::Store::move_chunks`]), in rounds until nothing the app wrote meanwhile is left
-//! there, and once the server has every move, a private space is left. See [`teisync_store::Store::move_records`] for what moves and how.
+//! there, and once the server has every move, a private space is left. See [`teisync_store::Store::move_records`] for
+//! what moves and how.
 
 use std::sync::PoisonError;
 use std::time::Duration;
@@ -40,11 +41,11 @@ impl Client {
     /// names `to`. Records others created stay, and so do key-value entries and series chunks. Only records this
     /// device holds move. Files attached to moved records stay held by `from` alone (design §9).
     ///
-    /// Once this device is connected and has read both spaces up to where the server is, it writes the copies in `to`, in the order of
-    /// their strict refs and in changes the server takes ([`Store::copy_records`]), and waits, up to `timeout` in all,
-    /// for the server to take them; sync must be on ([`Client::start`]). Only then does it write the tombstones in
-    /// `from` and wait for those. A move the server refused (`refused`: the leaver may not write `to`, say; see
-    /// [`Store::couldnt_sync`]) stops it there, with the records still in `from`.
+    /// Once this device is connected and has read both spaces up to where the server is, it writes the copies in `to`,
+    /// in the order of their strict refs and in changes the server takes ([`Store::copy_records`]), and waits, up to
+    /// `timeout` in all, for the server to take them; sync must be on ([`Client::start`]). Only then does it write the
+    /// tombstones in `from` and wait for those. A move the server refused (`refused`: the leaver may not write `to`,
+    /// say; see [`Store::couldnt_sync`]) stops it there, with the records still in `from`.
     ///
     /// The app may go on writing in `from` meanwhile: a record gets its tombstone only while its copy has everything
     /// it has, so one edited since is copied again, and new ones come along, in up to twenty rounds. An app that
@@ -104,8 +105,8 @@ impl Client {
         Ok(out)
     }
 
-    /// Refuses writes in `from` until what it returns is dropped, if nothing of `me` is left there, both under one lock:
-    /// a write lands before (and is seen) or is refused. Otherwise how much is left.
+    /// Refuses writes in `from` until what it returns is dropped, if nothing of `me` is left there, both under one
+    /// lock: a write lands before (and is seen) or is refused. Otherwise how much is left.
     #[cfg(feature = "private")]
     fn close_when_empty(&self, from: SpaceId, to: SpaceId, me: Author) -> Result<Result<Closed<'_>, usize>, Error> {
         let mut store = self.store();

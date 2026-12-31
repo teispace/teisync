@@ -19,10 +19,10 @@ use crate::split::{Key, PART_BYTES, key, strict_target};
 use crate::{IMPORT_MUTATION, LEAVE_MUTATION, Store, StoreError};
 
 impl Store {
-    /// Writes the ops of `cs`, refused with `code` and undone here, again if it is a part of a move or an import, or any
-    /// change that points a strict ref at a record of such a part still in the outbox: one the app wrote while the part
-    /// waited, say. Returns whether it did. Each time the parts are half as large, so a record that is too large by
-    /// itself ends up refused alone.
+    /// Writes the ops of `cs`, refused with `code` and undone here, again if it is a part of a move or an import, or
+    /// any change that points a strict ref at a record of such a part still in the outbox: one the app wrote while the
+    /// part waited, say. Returns whether it did. Each time the parts are half as large, so a record that is too large
+    /// by itself ends up refused alone.
     pub(crate) fn write_again(&mut self, cs: &ChangeSet, code: &str) -> Result<bool, StoreError> {
         let parts = if code == ErrorKind::TooLarge.code() && is_part(cs) {
             self.parts(cs.space_id, cs.ops.clone(), usize::MAX, PART_BYTES.min(enc(cs)?.len() / 2))?
@@ -40,7 +40,8 @@ impl Store {
         Ok(true)
     }
 
-    /// Whether a strict ref `cs` writes points at a record that a part of a move or an import still in the outbox makes.
+    /// Whether a strict ref `cs` writes points at a record that a part of a move or an import still in the outbox
+    /// makes.
     fn waits_for_a_pending_record(&self, cs: &ChangeSet) -> Result<bool, StoreError> {
         let mut targets = BTreeSet::new();
         for op in &cs.ops {

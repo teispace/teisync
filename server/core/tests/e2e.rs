@@ -499,6 +499,83 @@ async fn a_private_space_takes_changes_only_from_the_roles_its_kind_lets_write()
     }
 }
 
+/// A device that holds a private space's key may push before the server has registered it (both run side by side when
+/// it starts): its sealed changes wait, in order, and are taken once it is registered. Its other spaces sync on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sealed_push_before_the_registration_waits_for_it() {
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account]).await;
+    let member = |role| vec![Member { account, role, state: MemberState::Active }];
+    let space = w.space(SpaceMode::Private, member(ROLE_ADMIN)).await;
+    let readable = w.space(SpaceMode::Readable, member(ROLE_ADMIN)).await;
+    let (keys, me) = (Arc::new(DeviceKeys::generate().unwrap()), AccountKeys::generate().unwrap());
+    let ring = Arc::new(MemoryKeyring::new(Some(keys.clone())));
+    ring.set_private(space);
+    ring.add_epoch(EpochKey::generate(space, 1).unwrap());
+    let id = w.devs[0].store.device_id();
+    ring.add_device(space, id, keys.public().sign);
+    w.devs[0].engine = SyncEngine::new(1).with_keyring(ring.clone());
+    w.act(0, Event::Start).await;
+
+    for body in ["first", "second"] {
+        w.devs[0].store.write(space, |x| x.create("note", [("body", body.into())])).unwrap();
+    }
+    w.act(0, Event::LocalWrite(space)).await;
+    w.devs[0].store.write(readable, |x| x.create("note", [("body", "plain".into())])).unwrap();
+    w.act(0, Event::LocalWrite(readable)).await;
+    let answer = w.devs[0].received.iter().find_map(|m| match m {
+        Incoming::PushResult { space: s, results } if *s == space => Some(results.clone()),
+        _ => None,
+    });
+    for (_, o) in answer.unwrap() {
+        assert!(matches!(o, PushOutcome::Rejected { kind: ErrorKind::Retry, retryable: true, .. }), "{o:?}");
+    }
+    assert_eq!(w.devs[0].store.couldnt_sync().unwrap().len(), 0);
+    assert_eq!(w.devs[0].store.pending(space, 10).unwrap().len(), 2);
+    assert_eq!(w.devs[0].store.pending(readable, 10).unwrap().len(), 0, "a readable space doesn't wait");
+
+    // Not where a sealed change never belongs.
+    ring.add_epoch(EpochKey::generate(readable, 1).unwrap());
+    w.devs[0].store.write(readable, |x| x.create("note", [("body", "y".into())])).unwrap();
+    let (session, schema) = (w.devs[0].session.clone().unwrap(), Schema::from_toml(SCHEMA).unwrap());
+    let wrong = seal(w.devs[0].store.pending(readable, 1).unwrap().remove(0), ring.as_ref(), &schema).unwrap();
+    let out = w.server.push(&session, readable, vec![wrong]).await.unwrap();
+    let Incoming::PushResult { results, .. } = out.reply else { panic!() };
+    assert!(matches!(results[0].1, PushOutcome::Rejected { kind: ErrorKind::Invalid, retryable: false, .. }));
+
+    let cert = me.certify(id, &keys.public(), 1).to_bytes().unwrap();
+    w.server.register_device(w.tenant, account, Some(id), &cert).await.unwrap();
+    w.clock.fetch_add(2_500, Ordering::Relaxed);
+    w.act(0, Event::Tick).await;
+    assert_eq!(w.devs[0].store.pending(space, 10).unwrap(), vec![]);
+    assert_eq!(w.devs[0].store.couldnt_sync().unwrap().len(), 0);
+    assert_eq!(w.server.store().space_head(w.tenant, space).await.unwrap().seq, Seq(2));
+}
+
+/// A device that was removed gets a refusal, not a wait: also on a connection from before it was registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_devices_sealed_push_is_refused_for_good() {
+    let account = AccountId::new_random();
+    let mut w = World::new(&[account]).await;
+    let space =
+        w.space(SpaceMode::Private, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+    w.act(0, Event::Start).await;
+    let before = w.devs[0].session.clone().unwrap();
+    assert_eq!(before.sign_key, None);
+    let rings = w.private(space, &EpochKey::generate(space, 1).unwrap(), &[true]).await;
+    let id = w.devs[0].store.device_id();
+    assert!(w.server.revoke_device(w.tenant, account, id).await.unwrap());
+
+    w.devs[0].store.write(space, |x| x.create("note", [("body", "late".into())])).unwrap();
+    let cs = w.devs[0].store.pending(space, 1).unwrap().remove(0);
+    let sealed = seal(cs, rings[0].as_ref(), &Schema::from_toml(SCHEMA).unwrap()).unwrap();
+    let out = w.server.push(&before, space, vec![sealed]).await.unwrap();
+    let Incoming::PushResult { results, .. } = out.reply else { panic!() };
+    let PushOutcome::Rejected { kind, message, retryable } = &results[0].1 else { panic!("{results:?}") };
+    assert_eq!((*kind, message.as_str(), *retryable), (ErrorKind::Forbidden, "this device was removed", false));
+    assert_eq!(w.server.store().space_head(w.tenant, space).await.unwrap().seq, Seq(0));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tampered_or_misplaced_envelopes_are_refused() {
     let account = AccountId::new_random();
@@ -818,8 +895,9 @@ async fn two_spaces(schema: &str, mode: SpaceMode, max_change_bytes: Option<usiz
     (w, from, to)
 }
 
-/// A move in chunks follows redirects as the server does (design §4.3): the record a strict ref leads to goes in the same
-/// chunk or an earlier one, and a ref that leads to no live record is left out, whatever the record it names is itself.
+/// A move in chunks follows redirects as the server does (design §4.3): the record a strict ref leads to goes in the
+/// same chunk or an earlier one, and a ref that leads to no live record is left out, whatever the record it names is
+/// itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_chunks_of_a_move_follow_redirects() {
     let note = |id| teisync_store::RecordRef { collection: "note".into(), id };
@@ -1002,7 +1080,8 @@ async fn a_part_the_server_finds_too_large_goes_again_in_smaller_ones() {
 }
 
 /// An app from before this wrote a move's copies in one change too large to send, with null for a strict ref to a
-/// record of the next one, and was updated before it had sent them. Going on, the move ends with every record in the target as its author's, refs and all, on other devices too.
+/// record of the next one, and was updated before it had sent them. Going on, the move ends with every record in the
+/// target as its author's, refs and all, on other devices too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_move_an_older_app_left_unsent_is_finished() {
     let account = AccountId::new_random();
@@ -1335,8 +1414,8 @@ async fn a_circle_too_large_for_a_small_limit_arrives_whole() {
     }
 }
 
-/// A move gives back a strict ref an older build cleared in the copy, but not one cleared there since on another device,
-/// which this one hasn't heard of yet: neither for records that left the source nor for those still in it.
+/// A move gives back a strict ref an older build cleared in the copy, but not one cleared there since on another
+/// device, which this one hasn't heard of yet: neither for records that left the source nor for those still in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ref_cleared_on_another_device_stays_cleared() {
     for (cleared, moved) in [(true, true), (true, false), (false, true), (false, false)] {
@@ -1454,8 +1533,8 @@ impl RandomMove {
             m.w.devs[i].store = m.open(i);
         }
         if private {
-            let (a, b) = (EpochKey::generate(from, 1).unwrap(), EpochKey::generate(to, 1).unwrap());
-            m.rings = m.w.private_spaces(&[(from, &a), (to, &b)], &[true, true]).await;
+            let keys = [from, to].map(|space| (space, EpochKey::generate(space, 1).unwrap()));
+            m.rings = m.w.private_spaces(&keys.each_ref().map(|(space, key)| (*space, key)), &[true, true]).await;
         }
         let named: Vec<_> = m.w.devs.iter().map(|d| (d.store.device_id(), account)).collect();
         for i in 0..2 {
@@ -1601,7 +1680,8 @@ impl RandomMove {
         }
     }
 
-    /// One round of `Client::leave_with` on the first device, with writes and stops in between. Whether nothing is left.
+    /// One round of `Client::leave_with` on the first device, with writes and stops in between. Whether nothing is
+    /// left.
     async fn round(&mut self) -> bool {
         let (from, to) = (self.from, self.to);
         let me = teisync_store::Author::Account(self.w.devs[0].account);
@@ -1727,6 +1807,217 @@ async fn random_moves_keep_every_records_newest_values() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Notes whose title and body are one merge group (design §4.2).
+const GROUPED: &str = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { title = { tag = 1, type = "text", merge_group = "g" }, body = { tag = 2, type = "text", merge_group = "g" }, more = { tag = 3, type = "text" }, next = { tag = 4, type = "ref<note>", strict = true } }
+"#;
+
+/// Brings notes from a local space of one device into a synced space, twice: created there, then with their edits.
+struct Brought {
+    w: World,
+    db: TempDb,
+    from: SpaceId,
+    to: SpaceId,
+    import: bool,
+}
+
+impl Brought {
+    /// Not yet live. An `old` app doesn't know the merge group, so its edits stamp a title without its body.
+    async fn new(mode: SpaceMode, import: bool, old: bool) -> Self {
+        let account = AccountId::new_random();
+        let mut w = World::with_schema(&[account], GROUPED).await;
+        let db = TempDb(std::env::temp_dir().join(format!("teisync-core-{}.db", uuid::Uuid::new_v4())));
+        let schema = if old { GROUPED.replace(", merge_group = \"g\"", "") } else { GROUPED.to_owned() };
+        w.devs[0].store = Self::open(&w, &db, &schema);
+        let to = w.space(mode, vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }]).await;
+        if mode == SpaceMode::Private {
+            w.private(to, &EpochKey::generate(to, 1).unwrap(), &[true]).await;
+        }
+        let from = w.devs[0].store.create_local_space("guest").unwrap();
+        Self { w, db, from, to, import }
+    }
+
+    fn open(w: &World, db: &TempDb, schema: &str) -> Store {
+        Store::open(&db.0, Arc::new(Schema::from_toml(schema).unwrap()), Arc::new(Wall(w.clock.clone()))).unwrap()
+    }
+
+    /// The app is updated to one that knows the merge group.
+    fn update(&mut self) {
+        self.w.devs[0].store = Self::open(&self.w, &self.db, GROUPED);
+    }
+
+    fn write(&mut self, f: impl Fn(&mut teisync_store::Writer<'_>) -> Result<(), teisync_store::StoreError>) {
+        self.w.clock.fetch_add(1, Ordering::Relaxed);
+        self.w.devs[0].store.write(self.from, f).unwrap();
+    }
+
+    /// The first time, which leaves the notes live in the local space as well.
+    fn create(&mut self, ids: &[teisync_foundation::RecordId]) {
+        let s = &mut self.w.devs[0].store;
+        if self.import {
+            s.import_local(self.from, self.to).unwrap();
+        } else {
+            s.copy_records(self.from, self.to, &note_refs(ids)).unwrap();
+        }
+    }
+
+    /// Brings the edits, and syncs. No change may hold part of a merge group.
+    async fn edit(&mut self, ids: &[teisync_foundation::RecordId]) {
+        let s = &mut self.w.devs[0].store;
+        if self.import {
+            s.import_local(self.from, self.to).unwrap();
+        } else {
+            assert_eq!(s.move_records(self.from, self.to, &note_refs(ids)).unwrap(), ids.len());
+        }
+        for cs in s.pending(self.to, 10_000).unwrap() {
+            let mut of: HashMap<_, usize> = HashMap::new();
+            for op in &cs.ops {
+                if let teisync_merge::Op::Set { rec, tag, .. } = op
+                    && tag.0 < 3
+                {
+                    *of.entry(*rec).or_default() += 1;
+                }
+            }
+            assert!(of.values().all(|n| *n == 2), "{of:?}");
+        }
+        self.w.act(0, Event::Start).await;
+        self.w.act(0, Event::LocalWrite(self.to)).await;
+        assert_eq!(self.w.devs[0].store.pending(self.to, 10).unwrap(), vec![]);
+    }
+
+    fn get(&self, space: SpaceId, id: teisync_foundation::RecordId) -> [Value; 4] {
+        let row = self.w.devs[0].store.get(space, "note", id).unwrap().unwrap();
+        ["title", "body", "more", "next"].map(|f| row.get(f))
+    }
+}
+
+/// Edits of notes the target has: the title and the body of a note go in one change, and a part counts both, whichever
+/// of them it is that the target lacks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_group_goes_in_one_change() {
+    let mut lost = Vec::new();
+    for (n, title, body, old) in [
+        (100, 100, 12_000, false),
+        (100, 6_000, 6_000, false),
+        (3, 300_000, 300_000, false),
+        // The title alone is newer than the target's: the body goes with the target's value.
+        (100, 100, 12_000, true),
+        (3, 300_000, 300_000, true),
+    ] {
+        for mode in [SpaceMode::Readable, SpaceMode::Private] {
+            for import in [false, true] {
+                let mut b = Brought::new(mode, import, old).await;
+                let ids: Vec<_> = (0..n).map(teisync_foundation::RecordId::new_v7).collect();
+                let (was, is, body) = ("x".repeat(title), "y".repeat(title), "b".repeat(body));
+                for id in &ids {
+                    let fields = || [("title", was.as_str().into()), ("body", body.as_str().into())];
+                    b.write(|x| x.create_with_id("note", *id, fields()));
+                }
+                b.create(&ids);
+                for id in &ids {
+                    b.write(|x| x.set("note", *id, "title", is.as_str()));
+                }
+                b.update();
+                b.edit(&ids).await;
+                let want = [is.as_str().into(), body.as_str().into(), Value::Null, Value::Null];
+                let left = ids.iter().filter(|id| b.get(b.to, **id) != want).count();
+                let refused = refusals(&b.w.devs[0].store);
+                if left > 0 || !refused.is_empty() {
+                    lost.push(format!(
+                        "{n} of {title} + {}, old {old}, {mode:?}, import {import}: {left} lost, {refused:?}",
+                        body.len()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
+}
+
+/// A merge group too large for a change is refused by itself, and as a whole: the note keeps what it had in the target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_group_too_large_for_a_change_is_refused_alone() {
+    for mode in [SpaceMode::Readable, SpaceMode::Private] {
+        for import in [false, true] {
+            let mut b = Brought::new(mode, import, false).await;
+            let ids: Vec<_> = (0..5).map(teisync_foundation::RecordId::new_v7).collect();
+            let fields = |of: &str, n: usize| [("title", of.repeat(n).into()), ("body", of.repeat(n).into())];
+            for id in &ids {
+                b.write(|x| x.create_with_id("note", *id, fields("x", 10)));
+            }
+            b.create(&ids);
+            for id in &ids {
+                let n = if *id == ids[2] { 600 << 10 } else { 1_000 };
+                b.write(|x| fields("y", n).into_iter().try_for_each(|(f, v)| x.set("note", *id, f, v)));
+            }
+            b.edit(&ids).await;
+            let refused = b.w.devs[0].store.couldnt_sync().unwrap();
+            assert_eq!(refused.len(), 1, "{mode:?}, import {import}");
+            assert_eq!(refused[0].1, "too_large");
+            assert!(refused[0].0.ops.iter().all(|op| op.record() == Some(ids[2])));
+            for id in &ids {
+                let want = if *id == ids[2] { "x".repeat(10) } else { "y".repeat(1_000) };
+                let want = Value::from(want.as_str());
+                assert_eq!(b.get(b.to, *id), [want.clone(), want, Value::Null, Value::Null]);
+            }
+        }
+    }
+}
+
+/// Notes of random sizes, some of them in the target already and edited since, by an app that knows the merge group or
+/// one that doesn't: no change is too large, and every field arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn random_edits_fit_the_byte_limit() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        usize::try_from(seed % n as u64).unwrap()
+    };
+    let mut refused = Vec::new();
+    for round in 0..24 {
+        let mode = [SpaceMode::Readable, SpaceMode::Private][round % 2];
+        let mut b = Brought::new(mode, round % 4 < 2, below(2) == 0).await;
+        let scale = [2_000, 20_000, 200_000][round % 3];
+        let n = 3_000_000 / scale;
+        let ids: Vec<_> = (0..n as u64).map(teisync_foundation::RecordId::new_v7).collect();
+        let held = n * 2 / 3;
+        // A text of a random size, small as often as not.
+        let mut text =
+            |c: &str| Value::from(c.repeat(1 + if below(2) == 0 { below(50) } else { below(scale) }).as_str());
+        for (i, id) in ids.iter().enumerate() {
+            if i == held {
+                b.create(&ids[..held]);
+            }
+            let next = ids.get(i.wrapping_sub(1)).map_or(Value::Null, |to| Value::Uuid(*to.as_bytes()));
+            let fields = [("title", text("a")), ("body", text("b")), ("more", text("c")), ("next", next)];
+            b.write(|x| x.create_with_id("note", *id, fields.clone()));
+        }
+        for (i, id) in ids.iter().enumerate() {
+            if i == n / 3 {
+                b.update();
+            }
+            let (field, value) = (["title", "body", "more"][i % 3], text("d"));
+            b.write(|x| x.set("note", *id, field, value.clone()));
+        }
+        let want: Vec<_> = ids.iter().map(|id| b.get(b.from, *id)).collect();
+        b.edit(&ids).await;
+        let codes = refusals(&b.w.devs[0].store);
+        if codes.is_empty() {
+            for (id, want) in ids.iter().zip(want) {
+                assert_eq!(b.get(b.to, *id), want, "round {round}");
+            }
+        } else {
+            refused.push((round, codes));
+        }
+    }
+    assert!(refused.is_empty(), "{refused:?}");
 }
 
 /// A 1 Hz GPS track from second `t0`: time (ms), latitude and longitude (degrees × 10⁷), altitude (cm) and speed

@@ -164,6 +164,12 @@ impl Tally {
         true
     }
 
+    /// Whether `change` is counted already, or may be: folded into the total. `false`: it isn't.
+    pub(crate) fn may_count(&self, change: ChangeId) -> bool {
+        let folded = |(oldest, _): (&ChangeId, &i64)| self.recent.len() >= COUNTER_RECENT && change < *oldest;
+        self.recent.contains_key(&change) || self.recent.first_key_value().is_some_and(folded)
+    }
+
     /// Adds `delta` more to `change`, which this counter already counted (a later contribution of the same change:
     /// an `add` after the create that gave the field a value). Whether that change is still recent or already folded, the state ends as if the change
     /// had carried the sum from the start.

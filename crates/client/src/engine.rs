@@ -213,6 +213,8 @@ pub struct SyncEngine {
     closed: BTreeSet<SpaceId>,
     /// The server said this device was removed: stopped for good.
     revoked: bool,
+    /// Failures of the local database that followed each other closely, and when the last one was.
+    store_failures: (u32, u64),
 }
 
 impl SyncEngine {
@@ -233,6 +235,7 @@ impl SyncEngine {
             last_error: None,
             error_seq: 0,
             handshakes: 0,
+            store_failures: (0, 0),
             reconnect_at_ms: 0,
             jitter_seed,
             last_heard_ms: 0,
@@ -400,12 +403,27 @@ impl SyncEngine {
         Ok(out)
     }
 
+    /// [`Self::handle`] failed: the local database did, partway through an event. Returns what the host must do. The
+    /// connection is closed, as what it brought may be missing here, and the next handshake catches up. That is after
+    /// a pause of 1 s, growing to 60 s while the database keeps failing, also when every handshake between succeeds.
+    pub fn store_failed(&mut self) -> Vec<Action> {
+        let (n, at) = self.store_failures;
+        let close = self.now_ms.saturating_sub(at) <= 2 * BACKOFF_MAX_MS;
+        let n = if close { n.saturating_add(1) } else { 1 };
+        self.store_failures = (n, self.now_ms);
+        let mut out = vec![Action::Close];
+        self.lost_for(&mut out, BACKOFF_MIN_MS.saturating_mul(1 << (n - 1).min(6)).min(BACKOFF_MAX_MS));
+        self.update_status(&mut out);
+        out
+    }
+
     /// The clock went back by `back` ms: the times the engine keeps move back with it, so each wait left is as long
     /// as before (a server's `retry_after` too). The first event never counts: the engine starts at 0.
     fn clock_went_back(&mut self, back: u64) {
         self.reconnect_at_ms = self.reconnect_at_ms.saturating_sub(back);
         self.last_heard_ms = self.last_heard_ms.saturating_sub(back);
         self.last_ping_ms = self.last_ping_ms.saturating_sub(back);
+        self.store_failures.1 = self.store_failures.1.saturating_sub(back);
         for (at, _) in self.retry.values_mut() {
             // 0 means it has gone up and waits for the answer; a time stays a time (above 0) so it is still ticked for.
             if *at > 0 {
@@ -710,6 +728,10 @@ impl SyncEngine {
                         && let Some(have) = self.keyring.key_cursor(space)
                     {
                         self.pull_keys(space, have, Seq::ZERO, out);
+                    }
+                    // A sealed change is told to try again for one reason: the server can't check its signature yet.
+                    if kind == ErrorKind::Retry && self.keyring.is_private(space) {
+                        self.keyring.unregistered();
                     }
                     let n = self.retry.get(&space).map_or(0, |r| r.1).saturating_add(1);
                     let wait = RETRY_MIN_MS.saturating_mul(1 << (n - 1).min(5)).min(RETRY_MAX_MS);
@@ -1287,6 +1309,7 @@ impl SyncEngine {
             || waiting
             || self.resnapshot.contains(&space)
             || self.key_gate.contains(&space)
+            || self.keyring.is_private(space) && !self.keyring.registered()
         {
             return Ok(());
         }

@@ -175,6 +175,21 @@ fn a_discarded_change_the_server_already_had_comes_back_with_the_stream() {
     assert_eq!(s.get(space, "task", task).unwrap().unwrap().get("name"), Value::from("sent"));
 }
 
+/// The stream may bring it back before the answer to the push of its turn.
+#[test]
+fn a_discarded_change_the_stream_brings_before_the_answer_shows() {
+    let mut s = device();
+    let space = SpaceId::new_v7(1);
+    let (task, change) = s.write(space, |w| w.create("task", [("name", "kept".into())])).unwrap();
+    let sent = s.pending(space, 1).unwrap().remove(0);
+    s.discard_pending(&[change.unwrap()]).unwrap();
+    s.apply_remote(space, &[(Seq(1), sent)]).unwrap();
+    assert_eq!(s.get(space, "task", task).unwrap().unwrap().get("name"), "kept".into());
+    s.ack_duplicate(change.unwrap(), Seq(1)).unwrap();
+    assert_eq!(s.get(space, "task", task).unwrap().unwrap().get("name"), "kept".into());
+    assert_eq!(s.pending_count().unwrap(), 0);
+}
+
 #[test]
 fn a_refused_discarded_change_leaves_no_couldnt_sync_entry() {
     let mut s = device();
@@ -248,8 +263,8 @@ fn a_write_of_too_many_ops_is_refused_at_once() {
     names(&mut s, local, MAX_CHANGE_OPS + 1).unwrap();
 }
 
-/// A space the account is about to leave takes no writes that would sync, whatever others do, until it is opened again or
-/// the server lists the account's spaces after the leave.
+/// A space the account is about to leave takes no writes that would sync, whatever others do, until it is opened again
+/// or the server lists the account's spaces after the leave.
 #[test]
 fn a_closed_space_refuses_writes_until_it_is_opened_or_dropped() {
     let mut s = device();

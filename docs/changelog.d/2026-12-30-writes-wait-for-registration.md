@@ -1,0 +1,2 @@
+change: §6.5, §11: `sync_info` also says when the server didn't register this device; its changes to private spaces wait until it is registered. A device registers again with a server that lost its registration (a restore)
+why: a sealed change that reached the server before the device's registration was refused for good and undone on the device; after a restore to before the registration, private changes waited until the next token or start

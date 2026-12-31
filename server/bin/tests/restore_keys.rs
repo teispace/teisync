@@ -7,7 +7,6 @@
 
 mod common;
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,20 +43,11 @@ fn body(c: &Client, space: SpaceId, note: RecordId) -> Option<Value> {
     c.read(|s| s.get(space, "note", note)).unwrap().map(|r| r.get("body"))
 }
 
-/// The server's SQLite files, copied from `from` to `to` (the server is down).
-fn copy_db(from: &Path, to: &Path) {
-    for suffix in ["", "-wal", "-shm"] {
-        let (f, t) = (format!("{}{suffix}", from.display()), format!("{}{suffix}", to.display()));
-        let _ = std::fs::remove_file(&t);
-        if Path::new(&f).exists() {
-            std::fs::copy(&f, &t).unwrap();
-        }
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restored_private_space_gets_its_key_log_back() {
-    let mut server = common::start(SCHEMA).await;
+    // On SQLite even in the MySQL and Postgres jobs: the restore copies the database file.
+    let sqlite = common::Options { sqlite: true, ..common::Options::default() };
+    let mut server = common::start_with(SCHEMA, &sqlite).await;
     let dir = server.dir.clone();
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let tenant: TenantId = TENANT.parse().unwrap();
@@ -111,8 +101,8 @@ async fn a_restored_private_space_gets_its_key_log_back() {
     // The backup.
     let backup = dir.join("backup.db");
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
-    copy_db(&dir.join("data.db"), &backup);
-    server.restart(&common::Options::default()).await;
+    common::copy_db(&dir.join("data.db"), &backup);
+    server.restart(&sqlite).await;
     drop((a, b, c));
     let (a, b, c) = all(&server.addr);
     for d in [&a, &b, &c] {
@@ -136,16 +126,8 @@ async fn a_restored_private_space_gets_its_key_log_back() {
     // The restore: the backup put back, a new epoch, the server started again: its log has Bob in. Alice's device
     // stays away; Bob's and Carol's come back.
     assert!(server.terminate(Duration::from_secs(10)).await.is_some());
-    copy_db(&backup, &dir.join("data.db"));
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_teisync-server"))
-        .arg("new-epoch")
-        .arg(dir.join("teisync.toml"))
-        .env("TEISYNC_ALLOW_DEV_SECRETS", "1")
-        .env("RUST_LOG", "warn")
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    server.restart(&common::Options::default()).await;
+    common::restore_db(&dir, &backup);
+    server.restart(&sqlite).await;
     drop((a, b, c));
     let (b, c) = (open(&bob, 1, "b.db", &server.addr), open(&carol, 2, "c.db", &server.addr));
     live(&b).await;
