@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use teisync_server_core::ReadRoom;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, timeout_at};
 
@@ -28,6 +29,10 @@ pub struct Bounds {
     pub receive_frames: usize,
     /// Live subscriptions (windows) per connection; more are refused with `quota`.
     pub max_subscriptions: usize,
+    /// How long a window waits for room to be read before the connection is closed. It holds up nothing meanwhile. What
+    /// its account's clients take slowest is taken or cut by then: two answers of the HTTP API, 60 s for each started
+    /// 8 MiB of them.
+    pub window_wait: Duration,
 }
 
 impl Default for Bounds {
@@ -38,6 +43,7 @@ impl Default for Bounds {
             slow_send: Duration::from_secs(15),
             receive_frames: 8,
             max_subscriptions: 128,
+            window_wait: Duration::from_secs(300),
         }
     }
 }
@@ -54,7 +60,7 @@ pub(crate) enum SendError {
 /// The connection's end of the outbound queue.
 #[derive(Debug)]
 pub struct OutTx {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<Queued>,
     bytes: Arc<Semaphore>,
     budget: usize,
     wait: Duration,
@@ -64,11 +70,17 @@ pub struct OutTx {
 /// The socket's end of the outbound queue.
 #[derive(Debug)]
 pub struct OutRx {
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<Queued>,
     bytes: Arc<Semaphore>,
     budget: usize,
     slow: Arc<AtomicBool>,
+    /// What the frame last taken holds of the node's room for reads, until the next is asked for: by then the socket
+    /// has it.
+    writing: Option<ReadRoom>,
 }
+
+/// A frame, and the node's room for reads it holds when it answers one.
+type Queued = (Vec<u8>, Option<ReadRoom>);
 
 /// A queue bounded by `bounds.send_frames` and `bounds.send_bytes`.
 pub fn outbound(bounds: &Bounds) -> (OutTx, OutRx) {
@@ -78,7 +90,7 @@ pub fn outbound(bounds: &Bounds) -> (OutTx, OutRx) {
     let slow = Arc::new(AtomicBool::new(false));
     (
         OutTx { tx, bytes: bytes.clone(), budget, wait: bounds.slow_send, slow: slow.clone() },
-        OutRx { rx, bytes, budget, slow },
+        OutRx { rx, bytes, budget, slow, writing: None },
     )
 }
 
@@ -88,15 +100,21 @@ fn cost(len: usize, budget: usize) -> u32 {
 }
 
 impl OutTx {
-    /// Queues `frame`, waiting at most [`Bounds::slow_send`] for room.
+    #[cfg(test)]
     pub(crate) async fn send(&self, frame: Vec<u8>) -> Result<(), SendError> {
+        self.send_held(frame, None).await
+    }
+
+    /// Queues `frame`, waiting at most [`Bounds::slow_send`] for room in the queue; what it holds of the node's room
+    /// for reads goes with it.
+    pub(crate) async fn send_held(&self, frame: Vec<u8>, held: Option<ReadRoom>) -> Result<(), SendError> {
         let deadline = Instant::now() + self.wait;
         let permit = match timeout_at(deadline, self.bytes.acquire_many(cost(frame.len(), self.budget))).await {
             Ok(Ok(p)) => p,
             Ok(Err(_)) => return Err(SendError::Closed),
             Err(_) => return Err(self.slow()),
         };
-        match timeout_at(deadline, self.tx.send(frame)).await {
+        match timeout_at(deadline, self.tx.send((frame, held))).await {
             Ok(Ok(())) => {
                 // The receiver gives the bytes back when it takes the frame.
                 permit.forget();
@@ -105,6 +123,11 @@ impl OutTx {
             Ok(Err(_)) => Err(SendError::Closed),
             Err(_) => Err(self.slow()),
         }
+    }
+
+    /// Whether a frame of `len` bytes is queued at once.
+    pub(crate) fn has_room(&self, len: usize) -> bool {
+        self.tx.capacity() > 0 && self.bytes.available_permits() >= cost(len, self.budget) as usize
     }
 
     /// Whether either end found the device too slow.
@@ -119,13 +142,15 @@ impl OutTx {
 }
 
 impl OutRx {
-    /// The next frame; `None` once the connection is done, or at once when it was closed as too slow (what is
+    /// The next frame, once the one before is written; `None` once the connection is done, or at once when it was closed as too slow (what is
     /// still queued would only reach a device that can't keep up).
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.writing = None;
         if self.is_slow() {
             return None;
         }
-        let frame = self.rx.recv().await?;
+        let (frame, held) = self.rx.recv().await?;
+        self.writing = held;
         self.bytes.add_permits(cost(frame.len(), self.budget) as usize);
         if self.is_slow() { None } else { Some(frame) }
     }

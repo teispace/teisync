@@ -21,19 +21,26 @@
 //! [`Access::can_subscribe`]: crate::Access::can_subscribe
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::ready;
+use std::time::Duration;
 
 use teisync_client::Incoming;
 use teisync_foundation::{BucketId, BucketPos, RecordId, Seq, SpaceId, TenantId, Value};
 use teisync_schema::{Reader, Stream, SyncMode, Visibility};
 use teisync_storage::{BucketRead, BucketUpsert, Limit, Member, SpaceInfo, SpaceMode, StoreError, SyncStore};
 
-use crate::{CoreError, Server, Session, materialise};
+use tokio::time::Instant;
+
+use crate::{CoreError, ROOM_PAGES, Server, Session, materialise};
 
 /// The most spaces one subscription reads (spaces of the account that the stream applies to).
 pub const MAX_RULE_SPACES: usize = 64;
 /// Pages of a bucket one answer holds, before the device (or the gateway, for a live update) asks again from where it got
 /// to.
 const PAGES_PER_BUCKET: usize = 4;
+/// How long a read goes on, waits for room included, before storage is asked again whether the subscriber may still read.
+/// Most end sooner.
+const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// Records per page of the startup build.
 const BUILD_PAGE: u32 = 500;
 /// The parameter that names one space.
@@ -48,38 +55,93 @@ pub struct RuleAnswer {
     pub positions: Vec<(SpaceId, BucketId, BucketPos)>,
 }
 
-impl RuleAnswer {
-    /// Fits a whole answer to a connection that was sent these buckets up to `sent` already, which the device may not
-    /// have had when it asked: it goes on from where it was sent to, rather than from an earlier place it asked from.
+/// Where a subscription's pages go as they are read, one at a time ([`Server::read_rules`]), so a subscription of many
+/// buckets never sits in memory whole. A `Vec` takes them all.
+pub trait PageSink: Send {
+    /// Called before each page is read, which may hold `bytes` in memory: waits for the room. An error ends the read.
+    fn room(&mut self, bytes: u64) -> impl Future<Output = Result<(), CoreError>> + Send;
+
+    /// Takes a page, after which the device is at `at` in the bucket. An error ends the read.
+    fn page(
+        &mut self,
+        page: Incoming,
+        at: (SpaceId, BucketId, BucketPos),
+    ) -> impl Future<Output = Result<(), CoreError>> + Send;
+}
+
+impl PageSink for Vec<Incoming> {
+    fn room(&mut self, _: u64) -> impl Future<Output = Result<(), CoreError>> + Send {
+        ready(Ok(()))
+    }
+
+    fn page(
+        &mut self,
+        page: Incoming,
+        _: (SpaceId, BucketId, BucketPos),
+    ) -> impl Future<Output = Result<(), CoreError>> + Send {
+        self.push(page);
+        ready(Ok(()))
+    }
+}
+
+/// Where a connection goes on from in a bucket after an answer, when it was sent the bucket up to some place before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoOn {
+    /// From where it was sent to before, however far the answer went.
+    Sent,
+    /// From where the answer got to: the bucket began again with it, or is new to the connection.
+    Answer,
+    /// From the further of the two.
+    Further,
+}
+
+impl GoOn {
+    /// Fits an answer to a connection that was sent its bucket up to `sent` already, which the device may not have had
+    /// when it asked, by the answer's `first` page of the bucket: it goes on from where it was sent to, rather than from
+    /// an earlier place the device asked from.
     ///
-    /// Asked for from the start, the answer's first page names no removals, and the device may have records deleted
-    /// since from what it was sent before. If that page reaches commits whose removals `sent` still needs, the bucket
-    /// starts over (`reset`). Otherwise the later pages name them, and the connection goes on from `sent` even when the
-    /// answer went further. (Removals pruned from the log between the two reads aren't named: retention keeps them
-    /// for days, and the two are moments apart.)
+    /// Asked for from the start, that page names no removals, and the device may have records deleted since from what it
+    /// was sent before. If the page reaches commits whose removals `sent` still needs, the bucket starts over (`reset`).
+    /// Otherwise the later pages name them, and the connection goes on from `sent` even when the answer went further.
+    /// (Removals pruned from the log between the two reads aren't named: retention keeps them for days, and the two are
+    /// moments apart.)
+    pub fn after(first: &mut Incoming, sent: BucketPos) -> Self {
+        let Incoming::Rows { after, upto, reset, .. } = first else { return Self::Further };
+        if *reset || sent.is_start() {
+            Self::Answer
+        } else if !after.is_start() {
+            Self::Further
+        } else if upto.seq >= sent.needs_from() {
+            *reset = true;
+            Self::Answer
+        } else {
+            Self::Sent
+        }
+    }
+
+    /// The place itself, for a connection that was sent the bucket up to `sent` and now `answer`.
+    pub fn from(self, sent: BucketPos, answer: BucketPos) -> BucketPos {
+        match self {
+            Self::Sent => sent,
+            Self::Answer => answer,
+            Self::Further => sent.max(answer),
+        }
+    }
+}
+
+impl RuleAnswer {
+    /// Fits a whole answer to a connection that was sent these buckets up to `sent` already ([`GoOn::after`]).
     pub fn after(&mut self, sent: &[(SpaceId, BucketId, BucketPos)]) {
         for (space, bucket, pos) in &mut self.positions {
             let Some((_, _, sent)) = sent.iter().find(|(s, b, p)| (s, b) == (&*space, &*bucket) && !p.is_start())
             else {
                 continue;
             };
-            let first = self.msgs.iter_mut().find_map(|m| match m {
-                Incoming::Rows { space: s, bucket: b, after, upto, reset, .. } if (&*s, &*b) == (&*space, &*bucket) => {
-                    Some((*after, *upto, reset))
-                }
-                _ => None,
-            });
-            match first {
-                Some((_, _, reset)) if *reset => {}
-                Some((after, upto, reset)) if after.is_start() => {
-                    if upto.seq >= sent.needs_from() {
-                        *reset = true;
-                    } else {
-                        *pos = *sent;
-                    }
-                }
-                _ => *pos = (*pos).max(*sent),
-            }
+            let first = self
+                .msgs
+                .iter_mut()
+                .find(|m| matches!(m, Incoming::Rows { space: s, bucket: b, .. } if (s, b) == (&*space, &*bucket)));
+            *pos = first.map_or(GoOn::Further, |m| GoOn::after(m, *sent)).from(*sent, *pos);
         }
     }
 }
@@ -115,6 +177,29 @@ impl<S: SyncStore> Server<S> {
         params: &BTreeMap<String, Value>,
         positions: &[(SpaceId, BucketId, BucketPos)],
         only: Option<(SpaceId, BucketId)>,
+    ) -> Result<Option<RuleAnswer>, CoreError> {
+        let mut pages = Vec::new();
+        let answer = self.read_rules(session, id, name, params, positions, only, &mut pages).await?;
+        Ok(answer.map(|mut a| {
+            pages.append(&mut a.msgs);
+            RuleAnswer { msgs: pages, ..a }
+        }))
+    }
+
+    /// [`Server::subscribe_rules`] with each page given to `sink` as it is read; the answer's `msgs` hold only what
+    /// comes after them (the stream status, or a stream error). A read that goes on for a second asks storage, once a
+    /// second at most, whether the device and the account's place in the space are still what they were: it ends with
+    /// [`Server::still_registered`]'s error, or with `retry` for the caller to read again as things are now.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_rules(
+        &self,
+        session: &Session,
+        id: u64,
+        name: &str,
+        params: &BTreeMap<String, Value>,
+        positions: &[(SpaceId, BucketId, BucketPos)],
+        only: Option<(SpaceId, BucketId)>,
+        sink: &mut impl PageSink,
     ) -> Result<Option<RuleAnswer>, CoreError> {
         let Some(schema) = self.schema.clone() else { return Ok(None) };
         // A declared stream reads the same bucket everywhere; a visibility stream the bucket of the subscriber's
@@ -152,6 +237,7 @@ impl<S: SyncStore> Server<S> {
         };
         let mut msgs = Vec::new();
         let mut out = Vec::with_capacity(spaces.len());
+        let mut checked = Instant::now();
         for (info, member) in &spaces {
             let reader = member.as_ref().map(|m| Reader { role: m.role, account: session.account });
             // The stream and bucket this subscriber reads in this space, if it may read the collection here.
@@ -175,8 +261,9 @@ impl<S: SyncStore> Server<S> {
                 // it reads this one from the start and drops what that one gave it.
                 None => (BucketPos::START, held.count() > 0),
             };
-            let read = Read { stream, bucket, reader: reader.unwrap_or(Reader { role: 0, account: session.account }) };
-            let at = self.read_bucket(session.tenant, info.id, &read, from, reset, id, &mut msgs).await?;
+            let reader = reader.unwrap_or(Reader { role: 0, account: session.account });
+            let read = Read { stream, bucket, reader, space: info, member: member.as_ref() };
+            let at = self.read_bucket(session, &read, from, reset, id, sink, &mut checked).await?;
             out.push((info.id, bucket, at));
         }
         if only.is_none() {
@@ -233,15 +320,16 @@ impl<S: SyncStore> Server<S> {
     #[allow(clippy::too_many_arguments)]
     async fn read_bucket(
         &self,
-        t: TenantId,
-        space: SpaceId,
+        session: &Session,
         read: &Read<'_>,
         from: BucketPos,
         reset: bool,
         id: u64,
-        out: &mut Vec<Incoming>,
+        sink: &mut impl PageSink,
+        checked: &mut Instant,
     ) -> Result<BucketPos, CoreError> {
-        let Read { stream, bucket, reader } = *read;
+        let Read { stream, bucket, reader, .. } = *read;
+        let (t, space, subscriber) = (session.tenant, read.space.id, read);
         let horizon = stream.since.map(|s| s.horizon(self.clock.now_ms()));
         let mut limit = Limit { rows: self.config.pull_rows, bytes: self.config.pull_bytes };
         // A restricted collection's rows are cut to what the reader sees.
@@ -251,6 +339,11 @@ impl<S: SyncStore> Server<S> {
         while sent < PAGES_PER_BUCKET {
             // From the start there is nothing to drop: only what is in, and in the time window.
             let fresh = pos.is_start();
+            sink.room(ROOM_PAGES * u64::from(limit.bytes)).await?;
+            if checked.elapsed() >= CHECK_EVERY {
+                *checked = Instant::now();
+                self.still_reads(session, subscriber).await?;
+            }
             let read =
                 BucketRead { after: pos, present_only: fresh, min_sort: if fresh { horizon } else { None }, limit };
             let page = self.store.bucket_page(t, space, bucket, read).await?;
@@ -312,7 +405,7 @@ impl<S: SyncStore> Server<S> {
                 continue;
             }
             limit.rows = self.config.pull_rows;
-            out.push(reply);
+            sink.page(reply, (space, bucket, upto)).await?;
             sent += 1;
             pos = upto;
             if !page.more {
@@ -320,6 +413,19 @@ impl<S: SyncStore> Server<S> {
             }
         }
         Ok(pos)
+    }
+
+    /// Whether the subscriber may read on: its device is still registered, and its place in the space is what it was.
+    async fn still_reads(&self, session: &Session, read: &Read<'_>) -> Result<(), CoreError> {
+        self.still_registered(session).await?;
+        let now = self.store.membership(session.tenant, read.space.id, session.account).await?;
+        if self.access.can_subscribe(read.space, now.as_ref(), read.stream.who)
+            && now.as_ref().map(|m| m.role) == read.member.map(|m| m.role)
+        {
+            return Ok(());
+        }
+        let why = "the account's place in the space changed while it was read";
+        Err(CoreError::Refused(teisync_foundation::ErrorKind::Retry, why.into()))
     }
 
     /// Builds the buckets of every stream not built yet (one added since the last start) from the records already
@@ -398,6 +504,9 @@ struct Read<'a> {
     stream: &'a Stream,
     bucket: BucketId,
     reader: Reader,
+    space: &'a SpaceInfo,
+    /// The subscriber's membership when the read began.
+    member: Option<&'a Member>,
 }
 
 /// Whether a member with `role` may read a collection whose records are visible as `v` through a declared stream:

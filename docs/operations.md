@@ -354,6 +354,9 @@ storage.
   least-connections balancing where the load balancer offers it.
 - **Health checks.** Point the load balancer's health check at `/readyz`. Allow WebSocket upgrades on `/v1/sync`,
   with an idle timeout above 30 s (devices ping every 30 s).
+- **HTTP/1.1 to the node.** Leave the proxy's connections to the server, health checks included, on HTTP/1.1, the
+  default of Caddy, nginx and most load balancers: the listener without `[tls]` closes HTTP/2 connections, and the one
+  with `[tls]` offers HTTP/1.1 only. What the proxy speaks to its clients is its own matter.
 
 ### Deploys
 
@@ -446,6 +449,27 @@ transfers retry, and the SDKs hand the wait to the app (`Error::retry_after`, `T
   means a tenant's rates are too low for its traffic, and `scope="account"` or `"device"` is usually one misbehaving
   client. The load test in [benchmarks](benchmarks.md#rate-limits-under-a-flood-serverbintestsload_limitsrs) shows a flooding account held to
   its rate while the others keep their latency.
+
+### Memory for reads
+
+A node holds at most `[limits] read_memory_bytes` (512 MiB) for reads and answers its clients haven't taken yet, and
+one account at most `account_read_memory_bytes` (64 MiB) of it; a quarter is kept for the admin API and exports (design
+§8.4). A read that finds none free waits up to `read_wait_ms` (10 s) and is then refused with a time to come back, which
+devices do on their own.
+
+- **Sizing.** Connections, pushes and the rest of the process come on top: give the process about twice
+  `read_memory_bytes`, and lower it on a small machine or container (96 MiB is the least). Raise the account's part, not
+  only the node's, for accounts with very many devices starting at once. Below 64 MiB for an account, its windows wait
+  while one of its devices catches up: at the least (32 MiB) a window needs all of it. An eighth of the accounts' memory
+  is only for the pages devices pull, so they catch up while the HTTP API's reads fill the rest.
+- **Slow clients.** The answer of a read over HTTP has 60 s to go out for each started 8 MiB; then its connection
+  closes. File downloads and exports have no such time. An account whose clients haven't taken 17 MiB of its answers
+  waits with its next large read. A client of your own that reads large answers over a slow link should ask for smaller
+  pages, one or two at a time.
+- **Watching.** `teisync_read_reserved_bytes{pool}` is what is held now; `teisync_read_wait_seconds` counts the reads
+  that had to wait. `teisync_read_refused_total{scope="account"}` rising is usually one client that asks for much and
+  doesn't read it; `scope="node"` means the node needs more memory for reads, or more nodes; `scope="backend"` that
+  exports or admin reads run too many at once.
 
 ## Tenants and schemas
 
@@ -822,7 +846,8 @@ tenant's budget.
 Measured numbers are in [benchmarks](benchmarks.md). The database does the heavy lifting: size its disk for the
 change logs within the history window plus current records, and watch `teisync_storage_seconds` p95 and the
 database's growth (`teisync_storage_database_bytes`, `teisync_storage_table_bytes`; the "Storage growth" panel).
-Connections are cheap per node (memory per connection is bounded by `[connection]`); add nodes for connection count
+Connections are cheap per node (memory per connection is bounded by `[connection]`, and reads by
+[`read_memory_bytes`](#memory-for-reads)); add nodes for connection count
 and CPU, and database capacity for write rate.
 
 One write reads the records it changes under its space's lock, so other writes to the space wait. Two settings bound

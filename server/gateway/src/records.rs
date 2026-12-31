@@ -42,13 +42,16 @@ use axum::routing::get;
 use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
-use teisync_foundation::{DeviceId, ErrorKind, RecordId, Seq, SpaceId};
+use teisync_foundation::{DeviceId, ErrorKind, RecordId, Seq, SpaceId, TenantId};
+use teisync_merge::ChangeSet;
 use teisync_server_core::{
-    CoreError, DEFAULT_READ_PAGE, DEFAULT_SEARCH_LIMIT, MAX_READ_PAGE, Reader, RecordsQuery, SearchQuery,
+    CoreError, DEFAULT_READ_PAGE, DEFAULT_SEARCH_LIMIT, MAX_READ_PAGE, PAGE_ROOM, ReadBy, Reader, RecordsQuery,
+    SearchQuery, SeriesRest, Server,
 };
-use teisync_storage::{StoreError, SyncStore};
+use teisync_storage::{PAGE_BYTES, StoreError, SyncStore};
 
 use crate::Gateway;
+use crate::reads::{answer, answer_in_parts, reads_full};
 use crate::rest::{Allow, fail, principal_for};
 
 /// The query of a records read.
@@ -101,6 +104,7 @@ pub fn records_router<S: SyncStore, A: Authenticator, B: Bus>(gw: Arc<Gateway<S,
 /// A refused records read as HTTP (see the module docs); the admin API's read answers the same way.
 pub fn read_refusal(e: &CoreError) -> Response {
     match e {
+        CoreError::ReadsFull(full) => reads_full(full),
         CoreError::Refused(ErrorKind::NotFound, why) => fail(StatusCode::NOT_FOUND, why),
         CoreError::Refused(ErrorKind::Forbidden, why) => fail(StatusCode::FORBIDDEN, why),
         CoreError::Refused(ErrorKind::Unsupported, why) => fail(StatusCode::CONFLICT, why),
@@ -160,9 +164,13 @@ async fn read<S: SyncStore, A: Authenticator, B: Bus>(
         limit: q.limit.unwrap_or(DEFAULT_READ_PAGE),
         deleted: q.deleted,
     };
+    let room = match gw.server.reads().reserve(ReadBy::Account(p.tenant, p.account), PAGE_ROOM).await {
+        Ok(room) => room,
+        Err(full) => return reads_full(&full),
+    };
     match gw.server.read_records(p.tenant, space, Reader::Account(p.account), query).await {
         Ok(page) => match gw.server.schema() {
-            Some(schema) => axum::Json(page.json(schema)).into_response(),
+            Some(schema) => answer("application/json", page.write_json(schema, PAGE_BYTES as usize).0, room),
             None => fail(StatusCode::NOT_FOUND, "the server has no schema"),
         },
         Err(e) => read_refusal(&e),
@@ -221,17 +229,17 @@ async fn fetch<S: SyncStore, A: Authenticator, B: Bus>(
         let Some(id) = RecordId::from_slice(&k.id) else { return fail(StatusCode::BAD_REQUEST, "bad record id") };
         keys.push((teisync_foundation::CollectionId(k.coll), id));
     }
-    let got = match gw.server.fetch_records(p.tenant, space, Reader::Account(p.account), &keys).await {
+    let room = match gw.server.reads().reserve(ReadBy::Account(p.tenant, p.account), PAGE_ROOM).await {
+        Ok(room) => room,
+        Err(full) => return reads_full(&full),
+    };
+    let (got, rest) = match gw.server.begin_fetch(p.tenant, space, Reader::Account(p.account), &keys).await {
         Ok(got) => got,
         Err(e) => return read_refusal(&e),
     };
-    let mut series = Vec::with_capacity(got.series.len());
-    for (seq, cs) in got.series {
-        match pb::ChangeEnvelope::try_from(teisync_client::Envelope::Plain(cs)) {
-            Ok(change) => series.push(pb::SequencedChange { seq: seq.0, change: Some(change) }),
-            Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "a stored change is damaged"),
-        }
-    }
+    let Some(series) = series_changes(got.series) else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "a stored change is damaged");
+    };
     let page = pb::SnapshotPage {
         scope: Some(pb::Scope { space_id: space.as_bytes().to_vec(), bucket: String::new() }),
         snapshot_seq: got.as_of.0,
@@ -245,7 +253,64 @@ async fn fetch<S: SyncStore, A: Authenticator, B: Bus>(
         has_more: got.more,
         ..pb::SnapshotPage::default()
     };
-    ([(axum::http::header::CONTENT_TYPE, "application/x-protobuf")], page.encode_to_vec()).into_response()
+    let bytes = page.encode_to_vec();
+    drop(page);
+    let Some(rest) = rest else { return answer("application/x-protobuf", bytes, room) };
+    // The first record's series don't fit one answer in memory: the same message goes out in parts, whose repeated fields
+    // add up in the reader (protobuf: messages one after the other are one message). Its length goes first, so a device
+    // never takes an answer that ends early for the whole: it would let the rest of the series go.
+    let parts = SeriesParts { server: gw.server.clone(), tenant: p.tenant, space, rest };
+    let mut length = 0;
+    let mut measured = parts.clone();
+    loop {
+        match measured.next().await {
+            Ok(Some(part)) => length += part.encoded_len(),
+            Ok(None) => break,
+            Err(e) => return read_refusal(&e),
+        }
+    }
+    let parts = futures_util::stream::try_unfold(parts, |mut parts| async {
+        let part = parts.next().await.map_err(|e| {
+            tracing::warn!(kind = e.kind().code(), error = %e, "a fetch's series couldn't be read to the end");
+            std::io::Error::other("the series couldn't be read")
+        })?;
+        Ok(part.map(|part| (part.encode_to_vec(), parts)))
+    });
+    answer_in_parts("application/x-protobuf", bytes, (parts, length), room)
+}
+
+/// The series of a fetch's first record, a part of the answer at a time.
+struct SeriesParts<S> {
+    server: Arc<Server<S>>,
+    tenant: TenantId,
+    space: SpaceId,
+    rest: SeriesRest,
+}
+
+impl<S> Clone for SeriesParts<S> {
+    fn clone(&self) -> Self {
+        Self { server: self.server.clone(), rest: self.rest.clone(), ..*self }
+    }
+}
+
+impl<S: SyncStore> SeriesParts<S> {
+    async fn next(&mut self) -> Result<Option<teisync_proto::pb::SnapshotPage>, CoreError> {
+        let Some(changes) = self.server.rest_of_series(self.tenant, self.space, &mut self.rest).await? else {
+            return Ok(None);
+        };
+        let kv_changes = series_changes(changes).ok_or(CoreError::Encode)?;
+        Ok(Some(teisync_proto::pb::SnapshotPage { kv_changes, ..Default::default() }))
+    }
+}
+
+/// Changes of series as a fetch's `kv_changes`; `None` when one doesn't encode.
+fn series_changes(changes: Vec<(Seq, ChangeSet)>) -> Option<Vec<teisync_proto::pb::SequencedChange>> {
+    use teisync_proto::pb;
+    let change = |(seq, cs): (Seq, _)| {
+        let change = pb::ChangeEnvelope::try_from(teisync_client::Envelope::Plain(cs)).ok()?;
+        Some(pb::SequencedChange { seq: seq.0, change: Some(change) })
+    };
+    changes.into_iter().map(change).collect()
 }
 
 /// `POST /v1/spaces/{space}/fetch` with `month_buckets` (a private space, load by recency): one page of the sealed
@@ -276,6 +341,10 @@ async fn fetch_months<S: SyncStore, A: Authenticator, B: Bus>(
             Err(_) => return fail(StatusCode::BAD_REQUEST, "bad page token"),
         },
     };
+    let room = match gw.server.reads().reserve(ReadBy::Account(p.tenant, p.account), PAGE_ROOM).await {
+        Ok(room) => room,
+        Err(full) => return reads_full(&full),
+    };
     let got = match gw.server.fetch_months(p.tenant, space, p.account, &months, Seq(after), asked.limit).await {
         Ok(got) => got,
         Err(e) => return read_refusal(&e),
@@ -297,7 +366,9 @@ async fn fetch_months<S: SyncStore, A: Authenticator, B: Bus>(
         changes,
         ..pb::SnapshotPage::default()
     };
-    ([(axum::http::header::CONTENT_TYPE, "application/x-protobuf")], page.encode_to_vec()).into_response()
+    let bytes = page.encode_to_vec();
+    drop(page);
+    answer("application/x-protobuf", bytes, room)
 }
 
 /// Searches a space's records.
@@ -342,9 +413,13 @@ async fn search<S: SyncStore, A: Authenticator, B: Bus>(
     let Ok(Query(q)) = query else { return fail(StatusCode::BAD_REQUEST, "bad query") };
     let Ok(space) = space.parse::<SpaceId>() else { return fail(StatusCode::BAD_REQUEST, "bad space id") };
     let query = SearchQuery { collection: &collection, text: &q.q, limit: q.limit.unwrap_or(DEFAULT_SEARCH_LIMIT) };
+    let room = match gw.server.reads().reserve(ReadBy::Account(p.tenant, p.account), PAGE_ROOM).await {
+        Ok(room) => room,
+        Err(full) => return reads_full(&full),
+    };
     match gw.server.search_records(p.tenant, space, Reader::Account(p.account), query).await {
         Ok(page) => match gw.server.schema() {
-            Some(schema) => axum::Json(page.json(schema)).into_response(),
+            Some(schema) => answer("application/json", page.write_json(schema, PAGE_BYTES as usize).0, room),
             None => fail(StatusCode::NOT_FOUND, "the server has no schema"),
         },
         Err(e) => read_refusal(&e),
