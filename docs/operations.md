@@ -459,8 +459,9 @@ devices do on their own.
 
 - **Sizing.** Connections, pushes and the rest of the process come on top: give the process about twice
   `read_memory_bytes`, and lower it on a small machine or container (96 MiB is the least). Raise the account's part, not
-  only the node's, for accounts with very many devices starting at once. An eighth of the accounts' memory is only for
-  the pages devices pull, so they catch up while the HTTP API's reads fill the rest.
+  only the node's, for accounts with very many devices starting at once. Below 64 MiB for an account, its windows wait
+  while one of its devices catches up: at the least (32 MiB) a window needs all of it. An eighth of the accounts' memory
+  is only for the pages devices pull, so they catch up while the HTTP API's reads fill the rest.
 - **Slow clients.** The answer of a read over HTTP has 60 s to go out for each started 8 MiB; then its connection
   closes. File downloads and exports have no such time. An account whose clients haven't taken 17 MiB of its answers
   waits with its next large read. A client of your own that reads large answers over a slow link should ask for smaller

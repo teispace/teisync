@@ -793,7 +793,7 @@ pub(crate) struct Limits {
     pub max_body_bytes: Option<usize>,
     /// What the node holds in memory for reads and answers not sent yet; a quarter is the admin API's.
     pub read_memory_bytes: Option<u64>,
-    /// What one account's reads hold of it.
+    /// What one account's reads hold of it. Below 64 MiB, its windows wait while one of its devices catches up.
     pub account_read_memory_bytes: Option<u64>,
     /// How long a read waits for memory before it is refused (ms).
     pub read_wait_ms: Option<u64>,
