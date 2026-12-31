@@ -40,6 +40,8 @@ use governor::state::{InMemoryState, NotKeyed};
 use governor::{NotUntil, Quota, RateLimiter};
 use teisync_foundation::{AccountId, Clock, DeviceId, TenantId};
 
+use crate::ReadLimits;
+
 /// A rate: `per_sec` requests a second, at most `burst` saved up. `per_sec == 0` turns the limit off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rate {
@@ -255,6 +257,8 @@ pub struct Limits {
     pub admin: ScopeRates,
     /// A tenant's own rates, in place of the ones above, per operation (the IP scope is always the one above).
     pub tenants: BTreeMap<TenantId, BTreeMap<Op, ScopeRates>>,
+    /// What a node holds in memory for reads, and one account of it.
+    pub reads: ReadLimits,
     /// The largest frame a device may send, in bytes.
     pub max_frame_bytes: usize,
     /// The largest change, in stored bytes; a larger one is refused with `too_large`.
@@ -297,6 +301,7 @@ impl Default for Limits {
             connect: ScopeRates { ip: off, connection: off, device: r(2, 20), account: r(10, 100), tenant: off },
             admin: ScopeRates::account_tenant(off, off),
             tenants: BTreeMap::new(),
+            reads: ReadLimits::default(),
             max_frame_bytes: 8 << 20,
             max_change_bytes: 1 << 20,
             max_change_ops: teisync_merge::MAX_CHANGE_OPS,

@@ -24,7 +24,7 @@ teisync-wire.workspace = true
 teisync-schema.workspace = true
 teisync-storage.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "macros"] }
+tokio = { workspace = true, features = ["sync", "macros", "time"] }
 tracing.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
@@ -35,7 +35,7 @@ teisync-schema = { workspace = true, features = ["conformance"] }
 teisync-crypto.workspace = true
 teisync-storage-sqlite.workspace = true
 teisync-store.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
 
 [lints]
 workspace = true

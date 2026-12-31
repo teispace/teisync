@@ -26,19 +26,18 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::get;
 use serde::Deserialize;
 use teisync_auth::Authenticator;
 use teisync_bus::Bus;
 use teisync_foundation::{RecordId, SpaceId};
-use teisync_gateway::{RequestId, read_refusal};
+use teisync_gateway::{RequestId, answer, read_refusal};
 use teisync_server_core::{DEFAULT_READ_PAGE, DEFAULT_SEARCH_LIMIT, Reader, RecordsQuery, SearchQuery};
-use teisync_storage::SyncStore;
+use teisync_storage::{PAGE_BYTES, SyncStore};
 
 use crate::admin::{Admin, fail, parse};
 
@@ -138,24 +137,29 @@ async fn search_records<S: SyncStore, A: Authenticator, B: Bus>(
         Err(r) => return r,
     };
     let query = SearchQuery { collection: &collection, text: &text, limit };
+    let room = match a.read_room().await {
+        Ok(room) => room,
+        Err(r) => return r,
+    };
     let page = match a.gw.server.search_records(tenant, space, reader, query).await {
         Ok(p) => p,
         Err(e) => return read_refusal(&e),
     };
     let Some(schema) = a.gw.server.schema() else { return fail(StatusCode::NOT_FOUND, "the server has no schema") };
-    let body = page.json(schema);
+    let (body, written) = page.write_json(schema, PAGE_BYTES as usize);
     // Never the values, the subject or what was searched for: which collection, how many hits, and for whom.
     let on_behalf_of = match reader {
         Reader::Account(account) => Some(account.to_string()),
         _ => None,
     };
     let detail = serde_json::json!({
-        "collection": body["collection"],
-        "records": page.hits.len(),
+        "collection": schema.by_id(page.coll).map_or_else(|| page.coll.0.to_string(), |c| c.name.clone()),
+        "records": written,
         "on_behalf_of": on_behalf_of,
     });
     a.audit(rid, Some(tenant), "records.search", space, detail).await;
-    Json(body).into_response()
+    drop(page);
+    answer("application/json", body, room)
 }
 
 /// What a search found (`teisync_server_core::SearchPage::json`).
@@ -232,25 +236,30 @@ async fn read_records<S: SyncStore, A: Authenticator, B: Bus>(
         Err(r) => return r,
     };
     let query = RecordsQuery { collection: &collection, after, limit, deleted };
+    let room = match a.read_room().await {
+        Ok(room) => room,
+        Err(r) => return r,
+    };
     let page = match a.gw.server.read_records(tenant, space, reader, query).await {
         Ok(p) => p,
         Err(e) => return read_refusal(&e),
     };
     let Some(schema) = a.gw.server.schema() else { return fail(StatusCode::NOT_FOUND, "the server has no schema") };
-    let body = page.json(schema);
+    let (body, written) = page.write_json(schema, PAGE_BYTES as usize);
     // Never the values, never the subject: which collection, how many records, and for whom.
     let on_behalf_of = match reader {
         Reader::Account(account) => Some(account.to_string()),
         _ => None,
     };
     let detail = serde_json::json!({
-        "collection": body["collection"],
-        "records": page.records.len(),
+        "collection": schema.by_id(page.coll).map_or_else(|| page.coll.0.to_string(), |c| c.name.clone()),
+        "records": written,
         "deleted": deleted,
         "on_behalf_of": on_behalf_of,
     });
     a.audit(rid, Some(tenant), "records.read", space, detail).await;
-    Json(body).into_response()
+    drop(page);
+    answer("application/json", body, room)
 }
 
 /// A page of records (`teisync_server_core::RecordsPage::json`).

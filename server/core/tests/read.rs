@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use teisync_client::Envelope;
 use teisync_foundation::{
-    AccountId, CollectionId, ErrorKind, FieldTag, RecordId, SpaceId, SystemClock, TenantId, Value,
+    AccountId, CollectionId, ErrorKind, FieldTag, Points, RecordId, SeriesKey, SpaceId, SystemClock, TenantId, Value,
 };
 use teisync_merge::{Op, Record};
 use teisync_schema::Schema;
@@ -246,4 +246,73 @@ fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", m
     let got = server.fetch_records(tenant, space, Reader::Account(reader), &[(NOTE, old)]).await.unwrap();
     assert_eq!((got.as_of.0, got.records.len()), (8, 2));
     assert_eq!(got.records[1].get(FieldTag(2)), Some(Value::I64(5)));
+}
+
+/// The same when the record's series are too long for the answer: a change that comes in while it is read has it read
+/// again, and the series' parts hold the log up to the answer's seq.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_with_a_long_series_holds_the_log_up_to_its_seq() {
+    const TRACK: CollectionId = CollectionId(2);
+    let path = std::env::temp_dir().join(format!("teisync-read-{}.db", uuid::Uuid::new_v4()));
+    let store = Arc::new(SqliteStore::open(&path).await.unwrap());
+    store.migrate().await.unwrap();
+    let schema = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" }, likes = { tag = 2, type = "i64", merge = "counter" } }
+[collections.track]
+id = 2
+kind = "append"
+parent = "note"
+"#;
+    let schema = Arc::new(Schema::from_toml(schema).unwrap());
+    let busy = Arc::new(Busy::default());
+    let plain = || Server::new(store.clone(), Some(schema.clone()), Arc::new(SystemClock));
+    let server = plain().with_access(busy.clone());
+    let (tenant, account, space) = (TenantId::new_random(), AccountId::new_random(), SpaceId::new_v7(1));
+    let new = NewSpace {
+        account: None,
+        capped: false,
+        id: space,
+        kind: "notes".into(),
+        mode: SpaceMode::Readable,
+        parent: None,
+        created_ms: 1,
+        members: vec![Member { account, role: ROLE_READER, state: MemberState::Active }],
+    };
+    server.store().create_space(tenant, new).await.unwrap();
+    let note = RecordId::new_v7(1);
+    let create = Op::Create { coll: NOTE, rec: note, fields: vec![(FieldTag(1), Value::from("a note"))] };
+    server.write_as_server(tenant, space, vec![create]).await.unwrap();
+    // Steps no coding shortens: about 270 KB a chunk.
+    let mut x = 1_u64;
+    let mut noise = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x as i64
+    };
+    let points = Points::new(2, (0..30_000).flat_map(|i| [i, noise()]).collect()).unwrap();
+    let chunk = async || {
+        server.append_series(tenant, space, SeriesKey { coll: TRACK, parent: note }, &points).await.unwrap();
+    };
+    for _ in 0..35 {
+        chunk().await;
+    }
+    assert!(busy.server.set(plain()).is_ok() && busy.like.set((tenant, note)).is_ok());
+
+    busy.left.store(1, std::sync::atomic::Ordering::Relaxed);
+    let (page, rest) = server.begin_fetch(tenant, space, Reader::Account(account), &[(NOTE, note)]).await.unwrap();
+    // The create, the chunks, and the like that came in.
+    assert_eq!((page.as_of.0, page.records.len(), page.series.len()), (37, 1, 0));
+    assert_eq!(page.records[0].get(FieldTag(2)), Some(Value::I64(1)));
+    chunk().await;
+    let (mut rest, mut seqs) = (rest.unwrap(), Vec::new());
+    while let Some(part) = server.rest_of_series(tenant, space, &mut rest).await.unwrap() {
+        seqs.extend(part.into_iter().map(|(seq, _)| seq.0));
+    }
+    seqs.sort_unstable();
+    assert_eq!(seqs, (2..=36).collect::<Vec<_>>());
+    let _ = std::fs::remove_file(&path);
 }

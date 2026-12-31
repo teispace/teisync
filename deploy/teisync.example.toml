@@ -82,6 +82,11 @@ listen = "0.0.0.0:9464"
 # max_account_file_bytes = 5368709120    # file bytes an account commits, unless the backend set its own
 #                                        # (PUT /v1/admin/accounts/{account}/quota)
 # max_body_bytes = 4194304         # largest JSON request body (413 above); file bytes have their own limit
+# read_memory_bytes = 536870912    # what this node holds in memory for reads and answers not sent yet (96 MiB or more);
+#                                  # a quarter is the admin API's and exports'
+# account_read_memory_bytes = 67108864   # what one account's reads hold of it (32 MiB to three quarters of it);
+#                                  # below 64 MiB, its windows wait while one of its devices catches up
+# read_wait_ms = 10000             # a read with no memory free waits this long, then comes again later (100 to 20000)
 # [limits.push]       # scopes: ip, connection, device, account, tenant (ip is off by default everywhere)
 # ip = { per_sec = 0, burst = 0 }
 # connection = { per_sec = 20, burst = 100 }

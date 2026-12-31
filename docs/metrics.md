@@ -51,6 +51,14 @@ Every name is prefixed `teisync_`. Counters end in `_total`; histograms have `_b
 | `snapshot_pages_total` | counter | | Bootstrap snapshot pages sent to devices behind the floor |
 | `snapshot_records_total` | counter | | Records and kv entries in those pages |
 
+### Memory for reads
+
+| Metric | Type | Labels | What |
+|---|---|---|---|
+| `read_reserved_bytes` | gauge | `pool` (`accounts`, `backend`) | Memory held for reads and for answers the socket hasn't taken yet (design §8.4); at most `limits.read_memory_bytes` in all, but for single records larger than a page |
+| `read_wait_seconds` | histogram | | How long a read that found no memory free waited, whether it got some or not (0.5 ms to 16 s) |
+| `read_refused_total` | counter | `scope` (`account`, `node`, `backend`) | Reads refused after `limits.read_wait_ms`: the account's own reads held its share, all accounts together held theirs, or the admin API's did |
+
 ### HTTP and files
 
 | Metric | Type | Labels | What |

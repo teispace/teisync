@@ -298,8 +298,12 @@ async fn two_devices_meet_through_the_server() {
     }
 
     // The server's materialised record agrees.
-    let page =
-        w.server.store().snapshot_page(w.tenant, space, teisync_foundation::CollectionId(1), None, 10).await.unwrap();
+    let page = w
+        .server
+        .store()
+        .snapshot_page(w.tenant, space, teisync_foundation::CollectionId(1), None, Limit::page(10))
+        .await
+        .unwrap();
     assert_eq!(page.records.len(), 1);
     let head = w.server.store().space_head(w.tenant, space).await.unwrap().seq;
     assert_eq!(head, Seq(3));
@@ -408,8 +412,12 @@ async fn private_space_converges_and_the_server_holds_ciphertext_only() {
         assert!(!contains(b, "SECRET-NOTE-BODY") && !contains(b, "MIDNIGHT-MEETING-PLACE"));
         assert!(postcard::from_bytes::<teisync_crypto::sealed::SealedChange>(b).is_ok());
     }
-    let page =
-        w.server.store().snapshot_page(w.tenant, space, teisync_foundation::CollectionId(1), None, 10).await.unwrap();
+    let page = w
+        .server
+        .store()
+        .snapshot_page(w.tenant, space, teisync_foundation::CollectionId(1), None, Limit::page(10))
+        .await
+        .unwrap();
     assert_eq!(page.records.len(), 0);
 }
 
@@ -1413,7 +1421,7 @@ async fn the_server_checks_series_ops() {
         Err(teisync_server_core::CoreError::Refused(ErrorKind::NotFound, _))
     ));
     // The server materialised the ride and nothing of its track.
-    let page = w.server.store().snapshot_page(w.tenant, space, TRACK, None, 10).await.unwrap();
+    let page = w.server.store().snapshot_page(w.tenant, space, TRACK, None, Limit::page(10)).await.unwrap();
     assert_eq!(page.records.len(), 0);
 }
 
@@ -1963,7 +1971,8 @@ async fn deleted_records_expire_from_trash() {
     w.clock.store(21_000 + DAY, Ordering::Relaxed);
     assert_eq!(w.server.expire_trash(w.tenant, &info, w.now(), 100).await.unwrap(), 1);
     assert_eq!(w.server.expire_trash(w.tenant, &info, w.now(), 100).await.unwrap(), 0, "once");
-    let left = w.server.store().snapshot_page(w.tenant, space, CollectionId(1), None, 10).await.unwrap().records;
+    let left =
+        w.server.store().snapshot_page(w.tenant, space, CollectionId(1), None, Limit::page(10)).await.unwrap().records;
     assert_eq!(left.iter().map(|r| r.key.rec).collect::<Vec<_>>(), vec![kept]);
     assert_eq!(w.stored_bodies(space).await.len(), 3, "the log is left alone");
 
@@ -2521,7 +2530,7 @@ async fn an_unknown_field_state_passes_through_a_snapshot_page() {
     let stored = |w: &World| {
         let (store, tenant) = (w.server.store().clone(), w.tenant);
         async move {
-            let page = store.snapshot_page(tenant, space, CollectionId(1), None, 10).await.unwrap();
+            let page = store.snapshot_page(tenant, space, CollectionId(1), None, Limit::page(10)).await.unwrap();
             (page.records[0].key, postcard::from_bytes::<Record>(&page.records[0].body).unwrap())
         }
     };

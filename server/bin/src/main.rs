@@ -523,7 +523,8 @@ async fn serve<S: SyncStore, B: Bus>(
     if let Some(objects) = objects {
         app = app.merge(objects);
     }
-    let app = app.layer(axum::middleware::from_fn(observe));
+    let app =
+        app.layer(axum::middleware::from_fn(teisync_gateway::send_deadline)).layer(axum::middleware::from_fn(observe));
     let listener = IdleListener::new(bind(config.listen).await?, timeouts.connection_idle);
     if let Some(tls) = &config.tls {
         let listener = TlsListener::new(listener, teisync_gateway::tls_server_config(&tls.files())?);

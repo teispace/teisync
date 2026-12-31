@@ -102,6 +102,9 @@ pub struct Metrics {
     notify_scheduled_overdue: Gauge,
     notify_scheduled_fired: Family<L1, Counter>,
     tenants: Family<ResidencyL, Gauge>,
+    read_reserved: Family<L1, Gauge>,
+    read_wait_seconds: Histogram,
+    read_refused: Family<L1, Counter>,
 }
 
 static METRICS: LazyLock<Metrics> = LazyLock::new(Metrics::new);
@@ -198,6 +201,9 @@ impl Metrics {
             notify_scheduled_overdue: Gauge::default(),
             notify_scheduled_fired: Family::default(),
             tenants: Family::default(),
+            read_reserved: Family::default(),
+            read_wait_seconds: latency(),
+            read_refused: Family::default(),
         };
         let r = &mut registry;
         r.register("connections_open", "Open sync connections", m.connections_open.clone());
@@ -399,6 +405,23 @@ impl Metrics {
             m.notify_scheduled_fired.clone(),
         );
         r.register("tenants", "Configured tenants, by residency label (`none` when unlabelled)", m.tenants.clone());
+        r.register_with_unit(
+            "read_reserved",
+            "Memory reserved for reads and their answers until the socket takes them, by pool (accounts, backend)",
+            Unit::Bytes,
+            m.read_reserved.clone(),
+        );
+        r.register_with_unit(
+            "read_wait",
+            "How long reads that found no memory free waited for some",
+            Unit::Seconds,
+            m.read_wait_seconds.clone(),
+        );
+        r.register(
+            "read_refused",
+            "Reads refused because no memory came free in time, by scope (account, node, backend)",
+            m.read_refused.clone(),
+        );
         Self { registry, ..m }
     }
 
@@ -408,6 +431,21 @@ impl Metrics {
         // Writing to a String can't fail.
         let _ = encode(&mut out, &self.registry);
         out
+    }
+
+    /// Reads hold `bytes` now in `pool` (`accounts` or `backend`).
+    pub fn reads_held(&self, pool: &'static str, bytes: u64) {
+        self.read_reserved.get_or_create(&[("pool", pool)]).set(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+
+    /// A read waited this long for memory.
+    pub fn read_waited(&self, took: Duration) {
+        self.read_wait_seconds.observe(took.as_secs_f64());
+    }
+
+    /// A read was refused: no memory in `scope` came free in time.
+    pub fn read_refused(&self, scope: &'static str) {
+        self.read_refused.get_or_create(&[("scope", scope)]).inc();
     }
 
     /// One bootstrap snapshot page with `records` records and kv entries went to a device.
