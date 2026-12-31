@@ -394,3 +394,19 @@ async fn a_write_that_succeeds_while_leaving_is_never_lost() {
         taken
     });
 }
+
+/// Off line the call writes nothing, since the copies could win over what the account's other devices did meanwhile. It
+/// says what is left to move, and goes on once connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_waits_until_the_device_is_connected() {
+    let (_server, a, _b, group, own, n) = a_group_to_leave().await;
+    a.stop();
+    eventually("alice's device stopped", || *a.status().borrow() == teisync::SyncStatus::Stopped).await;
+    let out = a.leave_with(group, own, Duration::from_millis(300)).await.unwrap();
+    assert_eq!((out.moved, out.pending, out.refused, out.left), (0, 1, 0, false));
+    assert_eq!((live_notes(&a, group), live_notes(&a, own)), (vec![n], vec![]));
+    a.start();
+    let out = a.leave_with(group, own, Duration::from_secs(60)).await.unwrap();
+    assert_eq!((out.moved, out.pending, out.refused, out.left), (1, 0, 0, true));
+    assert_eq!(live_notes(&a, own), vec![n]);
+}

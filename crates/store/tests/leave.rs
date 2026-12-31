@@ -509,3 +509,17 @@ fn a_refused_copy_still_shown_counts_for_good() {
     }
     assert_eq!(s.refused_copies(team, mine).unwrap(), 1);
 }
+
+/// A move that waits for the server marks a record only once no change with its copy is in the outbox any more.
+#[test]
+fn a_record_is_not_marked_while_its_copy_waits() {
+    let (mut s, alice, team, mine) = linked();
+    let (id, _) = s.write(team, |w| w.create("note", [("body", "a".into())])).unwrap();
+    s.copy_records(team, mine, &[note(id)]).unwrap();
+    let mark = |s: &mut Store| s.mark_moved_of(team, mine, Author::Account(alice), &[note(id)]).unwrap();
+    assert_eq!(mark(&mut s), 0);
+    assert_eq!(s.records_created_by(team, Author::Account(alice)).unwrap(), [note(id)]);
+    let copy = s.pending(mine, 10).unwrap().remove(0);
+    s.ack(copy.change_id, teisync_foundation::Seq(1)).unwrap();
+    assert_eq!(mark(&mut s), 1);
+}

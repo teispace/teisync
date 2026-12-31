@@ -169,7 +169,7 @@ impl Client {
     }
 
     /// Waits until this device is connected and has read the logs of `spaces` up to where the server was then. `false`
-    /// when `deadline` passed first, or sync is off.
+    /// when `deadline` passed first, or the server removed this device. Sync that is off may just be starting.
     async fn catch_up(&self, spaces: &[SpaceId], deadline: Option<tokio::time::Instant>) -> Result<bool, Error> {
         loop {
             let status = *self.status.borrow();
@@ -180,8 +180,7 @@ impl Client {
             if status == SyncStatus::Live && !behind {
                 return Ok(true);
             }
-            let off = matches!(status, SyncStatus::Stopped | SyncStatus::Revoked);
-            if off || self.pause(spaces, behind, deadline).await {
+            if status == SyncStatus::Revoked || self.pause(spaces, behind, deadline).await {
                 return Ok(false);
             }
         }
