@@ -1764,6 +1764,11 @@ struct RandomMove {
     /// Notes with a copy this device knows nothing about. It gets the source's counts and the elements it lacks, as from
     /// older builds, so nobody writes on it, or takes an element out in the source.
     unknown: Vec<bool>,
+    /// The device that does the moving. The second does while the first is away.
+    lead: usize,
+    /// Notes the first device counted on in the source, or took an element out of, before it went away, and the source
+    /// didn't hear of it in time: a count may be lowered again then, and the element stay.
+    loose: BTreeSet<usize>,
     /// The most KiB of text.
     kib: usize,
 }
@@ -1814,6 +1819,8 @@ impl RandomMove {
             off: BTreeSet::new(),
             back: BTreeSet::new(),
             unknown: vec![false; n],
+            lead: 0,
+            loose: BTreeSet::new(),
             kib,
             rand,
         };
@@ -1916,24 +1923,74 @@ impl RandomMove {
     }
 
     /// Before the move the notes go to the target, on to a third space and back to the source, and are counted on in
-    /// each.
+    /// each. Either device takes them, now and then from where the other has yet to write their tombstones.
     async fn trip(&mut self) {
         let me = teisync_store::Author::Account(self.w.devs[0].account);
+        let mut late: Option<(usize, SpaceId, SpaceId)> = None;
         for (a, b) in [(self.from, self.to), (self.to, self.third), (self.third, self.from)] {
             for _ in 0..self.rand.below(2 * self.ids.len()) {
                 let n = self.rand.below(self.ids.len());
                 self.tally(0, a, n);
             }
-            self.w.act(0, Event::LocalWrite(a)).await;
+            self.sync().await;
+            let i = late.map_or_else(|| self.rand.below(2), |(other, ..)| 1 - other);
+            let leaves = b != self.from && late.is_none() && self.rand.one_in(2);
             for _ in 0..3 {
                 self.w.later(1);
-                self.w.copy(0, a, b, |_, _| ());
+                self.w.copy(i, a, b, |_, _| ());
                 self.w.later(1);
-                assert_eq!(self.w.mark(0, a, b).await.1, 0);
+                if !leaves {
+                    assert_eq!(self.w.mark(i, a, b).await.1, 0);
+                }
             }
-            assert_eq!(self.w.devs[0].store.left_to_move(a, b, me).unwrap(), 0);
+            if leaves {
+                late = Some((i, a, b));
+            } else {
+                assert_eq!(self.w.devs[i].store.left_to_move(a, b, me).unwrap(), 0);
+                if let Some((i, a, b)) = late.take() {
+                    self.w.later(1);
+                    assert_eq!(self.w.mark(i, a, b).await.1, 0);
+                    assert_eq!(self.w.devs[i].store.left_to_move(a, b, me).unwrap(), 0);
+                }
+            }
+            self.sync().await;
         }
         (self.gone, self.off, self.back) = Default::default();
+    }
+
+    /// The first device copies what it just wrote, and its connection ends between the copies and those writes. The
+    /// second, which has read both logs, goes on with the move until the first is back.
+    async fn hand_over(&mut self) {
+        use teisync_merge::Op::{MapSetAdd, SetAdd};
+
+        let (from, to) = (self.from, self.to);
+        self.sync().await;
+        for _ in 0..self.rand.below(20) {
+            let n = self.rand.below(self.ids.len());
+            if self.live(0, from, n) {
+                self.trashed[n] = false;
+                self.tally(0, from, n);
+            }
+        }
+        self.w.later(1);
+        self.w.copy(0, from, to, |_, _| ());
+        self.w.act(0, Event::LocalWrite(to)).await;
+        let s = &self.w.devs[0].store;
+        let (sent, unheard) = (s.pending(to, 1).unwrap().is_empty(), s.pending(from, 1_000).unwrap());
+        if !sent || s.refused_copies(from, to).unwrap() > 0 {
+            return;
+        }
+        let counts = unheard.iter().flat_map(|cs| &cs.ops).filter(|op| !matches!(op, SetAdd { .. } | MapSetAdd { .. }));
+        let loose: BTreeSet<_> = counts.filter_map(teisync_merge::Op::record).collect();
+        self.loose.extend((0..self.ids.len()).filter(|n| loose.contains(&self.ids[*n])));
+        self.w.disconnect(0);
+        self.lead = 1;
+        for _ in 0..=self.rand.below(3) {
+            self.w.act(1, Event::CatchUp(from)).await;
+            self.w.act(1, Event::CatchUp(to)).await;
+            self.round().await;
+        }
+        self.lead = 0;
         self.sync().await;
     }
 
@@ -2065,11 +2122,11 @@ impl RandomMove {
     /// loss, as any two offline writes are. So is what it puts in Trash.
     async fn edit(&mut self) {
         for _ in 0..self.rand.below(6) {
-            let (i, n) = (self.rand.below(2), self.rand.below(self.ids.len()));
+            let (i, n) = (self.lead.max(self.rand.below(2)), self.rand.below(self.ids.len()));
             let from = self.rand.one_in(2);
             let space = if from { self.from } else { self.to };
             let online = self.w.devs[0].online && self.w.devs[1].online;
-            if from && i == 1 && !(online && self.live(0, space, n)) {
+            if from && i == 1 && self.lead == 0 && !(online && self.live(0, space, n)) {
                 continue;
             }
             if online && self.rand.one_in(4) {
@@ -2222,15 +2279,15 @@ impl RandomMove {
         }
     }
 
-    /// One round of `Client::leave_with` on the first device, with writes and stops in between. Whether nothing is
+    /// One round of `Client::leave_with` on the device that leads, with writes and stops in between. Whether nothing is
     /// left.
     async fn round(&mut self) -> bool {
-        let (from, to) = (self.from, self.to);
-        let me = teisync_store::Author::Account(self.w.devs[0].account);
-        let records = self.w.devs[0].store.records_created_by(from, me).unwrap();
-        for chunk in self.w.devs[0].store.move_chunks(from, to, &records).unwrap() {
+        let (from, to, lead) = (self.from, self.to, self.lead);
+        let me = teisync_store::Author::Account(self.w.devs[lead].account);
+        let records = self.w.devs[lead].store.records_created_by(from, me).unwrap();
+        for chunk in self.w.devs[lead].store.move_chunks(from, to, &records).unwrap() {
             self.w.later(1);
-            self.w.devs[0].store.copy_records(from, to, &chunk).unwrap();
+            self.w.devs[lead].store.copy_records(from, to, &chunk).unwrap();
             if self.rand.one_in(3) {
                 self.edit().await;
             }
@@ -2239,29 +2296,29 @@ impl RandomMove {
             }
         }
         self.w.later(1);
-        self.w.devs[0].store.finish_moved(from, to, me).unwrap();
+        self.w.devs[lead].store.finish_moved(from, to, me).unwrap();
         if self.rand.one_in(3) {
             self.edit().await;
         }
-        if !self.w.devs[0].online {
+        if !self.w.devs[lead].online {
             return false;
         }
-        self.w.act(0, Event::LocalWrite(to)).await;
-        self.w.act(0, Event::CatchUp(to)).await;
-        let s = &self.w.devs[0].store;
+        self.w.act(lead, Event::LocalWrite(to)).await;
+        self.w.act(lead, Event::CatchUp(to)).await;
+        let s = &self.w.devs[lead].store;
         if s.refused_copies(from, to).unwrap() > 0 || !s.pending(to, 1).unwrap().is_empty() {
             return false;
         }
         for chunk in records.chunks(teisync_store::LEAVE_CHUNK) {
             self.w.later(1);
-            self.w.devs[0].store.mark_moved_of(from, to, me, chunk).unwrap();
+            self.w.devs[lead].store.mark_moved_of(from, to, me, chunk).unwrap();
             if self.rand.one_in(3) {
                 self.edit().await;
             }
         }
-        self.w.act(0, Event::LocalWrite(from)).await;
-        self.w.act(0, Event::CatchUp(from)).await;
-        let s = &self.w.devs[0].store;
+        self.w.act(lead, Event::LocalWrite(from)).await;
+        self.w.act(lead, Event::CatchUp(from)).await;
+        let s = &self.w.devs[lead].store;
         let refused = s.refused_copies(from, to).unwrap() + s.refused_marks(from, to).unwrap();
         s.left_to_move(from, to, me).unwrap() + refused == 0
     }
@@ -2286,7 +2343,7 @@ impl RandomMove {
                     continue;
                 }
                 let (got, want) = (Tallies::of(&row), self.tallies[i].clone().tidy());
-                if got != want {
+                if got != want && !self.loose.contains(&i) {
                     wrong.push(format!("device {d}: note {i} has {got:?}, not {want:?}"));
                 }
                 let same = [
@@ -2312,7 +2369,7 @@ impl RandomMove {
 /// Random moves: two devices of the account write in both spaces at every step, an older build's changes wait in the
 /// outbox (copies it may know nothing about, or an import whose refs cross them) with what the app wrote under them, or
 /// the notes went round by a third space before, devices go offline and are restarted, the move stops halfway and
-/// goes on; with the default limit and lower ones, readable and private. In the end every record is live in the target
+/// goes on, now and then by the other device; with the default limit and lower ones, readable and private. In the end every record is live in the target
 /// alone, or in Trash there if it was put there last, with the newest of what was written to it anywhere and everything
 /// counted and collected once. `MOVE_SEEDS=1-500` runs others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2322,7 +2379,8 @@ async fn random_moves_keep_every_records_newest_values() {
     let mut bad = vec![];
     for seed in first.parse::<u64>().unwrap()..=last.parse().unwrap() {
         let mut m = RandomMove::new(seed).await;
-        if m.rand.one_in(4) {
+        let trip = m.rand.one_in(4);
+        if trip {
             m.trip().await;
         } else if m.rand.one_in(2) {
             m.w.disconnect(0);
@@ -2340,6 +2398,10 @@ async fn random_moves_keep_every_records_newest_values() {
         }
         for _ in 0..12 {
             m.edit().await;
+            // (The other device knows nothing of what a record had that came back.)
+            if !trip && m.rand.one_in(8) {
+                m.hand_over().await;
+            }
             let i = m.rand.below(2);
             match m.rand.below(6) {
                 0 => m.restart(i).await,

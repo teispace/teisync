@@ -55,16 +55,18 @@ the server can be made, the leave was never sent and the space opens at once. A 
 longer than that can still take effect after the space opened again.
 
 What is done to a copy in the target while a move goes on stays, and a copy put in Trash there stays there unless its
-record was written in the source later. Three things don't come along with `leave_with`: a field another device set in
+record was written in the source later. Four things don't come along with `leave_with`: a field another device set in
 the source before the record was copied, when this device hears of it only after (the copy's value wins); what is
-counted, or added to or taken from a set, on a record after it left the source; and what another device of the account
-wrote in the source and this one hasn't heard of when it leaves, which stays behind or shows under "Couldn't sync" on
-that device. After going back to an earlier build, moving records to the same space a second time may count twice what
-counters hold.
+counted, or added to or taken from a set, on a record after it left the source; what a device counted in the source and
+copied, when its connection ends before the source's change is sent and another device goes on with the move; and what
+another device of the account wrote in the source and this one hasn't heard of when it leaves, which stays behind or
+shows under "Couldn't sync" on that device. After going back to an earlier build, moving records to the same space a
+second time may count twice what counters hold.
 
 A move that an older build left half done goes on as it did there, for the records it had copied already (and for copies
-a device has from a snapshot): each round sets the copy's counts to the source's, so what was counted on the copy is
-lost, and an element taken out of a set in the source stays in the copy.
+a device has from a snapshot, or that another device made of a record that came back): each round sets the copy's counts
+to the source's, so what was counted on the copy is lost, and an element taken out of a set in the source stays in the
+copy.
 
 A push that changes many large records takes more round trips: the server takes changes to 8 MiB of stored records a
 push (`[sync] max_push_stored_bytes`), and devices send the rest at once. An app build from before this upgrade waits

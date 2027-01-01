@@ -317,6 +317,17 @@ impl Store {
         Ok(false)
     }
 
+    /// Whether the copy `theirs` was put in Trash, or moved on, after `mine` was last written in `from`: it stays there,
+    /// and the record leaves all the same. What is written in `from` later brings it back, and so does moving a record
+    /// back to a space it left for `from`.
+    fn trashed_since(&self, from: SpaceId, mine: &Record, theirs: Option<&Record>) -> Result<bool, StoreError> {
+        let Some(theirs) = theirs else { return Ok(false) };
+        Ok(theirs.is_deleted()
+            && theirs.created.is_some()
+            && mine.updated <= theirs.deleted.1
+            && !self.came_back(from, mine, theirs)?)
+    }
+
     /// Whether copying `mine` now would change what its copy `theirs` in `to` shows.
     fn adds(
         &self,
@@ -372,7 +383,7 @@ impl Store {
         let mut live = Vec::new();
         for (c, mine) in self.live_in(from, to, records)? {
             let theirs = load_visible(&self.conn, &self.schema, to, c.id, mine.id)?;
-            if !theirs.as_ref().is_some_and(|t| trashed_since(from, &mine, t)) {
+            if !self.trashed_since(from, &mine, theirs.as_ref())? {
                 live.push((c, mine, theirs));
             }
         }
@@ -440,7 +451,7 @@ impl Store {
                 let copy = load_visible(&self.conn, &self.schema, to, c.id, mine.id)?;
                 let Some(theirs) = copy.filter(|t| t.created.is_some()) else { continue };
                 // One whose copy went to Trash since leaves as it is: its copy stays there.
-                let trashed = trashed_since(from, &mine, &theirs);
+                let trashed = self.trashed_since(from, &mine, Some(&theirs))?;
                 if waiting.contains(&(c.id, mine.id))
                     || !trashed && (theirs.is_deleted() || self.adds((from, to), c, &mine, &theirs)?)
                 {
@@ -488,7 +499,7 @@ impl Store {
                 let copy = there(to, k)?;
                 if copy.as_ref().is_none_or(Record::is_deleted)
                     && let Some(r) = there(from, k)?.filter(|r| !r.is_deleted())
-                    && !copy.is_some_and(|t| trashed_since(from, &r, &t))
+                    && !self.trashed_since(from, &r, copy.as_ref())?
                     && authors.of_record(from, &r)?.0 == Some(author)
                 {
                     return Ok(true);
@@ -571,13 +582,6 @@ impl Store {
         }
         Ok(out)
     }
-}
-
-/// Whether the copy `theirs` was put in Trash, or moved on, after `mine` was last written in `from`: it stays there, and
-/// the record leaves all the same. What is written in `from` later brings it back, and so does moving a record back to
-/// a space it left for `from`.
-fn trashed_since(from: SpaceId, mine: &Record, theirs: &Record) -> bool {
-    theirs.is_deleted() && theirs.created.is_some() && theirs.moved_to != Some(from) && mine.updated <= theirs.deleted.1
 }
 
 /// The ops that bring `theirs`, the copy a record has in the target, up to `mine`, after an earlier move cut short, for

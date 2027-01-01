@@ -3,6 +3,7 @@
 //! nothing twice.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -804,6 +805,155 @@ fn a_copy_follows_its_elements_during_a_move_back() {
             assert_eq!((row.get("tags"), reacts.get("up").unwrap_or(&none)), (want.clone(), &want), "{first}");
         }
         assert_eq!(s.mark_moved(a, b, &[note(id)]).unwrap(), 1);
+    }
+}
+
+/// Two devices of an account on one clock, and a note they move between three spaces.
+struct Two {
+    devices: [Store; 2],
+    clock: Arc<TestClock>,
+    spaces: [SpaceId; 3],
+    id: RecordId,
+    seq: u64,
+}
+
+impl Two {
+    fn new() -> Self {
+        let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+        let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+        let devices = [(); 2].map(|()| Store::open_in_memory(schema.clone(), clock.clone()).unwrap());
+        let mut two = Self { devices, clock, spaces: [1, 2, 3].map(SpaceId::new_v7), id: RecordId::new_v7(1), seq: 1 };
+        let (space, id) = (two.spaces[0], two.id);
+        two.devices[0].write(space, |w| w.create_with_id("note", id, [("body", "x".into())])).unwrap();
+        two.write(0, 0, 3, "first");
+        two.sync();
+        two
+    }
+
+    /// Device `i`'s changes in `space` reach the other, and a while passes.
+    fn send(&mut self, i: usize, space: usize) {
+        let [a, b] = &mut self.devices;
+        let (from, to) = if i == 0 { (a, b) } else { (b, a) };
+        self.seq = deliver(from, to, self.spaces[space], self.seq);
+        self.clock.0.fetch_add(1_000, Ordering::Relaxed);
+    }
+
+    fn sync(&mut self) {
+        for space in 0..3 {
+            self.send(0, space);
+            self.send(1, space);
+        }
+    }
+
+    fn write(&mut self, i: usize, space: usize, likes: i64, tag: &str) {
+        let id = self.id;
+        self.devices[i]
+            .write(self.spaces[space], |w| {
+                w.add("note", id, "likes", likes)?;
+                w.set_add("note", id, "tags", tag)?;
+                w.map_set_add("note", id, "reacts", "up", tag)
+            })
+            .unwrap();
+    }
+
+    fn copy(&mut self, i: usize, from: usize, to: usize) {
+        self.devices[i].copy_records(self.spaces[from], self.spaces[to], &[note(self.id)]).unwrap();
+    }
+
+    fn mark(&mut self, i: usize, from: usize, to: usize) -> usize {
+        self.devices[i].mark_moved(self.spaces[from], self.spaces[to], &[note(self.id)]).unwrap()
+    }
+
+    /// The note in `space`, live there on both devices: its likes and its tags.
+    fn there(&self, space: usize) -> (Value, BTreeSet<String>) {
+        let [a, b] = self.devices.each_ref().map(|d| d.get(self.spaces[space], "note", self.id).unwrap().unwrap());
+        assert!(!a.deleted && !b.deleted);
+        for field in ["likes", "tags", "reacts"] {
+            assert_eq!(a.get(field), b.get(field));
+        }
+        let (Value::List(tags), Value::Map(reacts)) = (a.get("tags"), a.get("reacts")) else { panic!("{a:?}") };
+        assert_eq!(reacts.get("up"), Some(&Value::List(tags.clone())));
+        let text = |v: Value| if let Value::Text(t) = v { t } else { panic!("{v:?}") };
+        (a.get("likes"), tags.into_iter().map(text).collect())
+    }
+}
+
+/// A device copies a note with what it just added to it, and goes offline before the source hears of that. Another
+/// goes on with the move: what the source doesn't know stays in the copy. What was taken out in the source goes.
+#[test]
+fn going_on_with_another_devices_move_keeps_what_the_source_hasnt_heard_of() {
+    for been_there in [false, true] {
+        let mut two = Two::new();
+        if been_there {
+            for (from, to) in [(0, 1), (1, 0)] {
+                two.copy(0, from, to);
+                two.sync();
+                assert_eq!(two.mark(0, from, to), 1);
+                two.sync();
+            }
+        }
+        two.write(0, 0, 0, "out");
+        two.sync();
+        two.copy(0, 0, 1);
+        two.sync();
+        two.write(0, 0, 0, "new");
+        two.copy(0, 0, 1);
+        two.send(0, 1);
+        // The other device, which took nothing of the last write in the source but its copy.
+        let (source, id) = (two.spaces[0], two.id);
+        two.devices[1]
+            .write(source, |w| {
+                w.set_remove("note", id, "tags", "out")?;
+                w.map_set_remove("note", id, "reacts", "up", "out")
+            })
+            .unwrap();
+        two.copy(1, 0, 1);
+        assert_eq!(two.mark(1, 0, 1), 1);
+        two.sync();
+        for i in [0, 1] {
+            two.copy(i, 0, 1);
+            two.mark(i, 0, 1);
+            two.sync();
+        }
+        let tags: &[&str] = if been_there { &["first", "new", "out"] } else { &["first", "new"] };
+        assert_eq!(two.there(1), (3.into(), tags.iter().map(|t| (*t).to_owned()).collect()), "{been_there}");
+    }
+}
+
+/// A device copies a note, and another moves the copy on before the first wrote its tombstone. The note comes back to
+/// where it was first: with everything once, whether or not anyone wrote on it since.
+#[test]
+fn a_record_comes_back_past_a_late_tombstone() {
+    for (been_there, written) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut two = Two::new();
+        if been_there {
+            for (from, to) in [(0, 1), (1, 0)] {
+                two.copy(0, from, to);
+                two.sync();
+                assert_eq!(two.mark(0, from, to), 1);
+                two.sync();
+            }
+        }
+        two.write(0, 0, 100, "then");
+        two.sync();
+        two.copy(0, 0, 1);
+        two.sync();
+        two.copy(1, 1, 2);
+        assert_eq!(two.mark(1, 1, 2), 1);
+        two.clock.0.fetch_add(1_000, Ordering::Relaxed);
+        two.mark(0, 0, 1);
+        two.sync();
+        let (mut likes, mut tags) = (103, BTreeSet::from(["first".to_owned(), "then".to_owned()]));
+        if written {
+            two.write(0, 2, 10, "more");
+            two.sync();
+            likes += 10;
+            tags.insert("more".into());
+        }
+        two.copy(0, 2, 0);
+        assert_eq!(two.mark(0, 2, 0), 1, "{been_there}, {written}");
+        two.sync();
+        assert_eq!(two.there(0), (likes.into(), tags), "{been_there}, {written}");
     }
 }
 

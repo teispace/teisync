@@ -10,7 +10,7 @@
 //! nothing is known (a copy an older build made, or one read from a snapshot), a move does what older builds did: it
 //! brings each count to the source's and adds the elements the copy lacks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{ChangeId, FieldTag, SpaceId, Stamp, Value};
@@ -23,6 +23,10 @@ use crate::split::{Key, key};
 use crate::sql::Cached;
 use crate::store::load_visible;
 use crate::{Store, StoreError};
+
+/// Among the changes that added an element to a copy: the element was there when the record moved on, so the source got
+/// it with the rest.
+const WENT_ALONG: ChangeId = ChangeId::nil();
 
 /// Whether a field of this kind adds up what is written to it.
 fn tallies(kind: Option<MergeKind>) -> bool {
@@ -233,12 +237,19 @@ impl Store {
         if !tallied(c) {
             return Ok((sum, false));
         }
-        // It moved from there to here, by way of others or not: what it had then is in `mine`.
-        let back =
-            theirs.is_deleted() && theirs.moved_to.is_some_and(|next| next == from || arrived(mine) > theirs.deleted.1);
-        if back {
-            // With the changes that added its elements: those `mine` has no more were taken away on the way.
+        if self.came_back(from, mine, theirs)? {
             sum.fields = theirs.fields.iter().filter(|(_, s)| sums(s)).map(|(tag, s)| (*tag, s.clone())).collect();
+            // All of it went along: an element that `mine` knows nothing of was taken away on the way.
+            for state in sum.fields.values_mut() {
+                let elems: Vec<&mut SetElement> = match state {
+                    FieldState::Set(elems) => elems.values_mut().collect(),
+                    FieldState::MapSet(keys) => keys.values_mut().flat_map(BTreeMap::values_mut).collect(),
+                    _ => continue,
+                };
+                for e in elems.into_iter().filter(|e| e.present()) {
+                    e.adds.insert(WENT_ALONG);
+                }
+            }
             return Ok((sum, true));
         }
         let mut st = self
@@ -261,6 +272,27 @@ impl Store {
             add_up(c, &mut sum, ChangeId::nil(), &[Op::Create { coll: c.id, rec: mine.id, fields }])?;
         }
         Ok((sum, false))
+    }
+
+    /// Whether `mine`, live in `from`, moved there from where `theirs` was, by way of other spaces or not: what `theirs`
+    /// counted and held then is in `mine`. The tombstones lead there, also where one was written after the record had
+    /// moved on. It may have moved on from `from` and back since, with a tombstone that leads elsewhere.
+    pub(crate) fn came_back(&self, from: SpaceId, mine: &Record, theirs: &Record) -> Result<bool, StoreError> {
+        if !theirs.is_deleted() || theirs.moved_to.is_none() {
+            return Ok(false);
+        }
+        if arrived(mine) > theirs.deleted.1 {
+            return Ok(true);
+        }
+        let (mut next, mut seen) = (theirs.moved_to, BTreeSet::new());
+        while let Some(space) = next.filter(|space| seen.insert(*space)) {
+            if space == from {
+                return Ok(true);
+            }
+            let there = load_visible(&self.conn, &self.schema, space, mine.coll, mine.id)?;
+            next = there.filter(Record::is_deleted).and_then(|r| r.moved_to);
+        }
+        Ok(false)
     }
 
     /// Keeps `sums`, what copies that came back had before ([`Store::brought`]).
@@ -361,13 +393,14 @@ enum Element {
 
 /// What the source did to a set since the copy `have` was given `had` of it.
 fn changed(mine: &Elems, have: &Elems, had: &Elems) -> Vec<Element> {
-    let there = |set: &Elems, k: &Vec<u8>| set.get(k).is_some_and(SetElement::present);
+    let there = |e: Option<&SetElement>| e.is_some_and(|e| e.adds.iter().any(|change| *change != WENT_ALONG));
     let mut out = Vec::new();
-    // One the copy was given and the source knows nothing of was taken away before the record came to the source.
-    let keys = mine.keys().chain(had.keys().filter(|k| !mine.contains_key(*k)));
-    for k in keys {
+    // One the source knows nothing of was taken away before the record came there, if it went along. Otherwise another
+    // device of the account brought it here, and the change that added it in the source has yet to arrive.
+    let went = had.iter().filter(|(k, e)| !mine.contains_key(*k) && e.adds.contains(&WENT_ALONG));
+    for k in mine.keys().chain(went.map(|(k, _)| k)) {
         if let Some(e) = mine.get(k).filter(|e| e.present()) {
-            if !there(had, k) && !there(have, k) {
+            if !there(had.get(k)) && !there(have.get(k)) {
                 out.push(Element::Added(e.value.clone()));
             }
         } else if let (Some(copy), Some(given)) = (have.get(k).filter(|c| c.present()), had.get(k))

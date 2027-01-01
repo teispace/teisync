@@ -2258,12 +2258,14 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
       of the account keep what the move's changes brought to each record, and only what `from` counted, added or took
       away beyond that goes over: what anyone does to the copy stays. A copy that was put in Trash stays there and
       its record leaves `from` all the same, unless the record was written in `from` later; a record that once moved
-      from `to` to `from`, by way of other spaces or not, comes out of Trash with what it has in `from`. A copy
-      nothing is kept about (an older build made it, or a snapshot brought it) is brought up to date as older builds
-      did, in every round: its counts become those of `from`, also where someone counted on the copy, and it gets the
-      elements it lacks, but none is taken out. The rest holds for a call an older build began, too: it wrote null
-      for a strict ref to a record of a later change, and the next call writes the ref, unless someone cleared the
-      field in `to` since.
+      from `to` to `from`, by way of other spaces or not, comes out of Trash with what it has in `from`. An element
+      `from` has never heard of stays, as another device may have copied it before its change in `from` went out; a
+      count has no such mark, so one that arrives in the copy first is taken back off it. A copy nothing is kept about
+      (an older build made it, a snapshot brought it, or the record came back to `to` and another device copied it
+      there) is brought up to date as older builds did, in every round: its counts become those of `from`, also where
+      someone counted on the copy, and it gets the elements it lacks, but none is taken out. The rest holds for a call
+      an older build began, too: it wrote null for a strict ref to a record of a later change, and the next call writes
+      the ref, unless someone cleared the field in `to` since.
     - Nothing is written before the device is connected and has read both logs up to the head the handshake listed:
       a copy made without what the account's other devices moved and wrote would win over it. What a copy already in
       `to` lacks goes with the stamp it has in `from`, so a later edit in `to` that this device hasn't heard of yet
