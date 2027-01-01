@@ -1681,12 +1681,14 @@ impl SyncStore for PgStore {
         retried("blob_gc_lease", || async {
             let until = now_ms.saturating_add(lease_ms);
             let client = self.client().await?;
-            // SKIP LOCKED: nodes sweeping at once take different files.
+            // SKIP LOCKED: nodes sweeping at once take different files. MATERIALIZED, here and below: a subquery that
+            // locks runs again for each row in some plans, skips the rows already updated and so goes past its limit.
             let stmt = client
                 .prepare_cached(
-                    "UPDATE blob_gc g SET due_ms = $2 FROM
-                       (SELECT tenant_id, blob_id FROM blob_gc WHERE due_ms <= $1 ORDER BY due_ms LIMIT $3
-                        FOR UPDATE SKIP LOCKED) d
+                    "WITH d AS MATERIALIZED (
+                       SELECT tenant_id, blob_id FROM blob_gc WHERE due_ms <= $1 ORDER BY due_ms LIMIT $3
+                       FOR UPDATE SKIP LOCKED)
+                     UPDATE blob_gc g SET due_ms = $2 FROM d
                      WHERE g.tenant_id = d.tenant_id AND g.blob_id = d.blob_id
                      RETURNING g.tenant_id, g.blob_id",
                 )
@@ -3664,9 +3666,11 @@ impl SyncStore for PgStore {
             let rows = client
                 .query(
                     &format!(
-                        "UPDATE notify_jobs SET due_ms = $2, attempts = attempts + 1
-                         WHERE job_id IN (SELECT job_id FROM notify_jobs WHERE due_ms <= $1 ORDER BY due_ms, job_id
-                                          LIMIT $3 FOR UPDATE SKIP LOCKED)
+                        "WITH due AS MATERIALIZED (
+                             SELECT job_id FROM notify_jobs WHERE due_ms <= $1 ORDER BY due_ms, job_id
+                             LIMIT $3 FOR UPDATE SKIP LOCKED)
+                         UPDATE notify_jobs SET due_ms = $2, attempts = attempts + 1
+                         WHERE job_id IN (SELECT job_id FROM due)
                          RETURNING {NOTIFY_COLUMNS}"
                     ),
                     &[&now_ms, &now_ms.saturating_add(lease_ms), &i64::from(limit)],
@@ -3880,10 +3884,11 @@ impl SyncStore for PgStore {
             let rows = client
                 .query(
                     &format!(
-                        "UPDATE scheduled_notify SET due_ms = $2
-                         WHERE (tenant_id, account_id, name) IN (
+                        "WITH due AS MATERIALIZED (
                              SELECT tenant_id, account_id, name FROM scheduled_notify WHERE due_ms <= $1 ORDER BY due_ms
                              LIMIT $3 FOR UPDATE SKIP LOCKED)
+                         UPDATE scheduled_notify SET due_ms = $2
+                         WHERE (tenant_id, account_id, name) IN (SELECT tenant_id, account_id, name FROM due)
                          RETURNING {SCHEDULED_COLUMNS}"
                     ),
                     &[&now_ms, &now_ms.saturating_add(lease_ms), &i64::from(limit)],
@@ -4637,12 +4642,13 @@ impl SyncStore for PgStore {
                 .query(
                     // Not due while a later event of its space is out (leased, or waiting for a retry): one space's
                     // events never go to two consumers at once.
-                    "UPDATE outbox o SET state = 0, attempts = 0, done_ms = NULL, next_ms = GREATEST($2, (
-                       SELECT max(p.next_ms) FROM outbox p WHERE p.feed = o.feed AND p.tenant_id = o.tenant_id
-                         AND p.space_id = o.space_id AND p.state = 0)) WHERE id IN (
+                    "WITH picked AS MATERIALIZED (
                        SELECT id FROM outbox WHERE feed = $1 AND (state = 2 OR ($3 AND state = 1)) AND id > $4
                          AND ($5::bigint IS NULL OR id <= $5) AND ($6::bigint IS NULL OR created_ms >= $6)
                          AND ($7::bigint[] IS NULL OR id = ANY($7)) ORDER BY id LIMIT $8 FOR UPDATE)
+                     UPDATE outbox o SET state = 0, attempts = 0, done_ms = NULL, next_ms = GREATEST($2, (
+                       SELECT max(p.next_ms) FROM outbox p WHERE p.feed = o.feed AND p.tenant_id = o.tenant_id
+                         AND p.space_id = o.space_id AND p.state = 0)) WHERE id IN (SELECT id FROM picked)
                      RETURNING id",
                     &[&feed.0, &now_ms, &pick.delivered, &after, &until, &pick.since_ms, &ids, &i64::from(pick.limit)],
                 )
