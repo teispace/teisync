@@ -149,6 +149,13 @@ const ENGINE_DDL: &[&str] = &[
     // such an op, once read, isn't applied to them again (the server folded it in).
     "CREATE TABLE IF NOT EXISTS _ts_unknown_snap (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
      upto INTEGER NOT NULL, PRIMARY KEY (space, coll, id)) WITHOUT ROWID",
+    // What each change of a move brought to a record's counters and sets, as the ops that did ([`crate::brought`]); an
+    // all-zero change is what the copy was found to have when that wasn't known.
+    "CREATE TABLE IF NOT EXISTS _ts_brought (space BLOB NOT NULL, coll INTEGER NOT NULL, id BLOB NOT NULL, \
+     change_id BLOB NOT NULL, ops BLOB NOT NULL, PRIMARY KEY (space, coll, id, change_id)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS _ts_brought_change ON _ts_brought (change_id)",
+    // How often a waiting part of a move or an import went again after a refusal ([`crate::again`]).
+    "CREATE TABLE IF NOT EXISTS _ts_again (change_id BLOB PRIMARY KEY NOT NULL, times INTEGER NOT NULL) WITHOUT ROWID",
     // Changes already applied (dedupe), with their server seq.
     "CREATE TABLE IF NOT EXISTS _ts_applied (change_id BLOB PRIMARY KEY NOT NULL, space BLOB NOT NULL, \
      seq INTEGER NOT NULL) WITHOUT ROWID",

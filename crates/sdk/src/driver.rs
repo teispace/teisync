@@ -177,6 +177,10 @@ impl Driver {
                     Some(Cmd::Unwatch(space, channel)) => Some(Event::Unwatch { space, channel }),
                     Some(Cmd::Wake(space)) => Some(Event::Wake(space)),
                     Some(Cmd::CatchUp(space)) => Some(Event::CatchUp(space)),
+                    Some(Cmd::Reconnect) => {
+                        self.drop_link();
+                        Some(Event::Disconnected)
+                    }
                     Some(Cmd::Token(t)) => { self.codec.auth_token = t; None }
                 },
                 frame = recv(&mut self.link) => {

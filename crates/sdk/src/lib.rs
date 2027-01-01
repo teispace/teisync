@@ -446,6 +446,9 @@ pub(crate) enum Cmd {
     Unwatch(SpaceId, String),
     Wake(SpaceId),
     CatchUp(SpaceId),
+    /// Connect anew: the handshake lists the account's spaces.
+    #[cfg_attr(not(feature = "private"), allow(dead_code))]
+    Reconnect,
 }
 
 /// How often at most a server that says it has no registration of this device gets it again: one that takes it and says

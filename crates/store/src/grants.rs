@@ -28,7 +28,7 @@ impl Store {
         let fresh = newly_granted(&tx, grants)?;
         let tags = replace_grants(&tx, &self.schema, account, grants, now)?;
         tx.commit()?;
-        self.closed.retain(|_, left| !*left);
+        self.settle_leaving()?;
         self.notify(&tags);
         // Best effort: the grants are in; a pass that fails runs again with the next changes or hourly.
         if fresh {
@@ -70,7 +70,7 @@ impl Store {
             tx.exec("DELETE FROM _ts_meta WHERE k = 'account_cursor'", [])?;
         }
         tx.commit()?;
-        self.closed.retain(|_, left| !*left);
+        self.settle_leaving()?;
         self.notify(&tags);
         if fresh {
             let _ = self.evict_old();

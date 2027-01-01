@@ -7,6 +7,8 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use teisync_store::Author;
+#[cfg(feature = "private")]
+use teisync_store::Leaving;
 
 use crate::{Client, Cmd, Error, SpaceId, Store, SyncStatus};
 
@@ -55,6 +57,23 @@ impl Client {
     /// runs out (`pending` above 0), or leaving fails (the last admin hands the role over first), call it again: it
     /// writes nothing twice.
     ///
+    /// Once the server is asked to take the account out, `from` stays closed until the outcome is known, also when the
+    /// call is dropped or its time runs out (`pending` 1), and after a restart: the server's answer, or its next list of
+    /// the account's spaces. A call after one whose answer was lost says `left` as soon as that is known. Of two calls
+    /// at once one leaves, and the other waits for it. A call for a space the account was out of before fails, as
+    /// [`Client::leave`] does.
+    ///
+    /// What anyone changes on a copy in `to` meanwhile stays: edits, counts, elements added and removed. A copy put in
+    /// Trash there stays there, and its record leaves `from` all the same, unless it was written in `from` since. Three
+    /// things don't come along:
+    ///
+    /// - a field another device set in `from` before the record was copied, when this device hears of it only after: the
+    ///   copy's value is the later write;
+    /// - what is counted, or added to or taken from a set, on a record after it left `from` (fields and map keys written
+    ///   there then do come along, while the account is in the space);
+    /// - what another device of the account wrote in `from` and this one hasn't heard of when it leaves: it stays behind,
+    ///   or is refused and listed on that device.
+    ///
     /// The account must be known: in readable and server spaces after the first connection, in private ones from
     /// [`crate::Config::account`].
     pub async fn leave_with(&self, from: SpaceId, to: SpaceId, timeout: Duration) -> Result<LeftWith, Error> {
@@ -70,6 +89,12 @@ impl Client {
             Author::Account(account)
         };
         let mut out = LeftWith::default();
+        // An earlier call left it, though its answer was lost, say.
+        #[cfg(feature = "private")]
+        if private && is_out(self.store().leaving(from)) {
+            out.left = true;
+            return Ok(out);
+        }
         // A timeout too long to add is no deadline.
         let deadline = tokio::time::Instant::now().checked_add(timeout);
         // A copy made before this device knows what the account's other devices moved and wrote would win over it.
@@ -91,31 +116,94 @@ impl Client {
         // Without private spaces built in, no space here is private.
         #[cfg(feature = "private")]
         if private {
-            match self.close_when_empty(from, to, me)? {
-                Ok(closed) => {
-                    self.leave(from).await?;
-                    closed.left();
-                    out.left = true;
-                }
-                Err(left) => out.pending = left,
-            }
+            self.leave_when_empty((from, to), me, deadline, &mut out).await?;
             return Ok(out);
         }
         out.pending = self.read(|s| left_there(s, from, to, me))?;
         Ok(out)
     }
 
-    /// Refuses writes in `from` until what it returns is dropped, if nothing of `me` is left there, both under one
-    /// lock: a write lands before (and is seen) or is refused. Otherwise how much is left.
+    /// Leaves `from` if nothing of `me` is left there. Both that and closing the space to writes are under one lock: a
+    /// write lands before (and is seen) or is refused. Where another call is leaving already, waits for how it goes.
     #[cfg(feature = "private")]
-    fn close_when_empty(&self, from: SpaceId, to: SpaceId, me: Author) -> Result<Result<Closed<'_>, usize>, Error> {
-        let mut store = self.store();
-        let left = left_there(&store, from, to, me)?;
-        if left > 0 {
-            return Ok(Err(left));
+    async fn leave_when_empty(
+        &self,
+        (from, to): (SpaceId, SpaceId),
+        me: Author,
+        deadline: Option<tokio::time::Instant>,
+        out: &mut LeftWith,
+    ) -> Result<(), Error> {
+        let (closed, asked_before) = loop {
+            {
+                let mut store = self.store();
+                let how = store.leaving(from);
+                if is_out(how) {
+                    out.left = true;
+                    return Ok(());
+                }
+                if how != Some(Leaving::Asking) {
+                    out.pending = left_there(&store, from, to, me)?;
+                    if out.pending > 0 {
+                        return Ok(());
+                    }
+                    if deadline.is_none_or(|d| tokio::time::Instant::now() < d) && store.close_space(from)? {
+                        break (Closed { client: self, space: from, left: None }, how == Some(Leaving::Unanswered));
+                    }
+                }
+            }
+            if self.pause(&[], false, deadline).await {
+                out.pending = 1;
+                return Ok(());
+            }
+        };
+        let leave = self.leave(from);
+        let answer = match deadline {
+            Some(d) => tokio::time::timeout_at(d, leave).await,
+            None => Ok(leave.await),
+        };
+        match answer {
+            Ok(Ok(())) => {
+                closed.settle(true);
+                out.left = true;
+            }
+            // Dropping `closed` leaves it open how that ended.
+            Err(_) => out.pending = 1,
+            Ok(Err(e)) if may_have_gone_through(&e) => return Err(e),
+            Ok(Err(e)) if !asked_before => {
+                closed.settle(false);
+                return Err(e);
+            }
+            // The server was asked before without an answer, and refuses now: that one may have gone through.
+            Ok(Err(_)) if self.is_no_member(from) => {
+                closed.settle(true);
+                out.left = true;
+            }
+            Ok(Err(e)) => {
+                drop(closed);
+                loop {
+                    let how = self.store().leaving(from);
+                    if is_out(how) {
+                        out.left = true;
+                        break;
+                    }
+                    if how.is_none() {
+                        return Err(e);
+                    }
+                    if self.pause(&[], false, deadline).await {
+                        out.pending = 1;
+                        break;
+                    }
+                }
+            }
         }
-        store.close_space(from, true);
-        Ok(Ok(Closed { client: self, space: from, left: false }))
+        Ok(())
+    }
+
+    /// Whether the membership log of `space` says that this account isn't in it.
+    #[cfg(feature = "private")]
+    fn is_no_member(&self, space: SpaceId) -> bool {
+        let gone = |r: &teisync_client::StoreKeyring| Some(r.log(space)?.member(&r.card().ok()?.identity()).is_none());
+        self.ring().is_ok_and(|r| gone(r).unwrap_or(false))
     }
 
     /// Copies what is left to copy, first the copies in `to`, and once the server has them marks in `from` what is
@@ -217,19 +305,34 @@ fn left_there(s: &Store, from: SpaceId, to: SpaceId, me: Author) -> Result<usize
     Ok(records + waiting(s, from)? + usize::from(s.is_behind(from)?))
 }
 
-/// Takes writes in a space again once dropped ([`Store::close_space`]).
+/// Whether the account is out of a space, as far as this device is with leaving it.
+#[cfg(feature = "private")]
+fn is_out(how: Option<Leaving>) -> bool {
+    matches!(how, Some(Leaving::Left | Leaving::Gone))
+}
+
+/// Whether the server may have done what it was asked though the call failed with `e`: no answer came, or one that says
+/// the server, or something before it, failed on the way.
+#[cfg(feature = "private")]
+fn may_have_gone_through(e: &Error) -> bool {
+    matches!(e, Error::Network(_) | Error::Server { status: 408 | 500.., .. })
+}
+
+/// A space closed to writes while the server is asked to take the account out of it ([`Store::close_space`]). Dropped
+/// without an answer (the call was cancelled, or stopped waiting), it stays closed until the server's next list of the
+/// account's spaces, which the device asks for by connecting anew.
 #[cfg(feature = "private")]
 struct Closed<'a> {
     client: &'a Client,
     space: SpaceId,
-    left: bool,
+    /// Whether the account is out, once known.
+    left: Option<bool>,
 }
 
 #[cfg(feature = "private")]
 impl Closed<'_> {
-    /// The account is out: the space stays closed until this device drops it.
-    fn left(mut self) {
-        self.left = true;
+    fn settle(mut self, left: bool) {
+        self.left = Some(left);
     }
 }
 
@@ -237,10 +340,14 @@ impl Closed<'_> {
 impl Drop for Closed<'_> {
     fn drop(&mut self) {
         let mut store = self.client.store();
-        if self.left {
-            store.space_left(self.space);
-        } else {
-            store.close_space(self.space, false);
+        // Where the database fails, the space stays closed until the next start.
+        let _ = match self.left {
+            Some(true) => store.space_left(self.space),
+            Some(false) => store.open_space(self.space),
+            None => store.leave_unanswered(self.space),
+        };
+        if self.left.is_none() {
+            let _ = self.client.cmds.send(Cmd::Reconnect);
         }
     }
 }

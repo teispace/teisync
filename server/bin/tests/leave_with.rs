@@ -6,6 +6,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use teisync::keys::{AccountKeys, ROLE_WRITER};
@@ -251,17 +252,70 @@ async fn leaving_goes_on_after_a_refused_record_is_made_smaller() {
 /// Two clients, Alice and Bob, both admins of a private group with a note of hers in it, and a private space of her
 /// own.
 async fn a_group_to_leave() -> (common::Running, Client, Client, SpaceId, SpaceId, RecordId) {
+    let (server, a, b, group, own, n, _) = a_group_to_leave_through(false).await;
+    (server, a, b, group, own, n)
+}
+
+/// What stands between Alice's HTTP calls and the server does with them.
+const PASS: u64 = 0;
+/// The server gets the request, and its answer never comes: the connection breaks.
+const LOSE: u64 = u64::MAX;
+/// The server gets the request, and nothing comes back while the connection stays.
+const HANG: u64 = u64::MAX - 1;
+
+/// Passes connections on to `addr`, with the answers as the number returned says: the constants above, or so many
+/// milliseconds late.
+async fn proxy(addr: String) -> (String, Arc<AtomicU64>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mode = Arc::new(AtomicU64::new(PASS));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    let modes = mode.clone();
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let (mode, addr) = (modes.clone(), addr.clone());
+            tokio::spawn(async move {
+                let server = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let ((mut from_client, mut to_client), (mut from_server, mut to_server)) =
+                    (client.into_split(), server.into_split());
+                let up = tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+                let mut buf = vec![0; 65536];
+                while let Ok(n) = from_server.read(&mut buf).await {
+                    match mode.load(Ordering::SeqCst) {
+                        _ if n == 0 => break,
+                        PASS => {}
+                        LOSE => break,
+                        HANG => std::future::pending().await,
+                        ms => tokio::time::sleep(Duration::from_millis(ms)).await,
+                    }
+                    if to_client.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                up.abort();
+            });
+        }
+    });
+    (at, mode)
+}
+
+/// [`a_group_to_leave`], Alice's HTTP calls through a [`proxy`] if asked for.
+async fn a_group_to_leave_through(
+    proxied: bool,
+) -> (common::Running, Client, Client, SpaceId, SpaceId, RecordId, Arc<AtomicU64>) {
     let server = common::start(SCHEMA).await;
     let addr = server.addr.clone();
     let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
     let tenant: TenantId = common::TENANT.parse().unwrap();
-    let open = |name: &str| {
+    let (via, mode) = proxy(addr.clone()).await;
+    let open = |name: &str, http: &str| {
         let c = Client::open(
             Config::new(schema.clone())
                 .path(server.dir.join(format!("{name}.db")))
                 .token(common::token(name))
                 .account(Arc::new(AccountKeys::generate().unwrap()))
-                .server(format!("http://{addr}")),
+                .server(format!("http://{http}")),
             WsTransport::new(format!("ws://{addr}/v1/sync")),
         )
         .unwrap();
@@ -269,7 +323,7 @@ async fn a_group_to_leave() -> (common::Running, Client, Client, SpaceId, SpaceI
         c
     };
     let names = ["alice", "bob"].map(common::subject);
-    let (a, b) = (open(&names[0]), open(&names[1]));
+    let (a, b) = (open(&names[0], if proxied { &via } else { &addr }), open(&names[1], &addr));
     for c in [&a, &b] {
         live(c).await;
     }
@@ -291,7 +345,7 @@ async fn a_group_to_leave() -> (common::Running, Client, Client, SpaceId, SpaceI
     a.set_account_role(group, bob, teisync::keys::ROLE_ADMIN).await.unwrap();
     let (n, _) = a.write(group, |w| w.create("note", [("body", "first".into())])).unwrap();
     eventually("bob sees it", || note(&b, group, n).is_some()).await;
-    (server, a, b, group, own, n)
+    (server, a, b, group, own, n, mode)
 }
 
 /// What the app writes in the space while its records move comes along before the person is out: an edit of a record
@@ -409,4 +463,156 @@ async fn leaving_waits_until_the_device_is_connected() {
     let out = a.leave_with(group, own, Duration::from_secs(60)).await.unwrap();
     assert_eq!((out.moved, out.pending, out.refused, out.left), (1, 0, 0, true));
     assert_eq!(live_notes(&a, own), vec![n]);
+}
+
+fn listed(c: &Client, space: SpaceId) -> bool {
+    c.spaces().unwrap().iter().any(|g| g.space == space)
+}
+
+fn write_note(c: &Client, space: SpaceId) -> Result<RecordId, teisync::Error> {
+    Ok(c.write(space, |w| w.create("note", [("body", "typed".into())]))?.0)
+}
+
+/// Likes given to the copy in her own space while the call still goes on stay, though an edit in the group has it copy
+/// the note again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn likes_on_the_copy_stay_while_leaving() {
+    let (_server, a, _b, group, own, n) = a_group_to_leave().await;
+    a.write(group, |w| w.add("note", n, "likes", 3)).unwrap();
+    let (out, ()) = tokio::join!(a.leave_with(group, own, Duration::from_secs(20)), async {
+        while note(&a, own, n).is_none() {
+            tokio::task::yield_now().await;
+        }
+        a.write(own, |w| w.add("note", n, "likes", 5)).unwrap();
+        a.write(group, |w| w.add("note", n, "likes", 1)).unwrap();
+    });
+    assert!(out.unwrap().left);
+    assert_eq!(note(&a, own, n), Some((false, "first".into(), 9.into())));
+}
+
+/// Two parts of the released app's import that point at each other, still unsent when the app was updated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_imports_circle_across_two_changes_syncs() {
+    let (_server, a, _team, to) = one_member().await;
+    a.stop();
+    eventually("stopped", || *a.status().borrow() == SyncStatus::Stopped).await;
+    let ids: Vec<RecordId> = (0..200).map(RecordId::new_v7).collect();
+    let next = |i| match i {
+        50 => at(ids[150]),
+        150 => at(ids[50]),
+        _ => Value::Null,
+    };
+    for part in [0..100, 100..200] {
+        a.write(to, |w| {
+            w.mutation("space.import", 1, Value::Null);
+            part.clone().try_for_each(|i| w.create_with_id("note", ids[i], [("next", next(i))]))
+        })
+        .unwrap();
+    }
+    a.start();
+    eventually("the server has both", || a.read(|s| s.pending(to, 1)).unwrap().is_empty()).await;
+    assert_eq!(a.read(teisync::Store::couldnt_sync).unwrap(), vec![]);
+    for i in [50, 150] {
+        assert_eq!(a.read(|s| s.get(to, "note", ids[i])).unwrap().unwrap().get("next"), next(i));
+    }
+}
+
+/// The server took the leave and its answer was lost: the space stays closed, and calling again says that she is out,
+/// before this device has dropped the space and after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leave_whose_answer_was_lost_is_found_out() {
+    let (_server, a, b, group, own, n, mode) = a_group_to_leave_through(true).await;
+    mode.store(LOSE, Ordering::SeqCst);
+    let lost = a.leave_with(group, own, Duration::from_secs(20)).await;
+    assert_eq!(lost.unwrap_err().kind(), teisync::ErrorKind::Retry);
+    if listed(&a, group) {
+        let refused = write_note(&a, group).unwrap_err();
+        assert!(refused.to_string().contains("is leaving the space") || !listed(&a, group), "{refused}");
+    }
+    mode.store(PASS, Ordering::SeqCst);
+    for _ in 0..3 {
+        let out = a.leave_with(group, own, Duration::from_secs(20)).await.unwrap();
+        assert_eq!((out.moved, out.pending, out.refused, out.left), (0, 0, 0, true));
+        eventually("she is out", || !listed(&a, group)).await;
+    }
+    assert_eq!(live_notes(&a, own), vec![n]);
+    eventually("bob is alone", || b.members(group).unwrap().len() == 1).await;
+}
+
+/// A server that takes the leave and never answers doesn't hold the call past its time, and one that was cancelled
+/// leaves the space closed too: until the server's next list says that she is out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leave_without_an_answer_ends_in_time() {
+    for cancelled in [false, true] {
+        let (_server, a, _b, group, own, n, mode) = a_group_to_leave_through(true).await;
+        mode.store(HANG, Ordering::SeqCst);
+        let started = tokio::time::Instant::now();
+        let call = a.leave_with(group, own, Duration::from_secs(if cancelled { 60 } else { 4 }));
+        if cancelled {
+            let closed = || a.read(|s| Ok(s.leaving(group))).unwrap().is_some();
+            tokio::select! {
+                out = call => panic!("{out:?}"),
+                () = eventually("the server is asked", closed) => {}
+            }
+        } else {
+            let out = call.await.unwrap();
+            assert_eq!((out.moved, out.left), (1, out.pending == 0), "{out:?}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+        // No write is taken and lost.
+        let mut taken = vec![];
+        while listed(&a, group) {
+            taken.extend(write_note(&a, group));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(started.elapsed() < Duration::from_secs(20), "the server's list never came");
+            if a.read(|s| Ok(s.leaving(group))).unwrap().is_none() {
+                break; // Cancelled before the request was out: she stays.
+            }
+        }
+        mode.store(PASS, Ordering::SeqCst);
+        let out = a.leave_with(group, own, Duration::from_secs(20)).await.unwrap();
+        assert_eq!((out.pending, out.refused, out.left), (0, 0, true));
+        taken.push(n);
+        taken.sort();
+        assert_eq!(live_notes(&a, own), taken);
+        assert_eq!(a.read(teisync::Store::couldnt_sync).unwrap(), vec![]);
+    }
+}
+
+/// The server refuses the leave: the space takes writes again at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_leave_opens_the_space_again() {
+    let (_server, a, b, group, own, _) = a_group_to_leave().await;
+    b.leave(group).await.unwrap();
+    eventually("she is alone", || a.members(group).unwrap().len() == 1).await;
+    let alone = a.leave_with(group, own, Duration::from_secs(20)).await.unwrap_err();
+    assert!(alone.to_string().contains("last member"), "{alone}");
+    write_note(&a, group).unwrap();
+}
+
+/// Two calls at once: one leaves, the other waits for it. Neither opens the space while the server is asked, so no
+/// write is taken there that ends up refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_calls_at_once_leave_once() {
+    for gap in [0, 10, 30, 60, 100] {
+        let (_server, a, _b, group, own, n, mode) = a_group_to_leave_through(true).await;
+        mode.store(200, Ordering::SeqCst);
+        let call = |after| {
+            let a = &a;
+            async move {
+                tokio::time::sleep(Duration::from_millis(after)).await;
+                let out = a.leave_with(group, own, Duration::from_secs(20)).await;
+                (out, if listed(a, group) { write_note(a, group).ok() } else { None })
+            }
+        };
+        let (first, second) = tokio::join!(call(0), call(gap));
+        for (out, wrote) in [&first, &second] {
+            let out = out.as_ref().unwrap();
+            assert_eq!((out.pending, out.refused, out.left), (0, 0, true), "{gap} ms apart");
+            assert_eq!(*wrote, None, "{gap} ms apart");
+        }
+        eventually("she is out", || !listed(&a, group)).await;
+        assert_eq!(a.read(teisync::Store::couldnt_sync).unwrap(), vec![]);
+        assert_eq!(live_notes(&a, own), vec![n]);
+    }
 }

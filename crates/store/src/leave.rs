@@ -2,15 +2,17 @@
 //! another space, a chunk at a time, before the member leaves.
 //!
 //! Each record becomes a create in the target with the same id and its current values (a record the target already
-//! has from an earlier try gets the values it lacks, the difference of each counter, and comes out of Trash), and a
+//! has from an earlier try gets the values it lacks and what the source counted since, [`crate::brought`]), and a
 //! `Move` tombstone in the source that names the target. Other members' edits go with the values as merged; the history
 //! stays in the source's log. The two halves are separate local transactions ([`Store::copy_records`], then
-//! [`Store::mark_moved`], which marks only records whose copy is live in the target), so the SDK can wait for the
+//! [`Store::mark_moved`], which marks only records whose copy is in the target), so the SDK can wait for the
 //! server to take the copies before the source lets go; a crash between them leaves records in both, and moving again
 //! finishes the job without writing them twice.
 //!
 //! The two halves meet edits made in between: `mark_moved` leaves a record that copying it now would add something to,
-//! comparing and marking under one lock, so the SDK copies and marks in rounds until nothing is left.
+//! comparing and marking under one lock, so the SDK copies and marks in rounds until nothing is left. What is done to a
+//! copy in the target between two rounds stays: only what changed in the source since comes over. A copy put in Trash
+//! stays there and its record leaves all the same, unless it was written in the source later.
 //!
 //! Strict refs (design §4.2) between moved records come along. [`Store::move_chunks`] puts each record in the chunk of
 //! those its refs point at or a later one, and a ref that an earlier build cleared in the copy, since its record came
@@ -31,6 +33,7 @@ use teisync_merge::{ChangeSet, FieldState, Op, Record};
 use teisync_schema::{Collection, CollectionKind, sqlite};
 
 use crate::authors::{Author, Authors};
+use crate::brought::{tallied, tally};
 use crate::import::merge_ops;
 use crate::split::{Key, circles, key, set_stands_in, strict_target, through};
 use crate::store::load_visible;
@@ -302,7 +305,7 @@ impl Store {
             let lacks = match (&mine, &theirs) {
                 // Deleted where it was, rather than moved: nothing to bring over.
                 (Some(m), _) if m.is_deleted() && m.moved_to != Some(to) => false,
-                (Some(m), Some(t)) => wrote(cs, t) || (!t.is_deleted() && self.adds(to, c, m, t)?),
+                (Some(m), Some(t)) => wrote(cs, t) || (!t.is_deleted() && self.adds((from, to), c, m, t)?),
                 // Moved here from another space, and written again since.
                 (None, Some(t)) => wrote(cs, t),
                 _ => true,
@@ -315,8 +318,15 @@ impl Store {
     }
 
     /// Whether copying `mine` now would change what its copy `theirs` in `to` shows.
-    fn adds(&self, to: SpaceId, c: &Collection, mine: &Record, theirs: &Record) -> Result<bool, StoreError> {
-        let mut ops = move_ops(c, mine, Some(theirs));
+    fn adds(
+        &self,
+        (from, to): (SpaceId, SpaceId),
+        c: &Collection,
+        mine: &Record,
+        theirs: &Record,
+    ) -> Result<bool, StoreError> {
+        let (brought, _) = self.brought((from, to), c, mine, theirs)?;
+        let mut ops = move_ops(c, mine, theirs, &brought);
         ops.extend(lost_refs(c, mine, theirs));
         if ops.is_empty() {
             return Ok(false);
@@ -341,7 +351,8 @@ impl Store {
     }
 
     /// The first half of a move: one change in `to` that creates `records` there with their values in `from` (or brings
-    /// `to`'s copy up to them). Records no longer live in `from` are skipped. Returns how many it wrote. Past
+    /// `to`'s copy up to them). Records no longer live in `from` are skipped, and so are those whose copy went to Trash
+    /// after they were last written. Returns how many it wrote. Past
     /// [`teisync_merge::MAX_CHANGE_OPS`] ops, or more bytes than a server takes in a change by default (1 MiB), it
     /// writes several changes, each record after those its strict refs point at. When writing one fails, those before
     /// it stay written, and calling again writes the rest. A record too large for a change goes in one of its own: a
@@ -358,14 +369,27 @@ impl Store {
     pub fn copy_records(&mut self, from: SpaceId, to: SpaceId, records: &[RecordRef]) -> Result<usize, StoreError> {
         let (mut ops, mut dated) = (Vec::new(), Dated::new());
         let mut n = 0;
-        let live = self.live_in(from, to, records)?;
-        let moving: BTreeMap<Key, Option<RecordId>> = live.iter().map(|(c, r)| ((c.id, r.id), r.redirect)).collect();
-        for (c, mine) in live {
+        let mut live = Vec::new();
+        for (c, mine) in self.live_in(from, to, records)? {
             let theirs = load_visible(&self.conn, &self.schema, to, c.id, mine.id)?;
-            let mut more = move_ops(c, &mine, theirs.as_ref());
-            if let Some(theirs) = &theirs {
-                more.extend(lost_refs(c, &mine, theirs));
+            if !theirs.as_ref().is_some_and(|t| trashed_since(from, &mine, t)) {
+                live.push((c, mine, theirs));
             }
+        }
+        let moving: BTreeMap<Key, Option<RecordId>> = live.iter().map(|(c, r, _)| ((c.id, r.id), r.redirect)).collect();
+        let mut found = Vec::new();
+        for (c, mine, theirs) in live {
+            let more = if let Some(theirs) = &theirs {
+                let (brought, kept) = self.brought((from, to), c, &mine, theirs)?;
+                let mut more = move_ops(c, &mine, theirs, &brought);
+                more.extend(lost_refs(c, &mine, theirs));
+                if !kept {
+                    found.push(brought);
+                }
+                more
+            } else {
+                merge_ops(c, &mine, None)
+            };
             let more = self.hooked(to, more, &moving)?;
             n += usize::from(!more.is_empty());
             ops.extend(match &theirs {
@@ -373,6 +397,7 @@ impl Store {
                 None => more,
             });
         }
+        self.keep_brought(to, &found)?;
         self.write_ops(to, (LEAVE_MUTATION, &Value::from(to.to_string())), ops, usize::MAX, None)?;
         // After the records they point at.
         self.write_dated(to, dated)?;
@@ -380,8 +405,9 @@ impl Store {
     }
 
     /// The second half of a move: one change in `from` with a `Move` tombstone, naming `to`, for each of `records`
-    /// still live there whose copy is live in `to` and has all that copying it now would bring. One edited since it was
-    /// copied stays: copy it again first. Returns how many it marked. Fails as [`Store::copy_records`].
+    /// still live there whose copy is in `to` and has all that copying it now would bring, or went to Trash there after
+    /// the record was last written. One edited since it was copied stays: copy it again first. Returns how many it
+    /// marked. Fails as [`Store::copy_records`].
     pub fn mark_moved(&mut self, from: SpaceId, to: SpaceId, records: &[RecordRef]) -> Result<usize, StoreError> {
         self.mark(from, to, records, None)
     }
@@ -412,11 +438,16 @@ impl Store {
             let waiting = if author.is_some() { self.waiting_copies(to)? } else { BTreeSet::new() };
             for (c, mine) in self.live_in(from, to, records)? {
                 let copy = load_visible(&self.conn, &self.schema, to, c.id, mine.id)?;
-                let Some(theirs) = copy.filter(|t| !t.is_deleted() && t.created.is_some()) else { continue };
-                if waiting.contains(&(c.id, mine.id)) || self.adds(to, c, &mine, &theirs)? {
+                let Some(theirs) = copy.filter(|t| t.created.is_some()) else { continue };
+                // One whose copy went to Trash since leaves as it is: its copy stays there.
+                let trashed = trashed_since(from, &mine, &theirs);
+                if waiting.contains(&(c.id, mine.id))
+                    || !trashed && (theirs.is_deleted() || self.adds((from, to), c, &mine, &theirs)?)
+                {
                     continue;
                 }
                 if let Some(author) = author
+                    && !trashed
                     && self.points_at_one_to_come((from, to), c, &mine, (author, &mut authors))?
                 {
                     continue;
@@ -444,9 +475,7 @@ impl Store {
         mine: &Record,
         (author, authors): (Author, &mut Authors<'_>),
     ) -> Result<bool, StoreError> {
-        let live = |space, k: Key| -> Result<Option<Record>, StoreError> {
-            Ok(load_visible(&self.conn, &self.schema, space, k.0, k.1)?.filter(|r| !r.is_deleted()))
-        };
+        let there = |space, k: Key| load_visible(&self.conn, &self.schema, space, k.0, k.1);
         let next = |k: Key| -> Result<Option<RecordId>, StoreError> {
             let redirect = |space| {
                 Ok::<_, StoreError>(load_visible(&self.conn, &self.schema, space, k.0, k.1)?.and_then(|r| r.redirect))
@@ -456,8 +485,10 @@ impl Store {
         for tag in strict_refs(c) {
             let target = mine.get(tag).and_then(|v| strict_target(&self.schema, c.id, tag, &v));
             for k in target.map(|t| through(t, next)).transpose()?.into_iter().flatten() {
-                if live(to, k)?.is_none()
-                    && let Some(r) = live(from, k)?
+                let copy = there(to, k)?;
+                if copy.as_ref().is_none_or(Record::is_deleted)
+                    && let Some(r) = there(from, k)?.filter(|r| !r.is_deleted())
+                    && !copy.is_some_and(|t| trashed_since(from, &r, &t))
                     && authors.of_record(from, &r)?.0 == Some(author)
                 {
                     return Ok(true);
@@ -542,13 +573,19 @@ impl Store {
     }
 }
 
-/// The ops that bring `to`'s copy of a record (if any) up to `mine`: a create when it has none. Otherwise, after an
-/// earlier move cut short or a record moved there before: a restore when it is in Trash, the values it lacks or
-/// holds older, and for each counter (and each key of a `map<counter>`) the difference, so edits made in the source
-/// meanwhile come along and nothing counts twice. A `map<set>` gets the elements it lacks, as a `set` does. A register
-/// written in the source with a stamp older than the target's copy loses, as any write would.
-fn move_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) -> Vec<Op> {
-    let Some(theirs) = theirs else { return merge_ops(c, mine, None) };
+/// Whether the copy `theirs` was put in Trash, or moved on, after `mine` was last written in `from`: it stays there, and
+/// the record leaves all the same. What is written in `from` later brings it back, and so does moving a record back to
+/// a space it left for `from`.
+fn trashed_since(from: SpaceId, mine: &Record, theirs: &Record) -> bool {
+    theirs.is_deleted() && theirs.created.is_some() && theirs.moved_to != Some(from) && mine.updated <= theirs.deleted.1
+}
+
+/// The ops that bring `theirs`, the copy a record has in the target, up to `mine`, after an earlier move cut short, for
+/// a record moved there before, or for one edited in the source since it was copied: a restore when it is in Trash, the
+/// values it lacks or holds older, and what the source counted, added and took away beyond what was `brought`
+/// ([`Store::brought`]), so nothing counts twice. A register written in the source with a stamp older than the target's
+/// copy loses, as any write would.
+fn move_ops(c: &Collection, mine: &Record, theirs: &Record, brought: &Record) -> Vec<Op> {
     let (coll, rec) = (c.id, mine.id);
     let mut ops = Vec::new();
     let mut live = theirs.clone();
@@ -557,28 +594,7 @@ fn move_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) -> Vec<Op> {
         live.deleted.0 = false;
     }
     ops.extend(merge_ops(c, mine, Some(&live)));
-    for (&tag, state) in &mine.fields {
-        match (state, live.fields.get(&tag)) {
-            (FieldState::Counter(m), Some(FieldState::Counter(t))) => {
-                let delta = m.value().saturating_sub(t.value());
-                if delta != 0 {
-                    ops.push(Op::Add { coll, rec, tag, delta });
-                }
-            }
-            // Each key of a `map<counter>` both hold, likewise (`merge_ops` sends the keys the target lacks).
-            (FieldState::MapCounter(m), Some(FieldState::MapCounter(t))) => {
-                for (key, mt) in m {
-                    let Some(tt) = t.get(key) else { continue };
-                    let delta = mt.value().saturating_sub(tt.value());
-                    if delta != 0 {
-                        ops.push(Op::MapAdd { coll, rec, tag, key: key.clone(), delta });
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    ops
+    if tallied(c) { tally(mine, &live, brought, ops) } else { ops }
 }
 
 /// The strict ref fields of a collection.

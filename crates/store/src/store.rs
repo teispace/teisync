@@ -12,6 +12,7 @@ use teisync_merge::{ChangeSet, Counted, KvEntry, MAX_CHANGE_OPS, MutationCall, O
 use teisync_schema::{CollectionKind, Schema, sqlite};
 
 use crate::codec::{dec, enc, to_column};
+use crate::leaving::Leaving;
 use crate::split::{PART_BYTES, Room, split};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
@@ -54,9 +55,9 @@ pub struct Store {
     pub(crate) signer: Option<Arc<dyn crate::RecordSigner>>,
     /// Writes that would go to the server are refused ([`Store::close_outbox`]).
     pub(crate) outbox_closed: bool,
-    /// Spaces whose writes that would go to the server are refused ([`Store::close_space`]), and whether the account
-    /// has left them.
-    pub(crate) closed: BTreeMap<SpaceId, bool>,
+    /// Spaces the account is leaving or left, whose writes that would go to the server are refused
+    /// ([`Store::close_space`]).
+    pub(crate) leaving: BTreeMap<SpaceId, Leaving>,
 }
 
 impl std::fmt::Debug for Store {
@@ -111,6 +112,7 @@ impl Store {
             None => HlcClock::new(),
         };
         crate::history::prune(&conn, &schema, wall.now_ms())?;
+        let leaving = crate::leaving::still_closed(&conn)?;
         let mut store = Self {
             conn,
             schema,
@@ -121,7 +123,7 @@ impl Store {
             window_ttl_ms: WINDOW_TTL_MS,
             signer: None,
             outbox_closed: false,
-            closed: BTreeMap::new(),
+            leaving,
         };
         store.follow_visibility()?;
         Ok(store)
@@ -299,23 +301,6 @@ impl Store {
         self.outbox_closed = closed;
     }
 
-    /// Refuses (`true`) or takes again (`false`) writes in `space` that would go to the server, as
-    /// [`Store::close_outbox`] does for all: a device about to leave the space closes it with the check that nothing of
-    /// its own is left there.
-    pub fn close_space(&mut self, space: SpaceId, closed: bool) {
-        if closed {
-            self.closed.insert(space, false);
-        } else {
-            self.closed.remove(&space);
-        }
-    }
-
-    /// The account left `space`, which [`Store::close_space`] closed: it stays closed until the server lists the
-    /// account's spaces again, and with that this device drops it ([`Store::left_spaces`]).
-    pub fn space_left(&mut self, space: SpaceId) {
-        self.closed.insert(space, true);
-    }
-
     /// Whether the server's log of `space` is known to be past what this device has read of it: past the head the last
     /// handshake listed ([`Store::noted_heads`]), or past a change of this device the server took. `false` for a space
     /// that syncs by rules, whose log no device reads.
@@ -370,6 +355,7 @@ impl Store {
             ));
         }
         before.record(&tx, &self.schema, space, change, stamp, wall)?;
+        crate::brought::note(&tx, &self.schema, space, change, mutation.as_ref(), &ops)?;
         // Local-only data is applied above and never enters the outbox: a local space keeps everything, a
         // `sync = false` collection its ops, and a `local = true` field its values (kept aside for rebuilds).
         local::save_local_fields(&tx, &self.schema, space, &ops)?;
@@ -410,7 +396,7 @@ impl Store {
                 "this device is leaving its account: writes that would sync are refused".into(),
             ));
         }
-        if self.closed.contains_key(&space) {
+        if self.leaving.get(&space).is_some_and(|how| how.closed()) {
             return Err(StoreError::Invalid("this account is leaving the space: writes there are refused".into()));
         }
         tx.exec("INSERT INTO _ts_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [space.as_bytes()])?;
@@ -468,21 +454,21 @@ impl Store {
         Ok(())
     }
 
-    /// One change of [`Store::write_ops`].
+    /// One change of [`Store::write_ops`]. Returns its id, `None` when it wrote nothing for the server.
     pub(crate) fn write_part(
         &mut self,
         space: SpaceId,
         call: Option<&MutationCall>,
         ops: Vec<Op>,
         at: Option<Hlc>,
-    ) -> Result<(), StoreError> {
-        self.write_at(space, at, |w| {
+    ) -> Result<Option<ChangeId>, StoreError> {
+        let ((), change) = self.write_at(space, at, |w| {
             if let Some(call) = call {
                 w.mutation(&call.name, call.version, call.args.clone());
             }
             ops.into_iter().try_for_each(|op| w.push_op(op))
         })?;
-        Ok(())
+        Ok(change)
     }
 
     /// `ops` cut into changes of at most `records` records and `bytes` bytes for `space`.
@@ -714,7 +700,7 @@ impl Store {
         tx.commit()?;
         // A part of a move or an import that can go again does, and leaves the list. Until all of it is written the
         // list has it, so a crash in between loses nothing.
-        if self.write_again(&cs, code).unwrap_or(false) {
+        if self.write_again(&cs, code, message).unwrap_or(false) {
             self.conn.exec("DELETE FROM _ts_couldnt_sync WHERE change_id = ?1", [change.as_bytes()])?;
         }
         tags.outbox = true;
@@ -951,6 +937,7 @@ pub(crate) fn unpend(
     series::unwrite(conn, space, &cs.ops, &mut tags)?;
     // It never happened, so it leaves the records' history too.
     crate::history::forget_change(conn, change)?;
+    crate::brought::undo(conn, change)?;
     Ok(Some((cs, tags)))
 }
 
@@ -1095,6 +1082,9 @@ pub(crate) fn apply_one(
         }
     }
     let stamp = Stamp::new(cs.hlc, cs.device_id);
+    if !ours {
+        crate::brought::note_theirs(conn, schema, space, cs.change_id, cs.mutation.as_ref(), &cs.ops)?;
+    }
     let (mut base, mut visible) = (CountedIn::new(), CountedIn::new());
     // History follows the confirmed state, in the server's order: what a pending change of ours hides or a refused
     // one shows never gets in. Our own change's entry, written with it, is redone from it.

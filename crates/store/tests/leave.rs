@@ -481,6 +481,105 @@ fn a_refused_part_goes_again_with_its_stamp() {
     assert_eq!((body(&s, 1), body(&s, 0)), ("newer".into(), "x".repeat(100).into()));
 }
 
+/// What was taken out of a set while the part that added it waited stays out when that part goes again, as a new
+/// change the removal couldn't name; what was added to it stays.
+#[test]
+fn an_element_removed_while_its_part_waited_stays_out() {
+    let mut s = device_at(1_000);
+    let (team, mine) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let ids: Vec<_> = (0..2)
+        .map(|_| {
+            let (id, _) = s.write(team, |w| w.create("note", [("body", "x".repeat(100).into())])).unwrap();
+            for tag in ["out", "in"] {
+                s.write(team, |w| {
+                    w.set_add("note", id, "tags", tag)?;
+                    w.map_set_add("note", id, "reacts", "up", tag)
+                })
+                .unwrap();
+            }
+            id
+        })
+        .collect();
+    let refs: Vec<_> = ids.iter().map(|id| note(*id)).collect();
+    s.copy_records(team, mine, &refs).unwrap();
+    s.write(mine, |w| {
+        w.set_remove("note", ids[0], "tags", "out")?;
+        w.map_set_remove("note", ids[0], "reacts", "up", "out")?;
+        w.set_add("note", ids[0], "tags", "new")
+    })
+    .unwrap();
+    let show = |s: &Store| {
+        let row = s.get(mine, "note", ids[0]).unwrap().unwrap();
+        (row.get("tags"), row.get("reacts"))
+    };
+    let before = show(&s);
+    let copy = s.pending(mine, 1).unwrap().remove(0);
+    s.reject(copy.change_id, "too_large", "").unwrap();
+    assert!(s.pending(mine, 10).unwrap().len() >= 3, "it went again in parts");
+    assert_eq!(show(&s), before);
+    assert_eq!(s.copy_records(team, mine, &refs).unwrap(), 0, "nothing more to bring over");
+    assert_eq!(show(&s), before);
+}
+
+/// A change that points at a waiting part goes behind it, but not for ever: a server that refuses it whatever it waits
+/// for leaves it in "Couldn't sync".
+#[test]
+fn a_change_refused_over_and_over_is_listed() {
+    let (mut s, _, _, mine) = linked();
+    let (a, b) = (RecordId::new_v7(1), RecordId::new_v7(2));
+    s.write(mine, |w| {
+        w.mutation(LEAVE_MUTATION, 1, Value::Null);
+        w.create_with_id("note", a, [("body", "a".into())])
+    })
+    .unwrap();
+    s.write(mine, |w| w.create_with_id("note", b, [("next", at(a))])).unwrap();
+    let mut times = 0;
+    while s.couldnt_sync().unwrap().is_empty() {
+        times += 1;
+        assert!(times < 50, "it still goes again");
+        let last = s.pending(mine, 10).unwrap().pop().unwrap();
+        s.reject(last.change_id, "invalid", "missing_ref").unwrap();
+    }
+    assert!(times > 5, "{times}");
+    assert_eq!(s.pending(mine, 10).unwrap().len(), 1);
+    assert!(s.get(mine, "note", b).unwrap().is_none());
+}
+
+/// What a refused change of a move counted was never brought: copied again, it comes along once, and so does what the
+/// source counted since; what was counted on the copy stays.
+#[test]
+fn a_refused_count_comes_along_with_the_next_copy() {
+    let (mut s, _, team, mine) = linked();
+    let (id, _) = s.write(team, |w| w.create("note", [("likes", 3.into())])).unwrap();
+    let likes = |s: &Store| s.get(mine, "note", id).unwrap().map(|r| r.get("likes"));
+    let refuse = |s: &mut Store| {
+        let last = s.pending(mine, 100).unwrap().pop().unwrap();
+        s.reject(last.change_id, "forbidden", "").unwrap();
+    };
+    s.copy_records(team, mine, &[note(id)]).unwrap();
+    refuse(&mut s);
+    assert_eq!(likes(&s), None);
+    s.copy_records(team, mine, &[note(id)]).unwrap();
+    assert_eq!(likes(&s), Some(3.into()));
+    s.write(team, |w| w.add("note", id, "likes", 2)).unwrap();
+    s.copy_records(team, mine, &[note(id)]).unwrap();
+    assert_eq!(likes(&s), Some(5.into()));
+    refuse(&mut s);
+    s.write(mine, |w| w.add("note", id, "likes", 10)).unwrap();
+    s.write(team, |w| w.add("note", id, "likes", 1)).unwrap();
+    s.copy_records(team, mine, &[note(id)]).unwrap();
+    assert_eq!(likes(&s), Some(16.into()));
+    assert_eq!(s.mark_moved(team, mine, &[note(id)]).unwrap(), 1);
+
+    // Back to the team, and away again: every like counts once, wherever it was given.
+    s.write(mine, |w| w.add("note", id, "likes", 1)).unwrap();
+    assert_eq!(s.move_records(mine, team, &[note(id)]).unwrap(), 1);
+    assert_eq!(s.get(team, "note", id).unwrap().unwrap().get("likes"), 17.into());
+    s.write(team, |w| w.add("note", id, "likes", 1)).unwrap();
+    assert_eq!(s.move_records(team, mine, &[note(id)]).unwrap(), 1);
+    assert_eq!(likes(&s), Some(18.into()));
+}
+
 /// The same long after, when the device no longer notes which changes it had applied: the copy itself tells.
 #[test]
 fn a_refused_copy_still_shown_counts_for_good() {

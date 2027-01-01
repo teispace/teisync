@@ -133,7 +133,7 @@ pub(crate) fn drop_left(
     ] {
         tx.exec(&format!("DELETE FROM {t} WHERE space = ?1"), [s])?;
     }
-    tx.exec("UPDATE _ts_space SET applied_seq = 0, cursor = NULL WHERE space = ?1", [s])?;
+    tx.exec("UPDATE _ts_space SET applied_seq = 0, own_seq = 0, cursor = NULL WHERE space = ?1", [s])?;
     // Dropped again before the app dismissed it: the first time and the counts stay.
     tx.exec(
         "INSERT INTO _ts_left (space, kind, left_ms, couldnt_sync) VALUES (?1, ?2, ?3, ?4) \
