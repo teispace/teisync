@@ -4688,8 +4688,10 @@ impl SyncStore for PgStore {
             let client = self.client().await?;
             client
                 .execute(
+                    // The condition again on the row itself: one queued again since the subquery read it stays.
                     "DELETE FROM outbox WHERE id IN (SELECT id FROM outbox WHERE feed = $1
-                       AND ((state = 1 AND done_ms < $2) OR (state = 2 AND done_ms < $3)) ORDER BY id LIMIT $4)",
+                       AND ((state = 1 AND done_ms < $2) OR (state = 2 AND done_ms < $3)) ORDER BY id LIMIT $4)
+                     AND ((state = 1 AND done_ms < $2) OR (state = 2 AND done_ms < $3))",
                     &[&feed.0, &delivered_before_ms, &dead_before_ms, &i64::from(limit)],
                 )
                 .await
