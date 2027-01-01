@@ -5,6 +5,8 @@
 //! change's stored body holds the packed points. Only readable and server spaces can be read this way; a private
 //! space's chunks are sealed.
 
+use std::collections::VecDeque;
+
 use teisync_foundation::{ErrorKind, Points, RecordId, Seq, SeriesKey, SpaceId, TenantId};
 use teisync_merge::{ChangeSet, Op, SeriesChunk};
 use teisync_storage::{Limit, RecordKey, SeriesChunkRow, SpaceMode, StoreError, SyncStore};
@@ -62,10 +64,48 @@ pub struct SeriesAppended {
     pub pushed: Pushed,
 }
 
+/// The stored bytes of the changes a fetch reads at a time of series that don't fit one answer.
+pub const SERIES_PART_BYTES: u64 = 1 << 20;
+
+/// The series of a fetch's first record when they are more than one answer holds in memory
+/// ([`Server::rest_of_series`]).
+#[derive(Clone, Debug)]
+pub struct SeriesRest {
+    series: VecDeque<SeriesWalk>,
+    /// Changes past it are left out (a device pulls those), so every read of the rest finds the same.
+    upto: Seq,
+}
+
+impl SeriesRest {
+    pub(crate) fn new(series: impl IntoIterator<Item = SeriesKey>, upto: Seq) -> Self {
+        Self { series: series.into_iter().map(SeriesWalk::new).collect(), upto }
+    }
+}
+
+/// A read of a series on its way ([`Server::walk_series`]).
+#[derive(Clone, Debug)]
+pub(crate) struct SeriesWalk {
+    series: SeriesKey,
+    /// Where the index's next page starts.
+    after: Option<(u64, Seq)>,
+    /// Index rows whose changes aren't read yet; `read` once no page of them is left.
+    rows: VecDeque<SeriesChunkRow>,
+    read: bool,
+    /// Chunks read, in series order, that one still to be read may come before.
+    ahead: Vec<SeriesPart>,
+}
+
+impl SeriesWalk {
+    pub(crate) const fn new(series: SeriesKey) -> Self {
+        Self { series, after: None, rows: VecDeque::new(), read: false, ahead: Vec::new() }
+    }
+}
+
 impl<S: SyncStore> Server<S> {
     /// Reads a series of a readable or server space from the log: the chunks the series index lists, decoded,
-    /// with their points in `range`. It reads every change the index holds for the series (one per chunk write),
-    /// so it costs about what a device's first download of the series does. A private space's chunks are sealed:
+    /// with their points in `range`. It reads the changes the index holds for the series (one per chunk write) from the
+    /// first until it has its points, so a whole read costs about what a device's first download of the series does, and
+    /// holds little more than it returns. A private space's chunks are sealed:
     /// [`ErrorKind::Forbidden`]. A deleted series reads empty.
     pub async fn read_series(
         &self,
@@ -90,51 +130,128 @@ impl<S: SyncStore> Server<S> {
             return Ok(SeriesRead::default());
         }
         let keep = |k: i64| k >= from && to.is_none_or(|t| k < t);
-        let mut chunks = Vec::new();
-        let mut after = None;
-        loop {
-            let page = self.store.series_chunks(tenant, space, series, after, INDEX_PAGE).await?;
-            for row in &page {
-                let Some(set) = self.indexed_change(tenant, space, row).await? else { continue };
-                for op in &set.ops {
-                    let Some((key, chunk)) = op.series_chunk() else { continue };
-                    let (true, Some(id)) = (key == series, op.record()) else { continue };
-                    // A chunk that doesn't unpack is skipped, as every device skips it.
-                    let Ok(points) = Points::decode(&chunk.points) else { continue };
-                    if points.keys().any(keep) {
-                        chunks.push(SeriesPart { seq: chunk.seq, id, change: row.change, points });
-                    }
-                }
-            }
-            match page.last() {
-                Some(r) if page.len() == INDEX_PAGE as usize => after = Some((r.seq, r.change)),
-                _ => break,
-            }
-        }
-        chunks.sort_by_key(|p| (p.seq, p.id));
         let mut out = SeriesRead::default();
         let mut room = if range.limit == 0 { usize::MAX } else { range.limit };
-        for mut part in chunks {
-            let wanted = part.points.keys().filter(|&k| keep(k)).count();
-            if room == 0 {
-                out.more = true;
-                break;
-            }
-            if wanted < part.points.len() || wanted > room {
-                let values: Vec<i64> =
-                    part.points.rows().filter(|r| keep(r[0])).take(room).flat_map(|r| r.iter().copied()).collect();
-                part.points =
-                    Points::new(part.points.columns(), values).map_err(|_| CoreError::Corrupt(part.change))?;
-            }
-            let taken = part.points.len();
-            room -= taken;
-            out.parts.push(part);
-            if taken < wanted {
-                out.more = true;
-                break;
+        let mut walk = SeriesWalk::new(series);
+        while let Some(parts) = self.walk_series(tenant, space, &mut walk, &keep, room).await? {
+            for mut part in parts {
+                let wanted = part.points.keys().filter(|&k| keep(k)).count();
+                if room == 0 {
+                    out.more = true;
+                    return Ok(out);
+                }
+                if wanted < part.points.len() || wanted > room {
+                    let values: Vec<i64> =
+                        part.points.rows().filter(|r| keep(r[0])).take(room).flat_map(|r| r.iter().copied()).collect();
+                    part.points =
+                        Points::new(part.points.columns(), values).map_err(|_| CoreError::Corrupt(part.change))?;
+                }
+                let taken = part.points.len();
+                room -= taken;
+                out.parts.push(part);
+                if taken < wanted {
+                    out.more = true;
+                    return Ok(out);
+                }
             }
         }
         Ok(out)
+    }
+
+    /// The next change in the index of `walk`'s series.
+    async fn next_indexed(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        walk: &mut SeriesWalk,
+    ) -> Result<Option<SeriesChunkRow>, CoreError> {
+        if walk.rows.is_empty() && !walk.read {
+            let page = self.store.series_chunks(tenant, space, walk.series, walk.after, INDEX_PAGE).await?;
+            walk.read = page.len() < INDEX_PAGE as usize;
+            walk.after = page.last().map(|r| (r.seq, r.change));
+            walk.rows = page.into();
+        }
+        Ok(walk.rows.pop_front())
+    }
+
+    /// The next changes that hold chunks of the series in `rest`, with nothing else of theirs, for a fetch: about
+    /// [`SERIES_PART_BYTES`] as stored, the first change whatever its size. `None` when there are no more.
+    pub async fn rest_of_series(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        rest: &mut SeriesRest,
+    ) -> Result<Option<Vec<(Seq, ChangeSet)>>, CoreError> {
+        let mut out = Vec::new();
+        let mut bytes = 0;
+        while let Some(walk) = rest.series.front_mut() {
+            let Some(row) = self.next_indexed(tenant, space, walk).await? else {
+                rest.series.pop_front();
+                continue;
+            };
+            if row.change > rest.upto {
+                continue;
+            }
+            if bytes > 0 && bytes + row.bytes > SERIES_PART_BYTES {
+                walk.rows.push_front(row);
+                break;
+            }
+            // Only the chunks of this series go: nothing else of the change is the reader's to see.
+            // (A schema with series keeps the log whole, so an indexed change is never pruned.)
+            if let Some(mut set) = self.indexed_change(tenant, space, &row).await? {
+                bytes += row.bytes;
+                set.ops.retain(|op| op.series_chunk().is_some_and(|(k, _)| k == walk.series));
+                if !set.ops.is_empty() {
+                    out.push((row.change, set));
+                }
+            }
+        }
+        Ok((!out.is_empty() || !rest.series.is_empty()).then_some(out))
+    }
+
+    /// The next chunks of `walk` with points in the range `keep`, in series order; `None` at the end. It holds the
+    /// chunks of one number at a time (the index is in the order of the lowest number each change holds), and of those
+    /// no more than have `most` points and one after them.
+    pub(crate) async fn walk_series(
+        &self,
+        tenant: TenantId,
+        space: SpaceId,
+        walk: &mut SeriesWalk,
+        keep: &(impl Fn(i64) -> bool + Sync),
+        most: usize,
+    ) -> Result<Option<Vec<SeriesPart>>, CoreError> {
+        loop {
+            let Some(row) = self.next_indexed(tenant, space, walk).await? else {
+                let rest = std::mem::take(&mut walk.ahead);
+                return Ok((!rest.is_empty()).then_some(rest));
+            };
+            // This change and those after it hold no chunk numbered below its row: the ones read that are, are next.
+            let known = walk.ahead.partition_point(|p| p.seq < row.seq);
+            let rest = walk.ahead.split_off(known);
+            let next = std::mem::replace(&mut walk.ahead, rest);
+            if let Some(set) = self.indexed_change(tenant, space, &row).await? {
+                for op in &set.ops {
+                    let Some((key, chunk)) = op.series_chunk() else { continue };
+                    let (true, Some(id)) = (key == walk.series, op.record()) else { continue };
+                    // A chunk that doesn't unpack is skipped, as every device skips it.
+                    let Ok(points) = Points::decode(&chunk.points) else { continue };
+                    if points.keys().any(keep) {
+                        walk.ahead.push(SeriesPart { seq: chunk.seq, id, change: row.change, points });
+                    }
+                }
+                walk.ahead.sort_by_key(|p| (p.seq, p.id));
+                let mut points = 0;
+                let enough = walk.ahead.iter().position(|p| {
+                    let before = points;
+                    points += p.points.keys().filter(|&k| keep(k)).count();
+                    before >= most
+                });
+                walk.ahead.truncate(enough.map_or(usize::MAX, |n| n + 1));
+            }
+            if !next.is_empty() {
+                return Ok(Some(next));
+            }
+        }
     }
 
     /// Appends `points` to a series of a readable or server space as one chunk, written as the tenant's server

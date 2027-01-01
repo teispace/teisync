@@ -2698,7 +2698,7 @@ impl Sim {
         let account = self.accounts[0].0;
         let page = self
             .rt
-            .block_on(server.store().key_events_after(self.tenant, p, account, Seq::ZERO, 100_000))
+            .block_on(server.store().key_events_after(self.tenant, p, account, Seq::ZERO, Limit::page(100_000)))
             .map_err(err("key events"))?;
         let b = self.rt.block_on(server.account_box(self.tenant, account)).map_err(err("box"))?.ok_or("no box")?;
         let ab = AccountBox::from_bytes(&b).map_err(err("account box"))?;
@@ -2825,7 +2825,7 @@ impl Sim {
         let server = self.server.as_ref().ok_or("no server")?;
         let page = self
             .rt
-            .block_on(server.store().snapshot_page(self.tenant, space, ORDER, None, 10_000))
+            .block_on(server.store().snapshot_page(self.tenant, space, ORDER, None, Limit::page(10_000)))
             .map_err(err("snapshot"))?;
         page.records
             .into_iter()
@@ -2841,7 +2841,7 @@ impl Sim {
         let server = self.server.as_ref().ok_or("no server")?;
         let page = self
             .rt
-            .block_on(server.store().snapshot_page(self.tenant, self.board, TASK, None, 10_000))
+            .block_on(server.store().snapshot_page(self.tenant, self.board, TASK, None, Limit::page(10_000)))
             .map_err(err("snapshot"))?;
         page.records
             .into_iter()
@@ -2856,7 +2856,7 @@ impl Sim {
         let server = self.server.as_ref().ok_or("no server")?;
         let page = self
             .rt
-            .block_on(server.store().snapshot_page(self.tenant, space, CollectionId(1), None, 10_000))
+            .block_on(server.store().snapshot_page(self.tenant, space, CollectionId(1), None, Limit::page(10_000)))
             .map_err(err("snapshot"))?;
         page.records
             .into_iter()

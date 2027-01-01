@@ -70,6 +70,13 @@ Additive, nothing to change. Apps on the bindings can now do the whole sign-out 
 let the person sync, discard (`discardPending`, after `copyToLocal(…, pending)` to keep a copy) or stay signed in;
 then `wipe(keepLocal:)`.
 
+### Without `[tls]`, the server speaks HTTP/1.1 only
+
+The listener without `[tls]` also answered clients that spoke HTTP/2 without asking first (h2c), which no document
+offered; it now closes their connections. A proxy or load balancer set to speak HTTP/2 to the server (Caddy's
+`reverse_proxy h2c://…` or `versions h2c`, for example) goes back to HTTP/1.1 before the server is upgraded. Nothing
+changes between the proxy and its clients, for WebSockets, or on the metrics listener.
+
 ## From `c9a1225a` to `f314dee3`
 
 `c9a1225a` (#363, 22 December 2026) is the commit apps pinned before the first tag; `f314dee3` (#373) is the

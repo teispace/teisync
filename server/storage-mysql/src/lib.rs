@@ -1296,12 +1296,12 @@ impl SyncStore for MyStore {
         s: SpaceId,
         coll: CollectionId,
         after: Option<RecordId>,
-        limit: u32,
+        limit: Limit,
     ) -> Result<SnapshotPage, StoreError> {
         let mut tx = self.read_tx().await?;
         let info = read_space(&mut tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
         let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
-        let limit = limit.max(1);
+        let most = limit.rows.max(1);
         let sql = fitting(
             RECORD_COLUMNS,
             "SELECT coll, rec, LENGTH(body) AS len FROM records
@@ -1310,11 +1310,11 @@ impl SyncStore for MyStore {
             PAGE_RECORDS,
         );
         let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
-        let p = (tb.clone(), sb.clone(), int(coll.0), b(after), int(i64::from(limit) + 1), tb, sb, PAGE_BYTES);
+        let p = (tb.clone(), sb.clone(), int(coll.0), b(after), int(i64::from(most) + 1), tb, sb, limit.bytes);
         let rows: Vec<Row> = tx.exec(sql, p).await.my()?;
         tx.commit().await.my()?;
         let records = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<_, _>>()?;
-        Ok(row::snapshot(info.seq, records, limit, cut(&rows)?))
+        Ok(row::snapshot(info.seq, records, most, cut(&rows)?))
     }
 
     async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
@@ -3320,7 +3320,7 @@ impl SyncStore for MyStore {
         s: SpaceId,
         a: AccountId,
         after: Seq,
-        limit: u32,
+        limit: Limit,
     ) -> Result<KeyPage, StoreError> {
         let mut tx = self.read_tx().await?;
         let head = key_head(&mut tx, t, s).await?;
@@ -3341,10 +3341,10 @@ impl SyncStore for MyStore {
                     u(after.0),
                     int(head),
                     b(a.as_bytes()),
-                    int(i64::from(limit) + 1),
+                    int(i64::from(limit.rows) + 1),
                     b(t.as_bytes()),
                     b(s.as_bytes()),
-                    int(PAGE_BYTES),
+                    int(limit.bytes),
                 ],
             )
             .await
@@ -3353,7 +3353,7 @@ impl SyncStore for MyStore {
         #[allow(clippy::cast_sign_loss)]
         Ok(row::key_page(
             rows.iter().map(row::key_event).collect::<Result<_, _>>()?,
-            limit,
+            limit.rows,
             cut(&rows)?,
             Seq((head as u64).max(after.0)),
         ))

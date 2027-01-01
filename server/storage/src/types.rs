@@ -1058,6 +1058,11 @@ pub struct Limit {
 }
 
 impl Limit {
+    /// `rows` and [`PAGE_BYTES`](crate::PAGE_BYTES): a page of a read that names no byte limit of its own.
+    pub const fn page(rows: u32) -> Self {
+        Self { rows, bytes: crate::PAGE_BYTES }
+    }
+
     /// A row limit with no byte limit.
     pub const fn rows(rows: u32) -> Self {
         Self { rows, bytes: u32::MAX }
