@@ -1429,6 +1429,9 @@ impl Sim {
                     continue;
                 }
                 added = false;
+                if self.owes_second(space) {
+                    continue;
+                }
                 // The MLS space: once it switched, so the second account joins the group by a commit.
                 let ready = self.devs[0].ring.current(space).is_some()
                     && (Some(space) != self.mls
@@ -1445,6 +1448,25 @@ impl Sim {
             self.second_added = added;
         }
         Ok(())
+    }
+
+    /// Whether a device of the first account has the second in its log of the private `space`, when a restored server
+    /// lacks it: that device posts the addition again, and the first account adds nobody meanwhile. A run where it
+    /// never does doesn't come to rest.
+    fn owes_second(&self, space: SpaceId) -> bool {
+        let second = self.accounts[1].1.identity_public();
+        self.report.restores > 0
+            && self.devs.iter().enumerate().any(|(i, d)| {
+                d.account == 0
+                    && Some(i) != self.revocation.device
+                    && d.ring.log(space).is_some_and(|l| l.member(&second).is_some())
+            })
+    }
+
+    fn second_missing(&self) -> Option<String> {
+        let owed = self.privates().into_iter().any(|s| self.owes_second(s));
+        (self.private.is_some() && !self.second_added)
+            .then(|| format!("the second account isn't in every private space, its addition owed by a device: {owed}"))
     }
 
     /// The MLS control plane, as the SDK's background task runs it (`Keys::mls`): devices post their key packages,
@@ -2053,7 +2075,7 @@ impl Sim {
         self.crash_server()?;
         self.report.restores += 1;
         // The first account looks again whether the second is in the private space: it adds it again if the restore lost
-        // the addition and no member's device has it to post back.
+        // the addition and none of its devices has it to post back (`owes_second`).
         self.second_added = false;
         self.history.server_restored();
         // A new file: the old database's connections may still be closing.
@@ -2343,7 +2365,7 @@ impl Sim {
     }
 
     fn why_not_quiet(&self) -> String {
-        let mut out = Vec::new();
+        let mut out = Vec::from_iter(self.second_missing());
         for (i, d) in self.devs.iter().enumerate() {
             let pending: usize = self
                 .spaces_of(i)
