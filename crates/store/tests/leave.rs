@@ -275,7 +275,7 @@ const LINKED: &str = r#"
 version = 1
 [collections.note]
 id = 1
-fields = { body = { tag = 1, type = "text" }, next = { tag = 2, type = "ref<note>", strict = true }, likes = { tag = 3, type = "i64", merge = "counter" } }
+fields = { body = { tag = 1, type = "text" }, next = { tag = 2, type = "ref<note>", strict = true }, likes = { tag = 3, type = "i64", merge = "counter" }, tags = { tag = 4, type = "set<text>", merge = "set" } }
 "#;
 
 /// A member of a team space who leaves for a space of their own, with notes that have strict refs.
@@ -519,6 +519,267 @@ fn an_element_removed_while_its_part_waited_stays_out() {
     assert_eq!(show(&s), before);
     assert_eq!(s.copy_records(team, mine, &refs).unwrap(), 0, "nothing more to bring over");
     assert_eq!(show(&s), before);
+}
+
+/// A store in a file, and the plain connection to it that the tests below make writes fail with.
+struct Filed {
+    path: std::path::PathBuf,
+    clock: Arc<TestClock>,
+    db: rusqlite::Connection,
+}
+
+impl Filed {
+    fn new() -> (Self, Store) {
+        let path =
+            std::env::temp_dir().join(format!("teisync-leave-{}.db", teisync_foundation::ChangeId::new_random()));
+        let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+        let s = Self::store(&path, &clock);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        (Self { path, clock, db }, s)
+    }
+
+    fn store(path: &std::path::Path, clock: &Arc<TestClock>) -> Store {
+        Store::open(path, Arc::new(Schema::from_toml(LINKED).unwrap()), clock.clone()).unwrap()
+    }
+
+    /// Lets the next `n` rows be written, and no more until [`Filed::heal`].
+    fn fail_after(&self, n: i64) {
+        let tables = "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '\\_ts\\_%' ESCAPE '\\'";
+        let names: Vec<String> =
+            self.db.prepare(tables).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        self.db.execute_batch(&format!("CREATE TABLE fault (n); INSERT INTO fault VALUES ({n})")).unwrap();
+        for name in names {
+            for what in ["INSERT", "UPDATE", "DELETE"] {
+                let trigger = format!(
+                    "CREATE TRIGGER fault_{what}_{name} BEFORE {what} ON {name} BEGIN UPDATE fault SET n = n - 1; \
+                     SELECT RAISE(ABORT, 'no more') FROM fault WHERE n < 0; END"
+                );
+                self.db.execute_batch(&trigger).unwrap();
+            }
+        }
+    }
+
+    fn heal(&self) {
+        let triggers = "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'fault\\_%' ESCAPE '\\'";
+        let names: Vec<String> =
+            self.db.prepare(triggers).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        for name in names {
+            self.db.execute_batch(&format!("DROP TRIGGER {name}")).unwrap();
+        }
+        self.db.execute_batch("DROP TABLE fault").unwrap();
+    }
+}
+
+impl Drop for Filed {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
+        }
+    }
+}
+
+/// The database fails at any one write while the store takes in a refusal and writes the change again: nothing of it
+/// happened then, also after a restart, and when the server refuses it once more all of it does. So no move finds half
+/// of what a part held, and nothing taken out of a set comes back.
+#[test]
+fn a_refusal_is_taken_in_whole_or_not_at_all() {
+    for circle in [false, true] {
+        let mut stopped = 0;
+        for n in 0.. {
+            assert!(n < 2_000, "it never got through");
+            let (file, mut s) = Filed::new();
+            let (team, mine) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+            let ids: Vec<_> = (0..4).map(RecordId::new_v7).collect();
+            s.write(team, |w| {
+                ids.iter().try_for_each(|id| {
+                    w.create_with_id("note", *id, [("body", "x".repeat(100).into())])?;
+                    w.set_add("note", *id, "tags", "out")?;
+                    w.set_add("note", *id, "tags", "kept")
+                })
+            })
+            .unwrap();
+            if circle {
+                s.write(team, |w| {
+                    w.set("note", ids[0], "next", at(ids[3]))?;
+                    w.set("note", ids[3], "next", at(ids[0]))
+                })
+                .unwrap();
+            }
+            // The copies, in two parts as an older build cut them, or in one that is too large.
+            for part in ids.chunks(if circle { 2 } else { 4 }) {
+                let tags = || Value::List(vec!["kept".into(), "out".into()]);
+                let next =
+                    |id| [(ids[0], ids[3]), (ids[3], ids[0])].iter().find(|(a, _)| *a == id).map(|(_, b)| at(*b));
+                s.write(mine, |w| {
+                    w.mutation(LEAVE_MUTATION, 1, Value::from(mine.to_string()));
+                    part.iter().try_for_each(|id| {
+                        let next = next(*id).filter(|_| circle).unwrap_or_default();
+                        let fields = [("body", "x".repeat(100).into()), ("tags", tags()), ("next", next)];
+                        w.create_with_id("note", *id, fields)
+                    })
+                })
+                .unwrap();
+            }
+            s.write(mine, |w| ids.iter().try_for_each(|id| w.set_remove("note", *id, "tags", "out"))).unwrap();
+            let state = |s: &Store| {
+                let rows = s.list(mine, "note", false).unwrap();
+                let rows: Vec<_> = rows.iter().map(|r| (r.id, r.get("next"), r.get("tags"))).collect();
+                (rows, s.couldnt_sync().unwrap(), s.refused_copies(team, mine).unwrap())
+            };
+            let (before, waiting) = (state(&s), s.pending(mine, 100).unwrap());
+            let refused = waiting[0].change_id;
+            let code = if circle { "invalid" } else { "too_large" };
+
+            file.fail_after(n);
+            let failed = s.reject(refused, code, "no").is_err();
+            file.heal();
+            if failed {
+                stopped += 1;
+                assert_eq!((state(&s), s.pending(mine, 100).unwrap()), (before.clone(), waiting.clone()), "at {n}");
+                drop(s);
+                s = Filed::store(&file.path, &file.clock);
+                assert_eq!((state(&s), s.pending(mine, 100).unwrap()), (before.clone(), waiting), "at {n}, restarted");
+                s.reject(refused, code, "no").unwrap();
+            }
+            assert_eq!(state(&s), before, "at {n}");
+            assert!(s.pending(mine, 100).unwrap().iter().all(|cs| cs.change_id != refused));
+            let refs: Vec<_> = ids.iter().map(|id| note(*id)).collect();
+            assert_eq!(s.copy_records(team, mine, &refs).unwrap(), 0, "nothing is left to bring, at {n}");
+            if !failed {
+                break;
+            }
+        }
+        assert!(stopped > 10, "{stopped}");
+    }
+}
+
+/// A record that went round by other spaces and comes to one it was in before: what it counted and held there came back
+/// with it, so nothing counts twice, whether or not anyone wrote on it since.
+#[test]
+fn a_record_that_comes_back_by_way_of_others_counts_once() {
+    for written in [true, false] {
+        let mut s = device_at(1_000);
+        let spaces: Vec<_> = (1..=3).map(SpaceId::new_v7).collect();
+        let (id, _) = s.write(spaces[0], |w| w.create("note", [("likes", 3.into())])).unwrap();
+        s.write(spaces[0], |w| {
+            w.set_add("note", id, "tags", "first")?;
+            w.map_add("note", id, "votes", "a", 2)
+        })
+        .unwrap();
+        let (mut likes, mut votes) = (3, 2);
+        for (from, to) in [(0, 2), (2, 1), (1, 0), (0, 2), (2, 1), (1, 2), (2, 0)] {
+            if written {
+                likes += 10;
+                votes += 1;
+                s.write(spaces[from], |w| {
+                    w.add("note", id, "likes", 10)?;
+                    w.map_add("note", id, "votes", "a", 1)
+                })
+                .unwrap();
+            }
+            assert_eq!(s.move_records(spaces[from], spaces[to], &[note(id)]).unwrap(), 1, "{from} to {to}, {written}");
+            let row = s.get(spaces[to], "note", id).unwrap().unwrap();
+            assert!(!row.deleted, "{from} to {to}, {written}");
+            let want =
+                (likes.into(), Value::List(vec!["first".into()]), Value::Map([("a".into(), votes.into())].into()));
+            assert_eq!((row.get("likes"), row.get("tags"), row.get("votes")), want, "{from} to {to}, {written}");
+        }
+    }
+}
+
+/// What was taken out of a set while a record was in other spaces stays out when it comes back to one where it was still
+/// in: also a set, or a key of a map, that the last of them never saw anything in.
+#[test]
+fn an_element_taken_out_on_the_way_stays_out() {
+    let mut s = device_at(1_000);
+    let (a, b, c) = (SpaceId::new_v7(1), SpaceId::new_v7(2), SpaceId::new_v7(3));
+    let (id, _) = s.write(a, |w| w.create("note", [("body", "x".into())])).unwrap();
+    let refs = [note(id)];
+    s.move_records(a, b, &refs).unwrap();
+    for tag in ["out", "kept"] {
+        s.write(b, |w| {
+            w.set_add("note", id, "tags", tag)?;
+            w.map_set_add("note", id, "reacts", "up", tag)
+        })
+        .unwrap();
+    }
+    s.write(b, |w| w.map_set_add("note", id, "reacts", "down", "out")).unwrap();
+    s.move_records(b, c, &refs).unwrap();
+    s.write(c, |w| {
+        w.set_remove("note", id, "tags", "out")?;
+        w.map_set_remove("note", id, "reacts", "up", "out")?;
+        w.map_set_remove("note", id, "reacts", "down", "out")
+    })
+    .unwrap();
+    s.move_records(c, a, &refs).unwrap();
+    s.move_records(a, b, &refs).unwrap();
+    let row = s.get(b, "note", id).unwrap().unwrap();
+    let kept = Value::List(vec!["kept".into()]);
+    assert_eq!((row.deleted, row.get("tags")), (false, kept.clone()));
+    let Value::Map(mut reacts) = row.get("reacts") else { panic!("{row:?}") };
+    reacts.retain(|_, of| *of != Value::List(vec![]));
+    assert_eq!(reacts, [("up".into(), kept)].into());
+}
+
+/// An older build's unsent copy, found to have what it has, is then refused, and goes again or is made anew: it counts
+/// once, as does what was counted on either side.
+#[test]
+fn a_copy_judged_before_it_was_refused_counts_once() {
+    for code in ["too_large", "forbidden"] {
+        let (file, mut s) = Filed::new();
+        let (team, mine) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+        let ids = [RecordId::new_v7(1), RecordId::new_v7(2)];
+        let refs = ids.map(note);
+        s.write(team, |w| {
+            let fields = || [("likes", 3.into()), ("body", "x".repeat(500).into())];
+            ids.iter().try_for_each(|id| w.create_with_id("note", *id, fields()))
+        })
+        .unwrap();
+        s.copy_records(team, mine, &refs).unwrap();
+        file.db.execute_batch("DELETE FROM _ts_brought").unwrap();
+        assert_eq!(s.copy_records(team, mine, &refs).unwrap(), 0);
+        let copy = s.pending(mine, 1).unwrap()[0].change_id;
+        s.reject(copy, code, "").unwrap();
+        assert_eq!(s.pending(mine, 9).unwrap().len(), if code == "too_large" { 2 } else { 0 });
+        s.write(team, |w| w.add("note", ids[0], "likes", 10)).unwrap();
+        s.write(mine, |w| w.add("note", ids[0], "likes", 5)).unwrap();
+        for _ in 0..2 {
+            s.copy_records(team, mine, &refs).unwrap();
+            let likes = ids.map(|id| s.get(mine, "note", id).unwrap().unwrap().get("likes"));
+            assert_eq!(likes, [18.into(), 3.into()], "{code}");
+        }
+        assert_eq!(s.mark_moved(team, mine, &refs).unwrap(), 2);
+    }
+}
+
+/// A copy this device knows nothing about (an older build made it, or it came with a snapshot): what another device
+/// counted in the source before the copy was made, and this one hears of after, still comes over. What was counted on
+/// the copy stays when nobody wrote in the source since.
+#[test]
+fn a_copy_nothing_is_known_about_gets_what_it_lacks() {
+    for on_the_copy in [false, true] {
+        let (file, mut s) = Filed::new();
+        let (_other, mut other) = Filed::new();
+        let (team, mine) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+        let (id, _) = s.write(team, |w| w.create("note", [("likes", 3.into())])).unwrap();
+        let seq = deliver(&mut s, &mut other, team, 1);
+        other.write(team, |w| w.add("note", id, "likes", 100)).unwrap();
+        file.clock.0.fetch_add(60_000, Ordering::Relaxed);
+        s.copy_records(team, mine, &[note(id)]).unwrap();
+        file.db.execute_batch("DELETE FROM _ts_brought").unwrap();
+        let likes = |s: &Store| s.get(mine, "note", id).unwrap().unwrap().get("likes");
+        if on_the_copy {
+            s.write(mine, |w| w.add("note", id, "likes", 5)).unwrap();
+            s.copy_records(team, mine, &[note(id)]).unwrap();
+            assert_eq!(likes(&s), 8.into());
+        }
+        deliver(&mut other, &mut s, team, seq);
+        for _ in 0..2 {
+            s.copy_records(team, mine, &[note(id)]).unwrap();
+            assert_eq!(likes(&s), if on_the_copy { 108 } else { 103 }.into(), "{on_the_copy}");
+        }
+        assert_eq!(s.mark_moved(team, mine, &[note(id)]).unwrap(), 1);
+    }
 }
 
 /// A change that points at a waiting part goes behind it, but not for ever: a server that refuses it whatever it waits

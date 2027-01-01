@@ -1,7 +1,7 @@
 //! A part of a move or an import that the server refused, written again where that helps: one that was too large in
 //! smaller parts, and one that pointed a strict ref (design §4.2) at a record of such a part after it. The handshake
 //! doesn't say how large a change the server takes, and an app built before copies were cut by size may have left
-//! larger parts in the outbox.
+//! larger parts in the outbox. What the app wrote under the records of a part goes again behind it, too.
 //!
 //! The new parts keep the refused change's stamp. The refusal comes right after connecting, often before what other
 //! devices wrote meanwhile, and with a stamp of now the old values would win over their edits. With their own they do
@@ -11,15 +11,15 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::{OptionalExtension, params};
-use teisync_foundation::{ChangeId, ErrorKind, FieldTag, Hlc, SpaceId, Value};
+use rusqlite::{Connection, OptionalExtension, params};
+use teisync_foundation::{ChangeId, ErrorKind, FieldTag, Hlc, HlcClock, SpaceId, Value};
 use teisync_merge::{ChangeSet, FieldState, MutationCall, Op};
 
 use crate::codec::{dec, enc};
 use crate::split::{Key, PART_BYTES, key, strict_target};
 use crate::sql::Cached;
 use crate::store::{is_discarded, load_base, load_visible, unpend};
-use crate::{IMPORT_MUTATION, LEAVE_MUTATION, Store, StoreError};
+use crate::{ChangeTags, IMPORT_MUTATION, LEAVE_MUTATION, Store, StoreError};
 
 /// How often what a change wrote goes again at most. Halves of halves come to about ten times for a server that takes
 /// very small changes; past this it is listed as refused, whatever keeps it from being taken.
@@ -42,57 +42,64 @@ struct Element {
 
 impl Store {
     /// Writes the ops of `cs`, refused with `code` and undone here, again if it is a part of a move or an import, or
-    /// any change that points a strict ref at a record of such a part still in the outbox: one the app wrote while the
-    /// part waited, say. Returns whether it did.
+    /// any change that points a strict ref at a record of one still in the outbox: one the app wrote while a part
+    /// waited, say, or under what it wrote then. Returns what that changed here, `None` when it doesn't go again.
+    ///
+    /// All of it is written in the open transaction `tx`, the one that undid `cs`: parts that go again keep its stamp,
+    /// so a move couldn't tell what a half of them wrote from `cs` itself, and would wait for it for good.
     ///
     /// One that was too large goes again in parts half as large each time, so a record that is too large by itself ends
     /// up refused alone. One that points at a waiting part goes behind it, and where that part would be refused for the
     /// same reason (they point at each other), the two are cut into parts anew ([`Store::cut_anew`]). What went again
     /// [`MAX_AGAIN`] times goes no more.
-    pub(crate) fn write_again(&mut self, cs: &ChangeSet, code: &str, message: &str) -> Result<bool, StoreError> {
+    pub(crate) fn write_again(
+        &self,
+        tx: &Connection,
+        clock: &mut HlcClock,
+        cs: &ChangeSet,
+        code: &str,
+    ) -> Result<Option<ChangeTags>, StoreError> {
         let mut times = self.times_again(cs.change_id)?;
         if times >= MAX_AGAIN {
-            return Ok(false);
+            return Ok(None);
         }
+        let mut tags = ChangeTags::default();
         let mut taken = Vec::new();
         let batches = if code == ErrorKind::TooLarge.code() && is_part(cs) {
             let parts = self.parts(cs.space_id, cs.ops.clone(), usize::MAX, PART_BYTES.min(enc(cs)?.len() / 2))?;
             if parts.len() < 2 {
-                return Ok(false);
+                return Ok(None);
             }
             vec![Batch { call: cs.mutation.clone(), ops: parts, at: cs.hlc }]
         } else if code == ErrorKind::Invalid.code() {
-            let waiting = self.waiting_parts(cs.space_id)?;
-            let Some(doomed) = self.refused_with(cs, &waiting)? else { return Ok(false) };
+            let waiting = self.waiting(cs.space_id)?;
+            let Some(doomed) = self.refused_with(cs, &waiting)? else { return Ok(None) };
             if doomed.is_empty() {
                 vec![Batch { call: cs.mutation.clone(), ops: vec![cs.ops.clone()], at: cs.hlc }]
             } else {
                 let batches = self.cut_anew(cs, &doomed)?;
                 for part in &doomed {
                     times = times.max(self.times_again(part.change_id)?);
-                    // It keeps its turn in the device sequence, empty: the server may have it already. Listed until all
-                    // is written, as `cs` is, so a crash in between loses nothing.
-                    let tx = self.conn.transaction()?;
-                    tx.exec(
-                        "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) \
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![part.change_id.as_bytes(), part.space_id.as_bytes(), code, message, enc(part)?],
-                    )?;
-                    unpend(&tx, &self.schema, part.change_id, true)?;
-                    tx.commit()?;
+                    // It keeps its turn in the device sequence, empty: the server may have it already.
+                    if let Some((_, undone)) = unpend(tx, &self.schema, part.change_id, true)? {
+                        tags.merge(undone);
+                    }
                 }
                 taken = doomed;
                 batches
             }
         } else {
-            return Ok(false);
+            return Ok(None);
         };
         let taken_out = self.taken_out(std::iter::once(cs).chain(&taken))?;
         let mut written = BTreeSet::new();
         for batch in batches {
             for ops in batch.ops.into_iter().filter(|ops| !ops.is_empty()) {
-                if let Some(change) = self.write_part(cs.space_id, batch.call.as_ref(), ops, Some(batch.at))? {
-                    self.conn.exec(
+                let new = self.write_part(tx, clock, cs.space_id, batch.call.as_ref(), ops, Some(batch.at))?;
+                let Some(new) = new else { continue };
+                tags.merge(new.tags);
+                if let Some(change) = new.change {
+                    tx.exec(
                         "INSERT INTO _ts_again (change_id, times) VALUES (?1, ?2)",
                         params![change.as_bytes(), times + 1],
                     )?;
@@ -100,12 +107,14 @@ impl Store {
                 }
             }
         }
-        self.take_out(cs.space_id, taken_out, &written)?;
-        for part in taken {
-            self.conn.exec("DELETE FROM _ts_couldnt_sync WHERE change_id = ?1", [part.change_id.as_bytes()])?;
+        let ops = self.take_out(cs.space_id, taken_out, &written)?;
+        for ops in self.parts(cs.space_id, ops, usize::MAX, PART_BYTES)? {
+            if let Some(new) = self.write_part(tx, clock, cs.space_id, None, ops, None)? {
+                tags.merge(new.tags);
+            }
         }
-        self.conn.exec("DELETE FROM _ts_again WHERE change_id NOT IN (SELECT change_id FROM _ts_outbox)", [])?;
-        Ok(true)
+        tx.exec("DELETE FROM _ts_again WHERE change_id NOT IN (SELECT change_id FROM _ts_outbox)", [])?;
+        Ok(Some(tags))
     }
 
     /// The elements the undone `changes` added to sets and that someone took out since, where the records still show it.
@@ -132,14 +141,14 @@ impl Store {
         Ok(out)
     }
 
-    /// Takes `elements` out of what the changes `written` added. Written as the app's own removal, not as a part of the
-    /// move: what the move brought stays known ([`crate::brought`]), so it doesn't bring them again.
+    /// The ops that take `elements` out of what the changes `written` added. They go as the app's own removal, not as a
+    /// part of the move: what the move brought stays known ([`crate::brought`]), so it doesn't bring them again.
     fn take_out(
-        &mut self,
+        &self,
         space: SpaceId,
         elements: Vec<Element>,
         written: &BTreeSet<ChangeId>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<Op>, StoreError> {
         let mut ops = Vec::new();
         for Element { rec: (coll, rec), tag, key, value: elem } in elements {
             let Some(there) = load_visible(&self.conn, &self.schema, space, coll, rec)? else { continue };
@@ -157,10 +166,7 @@ impl Store {
                 });
             }
         }
-        for ops in self.parts(space, ops, usize::MAX, PART_BYTES)? {
-            self.write_part(space, None, ops, None)?;
-        }
-        Ok(())
+        Ok(ops)
     }
 
     /// How often what `change` writes went again already.
@@ -170,23 +176,24 @@ impl Store {
         Ok(times.optional()?.unwrap_or(0))
     }
 
-    /// The parts of a move or an import still in the outbox, in order.
-    fn waiting_parts(&self, space: SpaceId) -> Result<Vec<ChangeSet>, StoreError> {
+    /// The changes still in the outbox, in order.
+    fn waiting(&self, space: SpaceId) -> Result<Vec<ChangeSet>, StoreError> {
         let mut st = self.conn.prepare_cached("SELECT body FROM _ts_outbox WHERE space = ?1 ORDER BY n")?;
         let bodies = st.query_map([space.as_bytes()], |r| r.get::<_, Vec<u8>>(0))?;
         let mut out = Vec::new();
         for body in bodies {
             let cs: ChangeSet = dec(&body?)?;
-            if is_part(&cs) && !is_discarded(&cs) {
+            if !is_discarded(&cs) {
                 out.push(cs);
             }
         }
         Ok(out)
     }
 
-    /// `None` when no strict ref `cs` writes points at a record that one of the `waiting` parts makes. Otherwise those
-    /// of them that `cs` needs, or that these need in turn, and that the server will refuse as they are, since they
-    /// point at a record of `cs`, of a part after them or of another such part. None for a change that isn't a part.
+    /// `None` when no strict ref `cs` writes points at a record that one of the `waiting` changes makes. Otherwise the
+    /// parts of a move or an import among them that `cs` needs, or that these need in turn, and that the server will
+    /// refuse as they are, since they point at a record of `cs`, of a change after them or of another such one. What
+    /// the app wrote goes as it wrote it, so none for a change that isn't a part.
     fn refused_with(&self, cs: &ChangeSet, waiting: &[ChangeSet]) -> Result<Option<Vec<ChangeSet>>, StoreError> {
         let mut made: Vec<BTreeSet<Key>> = Vec::with_capacity(waiting.len());
         made.extend(waiting.iter().map(makes));
@@ -228,7 +235,8 @@ impl Store {
             }
             doomed.extend(more);
         }
-        Ok(Some(wanted.intersection(&doomed).filter_map(|i| waiting.get(*i)).cloned().collect()))
+        let parts = wanted.intersection(&doomed).filter_map(|i| waiting.get(*i)).filter(|cs| is_part(cs));
+        Ok(Some(parts.cloned().collect()))
     }
 
     /// The records that strict refs `cs` writes point at, and that neither it makes nor the server is known to have.

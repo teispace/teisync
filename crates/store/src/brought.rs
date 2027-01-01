@@ -7,14 +7,14 @@
 //!
 //! It is kept change by change, with the change that brought it: one the server refuses, or the app discards, brought
 //! nothing. The account's other devices keep it as they read the changes, so one of them can go on with a move. Where
-//! nothing is known (a copy an older build made, or one read from a snapshot), the stamps decide once whether the copy
-//! has what the source has, and the outcome is kept as if a move had brought it.
+//! nothing is known (a copy an older build made, or one read from a snapshot), the difference between the two comes
+//! over once, unless only the copy was written since it was made, and the outcome is kept as if a move had brought it.
 
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, params};
-use teisync_foundation::{ChangeId, SpaceId, Stamp, Value};
-use teisync_merge::{Counted, FieldState, MergeKind, MutationCall, Op, Record, SetElement, Tally};
+use teisync_foundation::{ChangeId, FieldTag, SpaceId, Stamp, Value};
+use teisync_merge::{ChangeSet, Counted, FieldState, MergeKind, MutationCall, Op, Record, SetElement, Tally};
 use teisync_schema::{Collection, Schema};
 
 use crate::codec::{dec, enc};
@@ -101,9 +101,17 @@ pub(crate) fn note_theirs(
     note(conn, schema, space, change, call, ops)
 }
 
-/// `change` was undone.
-pub(crate) fn undo(conn: &Connection, change: ChangeId) -> Result<(), StoreError> {
-    conn.exec("DELETE FROM _ts_brought WHERE change_id = ?1", [change.as_bytes()])?;
+/// `cs` was undone. What a copy it made was found to have ([`Store::keep_brought`]) goes with it.
+pub(crate) fn undo(conn: &Connection, cs: &ChangeSet) -> Result<(), StoreError> {
+    conn.exec("DELETE FROM _ts_brought WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
+    if cs.mutation.as_ref().is_some_and(|m| m.name == LEAVE_MUTATION) {
+        for k in cs.ops.iter().filter(|op| matches!(op, Op::Create { .. })).filter_map(key) {
+            conn.exec(
+                "DELETE FROM _ts_brought WHERE space = ?1 AND coll = ?2 AND id = ?3 AND change_id = ?4",
+                params![cs.space_id.as_bytes(), k.0.0, k.1.as_bytes(), ChangeId::nil().as_bytes()],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -132,11 +140,18 @@ fn known(conn: &Connection, space: SpaceId, k: Key) -> Result<bool, StoreError> 
     Ok(row.optional()?.is_some())
 }
 
+/// When `r` came to be live where it is: made there, or back from another space or from Trash.
+fn arrived(r: &Record) -> Stamp {
+    r.created.unwrap_or_default().max(r.deleted.1)
+}
+
+/// Whether `s` counts or collects.
+fn sums(s: &FieldState) -> bool {
+    matches!(s, FieldState::Counter(_) | FieldState::Set(_) | FieldState::MapCounter(_) | FieldState::MapSet(_))
+}
+
 /// The record a create with what `r` counts and holds makes.
 fn whole(r: &Record) -> Op {
-    let sums = |s: &FieldState| {
-        matches!(s, FieldState::Counter(_) | FieldState::Set(_) | FieldState::MapCounter(_) | FieldState::MapSet(_))
-    };
     let fields = r.fields.iter().filter(|(_, s)| sums(s)).map(|(tag, s)| (*tag, s.value())).collect();
     Op::Create { coll: r.coll, rec: r.id, fields }
 }
@@ -164,32 +179,37 @@ impl Store {
         if !tallied(c) {
             return Ok((sum, true));
         }
-        // It moved from there to here: what it had then is in `mine`.
-        let back = theirs.is_deleted() && theirs.moved_to == Some(from);
-        if !back {
-            let mut st = self
-                .conn
-                .prepare_cached("SELECT change_id, ops FROM _ts_brought WHERE space = ?1 AND coll = ?2 AND id = ?3")?;
-            let rows = st.query_map(params![to.as_bytes(), c.id.0, mine.id.as_bytes()], |r| {
-                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })?;
-            let mut any = false;
-            for row in rows {
-                let (change, ops) = row?;
-                let change = ChangeId::from_slice(&change).ok_or_else(|| StoreError::Corrupt("change id".into()))?;
-                add_up(c, &mut sum, change, &dec::<Vec<Op>>(&ops)?)?;
-                any = true;
-            }
-            if any {
-                return Ok((sum, true));
-            }
+        // It moved from there to here, by way of others or not: what it had then is in `mine`.
+        let back =
+            theirs.is_deleted() && theirs.moved_to.is_some_and(|next| next == from || arrived(mine) > theirs.deleted.1);
+        if back {
+            // With the changes that added its elements: those `mine` has no more were taken away on the way.
+            sum.fields = theirs.fields.iter().filter(|(_, s)| sums(s)).map(|(tag, s)| (*tag, s.clone())).collect();
+            return Ok((sum, false));
+        }
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT change_id, ops FROM _ts_brought WHERE space = ?1 AND coll = ?2 AND id = ?3")?;
+        let rows = st.query_map(params![to.as_bytes(), c.id.0, mine.id.as_bytes()], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut any = false;
+        for row in rows {
+            let (change, ops) = row?;
+            let change = ChangeId::from_slice(&change).ok_or_else(|| StoreError::Corrupt("change id".into()))?;
+            add_up(c, &mut sum, change, &dec::<Vec<Op>>(&ops)?)?;
+            any = true;
+        }
+        if any {
+            return Ok((sum, true));
         }
         let has = match theirs.created {
             // Only edits of a record whose create the server refused: nothing was brought.
-            None if !back => None,
-            // Nothing was written in the source since the copy was made.
-            Some(at) if !back && mine.updated <= at => Some(mine),
-            // Not known: the difference between the two comes over.
+            None => None,
+            // Someone wrote on the copy, and nobody in the source since it was made.
+            Some(at) if mine.updated <= at && theirs.updated > at => Some(mine),
+            // The difference between the two comes over: what another device wrote in the source before the copy was
+            // made, and this one heard of after, say.
             _ => Some(theirs),
         };
         if let Some(has) = has {
@@ -225,7 +245,18 @@ pub(crate) fn tally(mine: &Record, theirs: &Record, brought: &Record, mut ops: V
         let delta = m.value().saturating_sub(had.map_or(0, Tally::value));
         (delta != 0 || had.is_none()).then_some(delta)
     };
-    for (&tag, state) in &mine.fields {
+    // A set the source never had and the copy was given lost all its elements on the way.
+    let lost: Vec<(FieldTag, FieldState)> = brought
+        .fields
+        .iter()
+        .filter(|(tag, _)| !mine.fields.contains_key(*tag))
+        .filter_map(|(tag, state)| match state {
+            FieldState::Set(_) => Some((*tag, FieldState::Set(Elems::new()))),
+            FieldState::MapSet(_) => Some((*tag, FieldState::MapSet(BTreeMap::new()))),
+            _ => None,
+        })
+        .collect();
+    for (&tag, state) in mine.fields.iter().chain(lost.iter().map(|(tag, state)| (tag, state))) {
         let (have, had) = (theirs.fields.get(&tag), brought.fields.get(&tag));
         match state {
             FieldState::Counter(m) => {
@@ -249,7 +280,10 @@ pub(crate) fn tally(mine: &Record, theirs: &Record, brought: &Record, mut ops: V
                 }
             }
             FieldState::MapSet(keys) => {
-                for (key, elems) in keys {
+                let none = Elems::new();
+                let given = if let Some(FieldState::MapSet(t)) = had { Some(t) } else { None };
+                let lost = given.into_iter().flat_map(BTreeMap::keys).filter(|key| !keys.contains_key(*key));
+                for (key, elems) in keys.iter().chain(lost.map(|key| (key, &none))) {
                     let set = |s: Option<&FieldState>| match s {
                         Some(FieldState::MapSet(t)) => t.get(key).cloned().unwrap_or_default(),
                         _ => Elems::new(),
@@ -282,15 +316,17 @@ enum Element {
 fn changed(mine: &Elems, have: &Elems, had: &Elems) -> Vec<Element> {
     let there = |set: &Elems, k: &Vec<u8>| set.get(k).is_some_and(SetElement::present);
     let mut out = Vec::new();
-    for (k, e) in mine {
-        if e.present() {
+    // One the copy was given and the source knows nothing of was taken away before the record came to the source.
+    let keys = mine.keys().chain(had.keys().filter(|k| !mine.contains_key(*k)));
+    for k in keys {
+        if let Some(e) = mine.get(k).filter(|e| e.present()) {
             if !there(had, k) && !there(have, k) {
                 out.push(Element::Added(e.value.clone()));
             }
         } else if let (Some(copy), Some(given)) = (have.get(k).filter(|c| c.present()), had.get(k))
             && copy.adds.is_subset(&given.adds)
         {
-            out.push(Element::Removed(e.value.clone(), copy.adds.iter().copied().collect()));
+            out.push(Element::Removed(copy.value.clone(), copy.adds.iter().copied().collect()));
         }
     }
     out
