@@ -561,12 +561,14 @@ impl Store {
     /// server has it holds it already (in a snapshot read again, or in the log still to come).
     pub fn ack_duplicate(&mut self, change: ChangeId, seq: Seq) -> Result<(), StoreError> {
         if let Some((space, cs)) = outbox_get(&self.conn, change)? {
-            if is_discarded(&cs) && crate::left::had_itself(&self.conn, change)? {
+            let itself = is_discarded(&cs) && crate::left::had_itself(&self.conn, change)?;
+            self.ack(change, seq)?;
+            if itself {
                 let tx = self.conn.transaction()?;
-                crate::left::synced_after_all(&tx, change, space, self.wall.now_ms())?;
+                crate::left::synced_after_all(&tx, change, space)?;
                 tx.commit()?;
             }
-            return self.ack(change, seq);
+            return Ok(());
         }
         let tx = self.conn.transaction()?;
         let tags = crate::restore::repush_held(&tx, &self.schema, change, seq)?;
@@ -986,7 +988,7 @@ pub(crate) fn apply_one(
     }
     if !cs.ops.is_empty() {
         // The change itself, and not the empty copy that kept its turn while its space was left.
-        crate::left::synced_after_all(conn, cs.change_id, space, now_ms)?;
+        crate::left::synced_after_all(conn, cs.change_id, space)?;
     }
     let hidden: Vec<Op> = mine
         .map(|(_, m)| m.ops.into_iter().filter(|op| op.record().is_some() && schema.restricted(op.collection())))
