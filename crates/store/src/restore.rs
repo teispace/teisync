@@ -199,10 +199,12 @@ impl Store {
             }
         }
         for c in changes {
-            self.conn.exec(
+            for sql in [
                 "UPDATE _ts_outbox SET turn = turn + 1 WHERE change_id = ?1 AND turn IS NOT NULL",
-                [c.as_bytes()],
-            )?;
+                "UPDATE _ts_repush SET turn = turn + 1 WHERE change_id = ?1 AND turn IS NOT NULL",
+            ] {
+                self.conn.exec(sql, [c.as_bytes()])?;
+            }
         }
         Ok(())
     }
@@ -325,8 +327,10 @@ pub(crate) fn repush_taken(
 ) -> Result<ChangeTags, StoreError> {
     let Some((space, cs, applied)) = take(conn, change)? else { return Ok(ChangeTags::default()) };
     // An empty copy of a change refused before: the server took its turn, and there is nothing to apply (the log
-    // brings the empty change like another device's).
+    // brings the empty change like another device's). Dropping the space let go of what was kept of it (design §8b): its
+    // turn goes again after another restore, or it would be a gap there.
     if crate::store::is_discarded(&cs) && ops.is_none() {
+        keep_acked(conn, space, &cs, now_ms)?;
         return Ok(ChangeTags::default());
     }
     let mut tags = ChangeTags::default();
@@ -401,13 +405,14 @@ pub(crate) fn repush_refused(
     conn: &Connection,
     schema: &Schema,
     change: ChangeId,
-    code: &str,
-    message: &str,
+    (code, message): (&str, &str),
+    now_ms: u64,
 ) -> Result<ChangeTags, StoreError> {
     let Some((space, cs, applied)) = take(conn, change)? else { return Ok(ChangeTags::default()) };
     // An empty copy of a change refused before only takes its turn again: "Couldn't sync" keeps the change as the
     // first refusal listed it, and there is nothing to undo.
     if crate::store::is_discarded(&cs) {
+        keep_acked(conn, space, &cs, now_ms)?;
         return Ok(ChangeTags::default());
     }
     conn.exec(

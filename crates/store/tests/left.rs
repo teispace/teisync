@@ -316,12 +316,15 @@ fn a_write_in_a_space_already_dropped_is_refused_too() {
 
 /// A server with one space and one device that writes in it, as the push path answers: a change it took before is a
 /// duplicate, one from an account that is out is refused for good, anything else in its turn is taken.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct OneSpace {
     member: bool,
     log: Vec<(Seq, ChangeSet)>,
     known: std::collections::BTreeMap<ChangeId, Option<Seq>>,
     last: u64,
+    /// Its database id, and whether it was restored since the device last left a gap in its sequence.
+    epoch: u8,
+    may_skip: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -338,8 +341,14 @@ impl OneSpace {
             Some(None) => return Answer::Refused,
             None => {}
         }
-        assert_eq!(cs.device_seq.0, self.last + 1, "no gap in the device sequence");
-        self.last += 1;
+        if cs.device_seq.0 <= self.last {
+            return Answer::Duplicate(Seq(0));
+        }
+        if cs.device_seq.0 != self.last + 1 {
+            assert!(self.may_skip && cs.device_seq.0 > self.last, "no gap in the device sequence");
+            self.may_skip = false;
+        }
+        self.last = cs.device_seq.0;
         let taken = self.member.then(|| Seq(self.log.len() as u64 + 1));
         self.known.insert(cs.change_id, taken);
         let Some(seq) = taken else { return Answer::Refused };
@@ -349,10 +358,11 @@ impl OneSpace {
 }
 
 /// The account is removed and added again at any time while the device writes, and requests and answers get lost: in
-/// the end each write is in the server's log once, or in "Couldn't sync", and never in both.
+/// the end each write is in the server's log once, or in "Couldn't sync", and never in both. In every other run the
+/// server is also restored from a backup on the way.
 #[test]
 fn no_write_is_lost_while_the_account_is_removed_and_added_again() {
-    for seed in 0..200u64 {
+    for seed in 0..300u64 {
         let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut below = |n: u64| {
             x ^= x << 13;
@@ -363,13 +373,26 @@ fn no_write_is_lost_while_the_account_is_removed_and_added_again() {
         let mut d = device();
         let home = SpaceId::new_v7(1);
         let listed = [grant(home, "family", SpaceMode::Private, SpaceStatus::Active)];
-        let mut server = OneSpace { member: true, ..OneSpace::default() };
+        let mut server = OneSpace { member: true, epoch: 1, ..OneSpace::default() };
+        d.note_backend_epoch([1; 16]).unwrap();
+        let (mut backup, mut restored) = (None, false);
+        // On the server as the device dropped the space, so it let go of them: a restore from before loses them.
+        let mut let_go = std::collections::BTreeSet::new();
         d.set_grants(account(), &listed).unwrap();
         let mut written = Vec::new();
         // The list the device took last. A private space's changes go up only while it has the space (the key).
         let mut has = true;
         for step in 0..120u64 {
             let end = step >= 100;
+            if seed % 2 == 1 && !end && below(12) == 0 {
+                match backup.take() {
+                    None => backup = Some(server.clone()),
+                    Some(before) => {
+                        server = OneSpace { epoch: server.epoch + 1, may_skip: true, ..before };
+                        restored = true;
+                    }
+                }
+            }
             match if end { 3 + step % 4 } else { below(7) } {
                 0 | 1 => {
                     let text = format!("w{step}");
@@ -380,12 +403,17 @@ fn no_write_is_lost_while_the_account_is_removed_and_added_again() {
                 3 => {
                     server.member |= end;
                     has = server.member;
-                    d.set_grants(account(), if has { &listed } else { &[] }).unwrap();
+                    d.note_backend_epoch([server.epoch; 16]).unwrap();
+                    restored = false;
+                    if !d.set_grants(account(), if has { &listed } else { &[] }).unwrap().is_empty() {
+                        let up = server.log.iter().filter(|(_, c)| !c.ops.is_empty());
+                        let_go.extend(up.map(|(_, c)| c.change_id));
+                    }
                     if below(2) == 0 {
                         d.refuse_left(home).unwrap();
                     }
                 }
-                4 | 5 if has => {
+                4 | 5 if has && !restored => {
                     let most = if end { 200 } else { 1 + usize::try_from(below(4)).unwrap() };
                     let batch = d.pending_within(home, most, usize::MAX).unwrap();
                     d.pushed(&batch.iter().map(|c| c.change_id).collect::<Vec<_>>()).unwrap();
@@ -406,7 +434,7 @@ fn no_write_is_lost_while_the_account_is_removed_and_added_again() {
                         }
                     }
                 }
-                _ if has => {
+                _ if has && !restored => {
                     let from = d.applied_seq(home).unwrap();
                     let page: Vec<_> = server.log.iter().filter(|(seq, _)| *seq > from).cloned().collect();
                     d.apply_remote(home, &page).unwrap();
@@ -415,14 +443,25 @@ fn no_write_is_lost_while_the_account_is_removed_and_added_again() {
             }
         }
         assert_eq!(d.pending_within(home, 10, usize::MAX).unwrap(), vec![], "seed {seed}");
-        let refused: Vec<_> = d.couldnt_sync().unwrap().into_iter().map(|c| c.0).collect();
-        assert!(refused.iter().all(|c| !c.ops.is_empty()), "seed {seed}: what is listed has its contents");
+        let refused = d.couldnt_sync().unwrap();
+        assert!(refused.iter().all(|c| !c.0.ops.is_empty()), "seed {seed}: what is listed has its contents");
         for id in &written {
             let up = server.log.iter().filter(|(_, c)| c.change_id == *id && !c.ops.is_empty()).count();
-            let here = refused.iter().filter(|c| c.change_id == *id).count();
-            assert_eq!(up + here, 1, "seed {seed}: write {id} is in the log {up} times and listed {here} times");
+            let here: Vec<_> = refused.iter().filter(|c| c.0.change_id == *id).map(|c| c.2.as_str()).collect();
+            let says = format!("seed {seed}: write {id} is in the log {up} times and listed {here:?}");
+            assert!(up + here.len() > 0 || let_go.contains(id), "{says}");
+            // One that a restored server refused is listed, and goes again after another restore (design §6.5).
+            assert!(up + here.len() < 2 || up == 1 && here == ["not a member"] && server.epoch > 2, "{says}");
         }
-        let on_server = server.log.iter().filter(|(_, c)| !c.ops.is_empty()).count();
-        assert_eq!(names(&d, home).len(), on_server, "seed {seed}: the device shows what the server has");
+        // Beyond what the server has, a device shows at most what the old one took: a change the restored one refused
+        // (listed), and one it let go of with the space and read again.
+        let has = |id: &ChangeId| server.log.iter().any(|(_, c)| c.change_id == *id && !c.ops.is_empty());
+        let (there, refused_again, gone) = (
+            written.iter().filter(|id| has(id)).count(),
+            refused.iter().filter(|c| server.epoch > 1 && c.2 == "not a member").count(),
+            let_go.iter().filter(|id| !has(id)).count(),
+        );
+        let shown = names(&d, home).len();
+        assert!((there..=there + refused_again + gone).contains(&shown), "seed {seed}: {shown} shown, {there} there");
     }
 }
