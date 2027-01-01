@@ -2860,6 +2860,8 @@ export class TeisyncEvents {
   | `_ts_applied` | ids of changes already applied, with their seq and the number of the server's log each was last met in. Pruned once an hour (#385): a row goes when the space's applied seq is at or past it (the log never brings it again) and its change has no counter in it (applying it again after a server restore changes nothing; a counter keeps only its latest changes' ids), unless it is one of the device's own kept to go again after a restore, or in quarantine |
   | `_ts_lost_claim` | this device's `first_wins` writes that lost to an earlier one in the server's order (§4.2): change, record, field, the claimed value and the winner's, until the app dismisses them |
   | `_ts_couldnt_sync` | changes the server refused, with the reason |
+  | `_ts_again` | how often what a waiting part of a move or an import holds went again after a refusal |
+  | `_ts_brought` | per record that moved here and per change, what the move brought to its counters and sets (§14.1): the next round sends only what the source did beyond it. Goes with its space |
   | `_ts_left` | spaces the account lost access to, whose data the device dropped |
   | `_ts_blob` | file transfer state |
   | `_ts_blob_release` | file releases waiting to be sent |
