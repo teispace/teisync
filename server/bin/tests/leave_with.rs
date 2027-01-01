@@ -301,7 +301,7 @@ async fn proxy(addr: String) -> (String, Arc<AtomicU64>) {
                     (client.into_split(), server.into_split());
                 let up = async {
                     let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
-                    std::future::pending().await
+                    std::future::pending::<()>().await;
                 };
                 let down = async {
                     let mut buf = vec![0; 65536];
