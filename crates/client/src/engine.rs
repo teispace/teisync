@@ -919,7 +919,7 @@ impl SyncEngine {
             self.pull_keys(s, have, Seq::ZERO, out);
         }
         for s in spaces {
-            self.push_next(store, s, out)?;
+            self.push_listed(store, s, opened, out)?;
         }
         if restored {
             self.read_again(store, out)?;
@@ -1300,6 +1300,22 @@ impl SyncEngine {
             e.insert(None);
             out.push(Action::Send(Outgoing::Pull { space, after }));
         }
+    }
+
+    /// [`Self::push_next`] after a list of the account's spaces, the first of a connection when `opened`.
+    fn push_listed(
+        &mut self,
+        store: &mut Store,
+        space: SpaceId,
+        opened: bool,
+        out: &mut Vec<Action>,
+    ) -> Result<(), StoreError> {
+        // Written since it was dropped, in a private space the account is out of: nothing seals it, so no server would
+        // answer it. It waited until this list, as the account may have been let back in meanwhile.
+        if opened && self.keyring.is_private(space) && self.keyring.out_of(space) {
+            store.refuse_left(space)?;
+        }
+        self.push_next(store, space, out)
     }
 
     fn push_next(&mut self, store: &mut Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {

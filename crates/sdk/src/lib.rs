@@ -532,6 +532,9 @@ impl teisync_client::Keyring for Ring {
     fn resync_dropped(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
         self.inner.resync_dropped(store, space)
     }
+    fn out_of(&self, space: SpaceId) -> bool {
+        self.inner.out_of(space)
+    }
     /// Wakes the keys task when a space read again after a restore settles: it has entries to post again.
     fn caught_up(&self, store: &mut Store, space: SpaceId) -> Result<teisync_client::CaughtUp, StoreError> {
         let step = self.inner.caught_up(store, space)?;

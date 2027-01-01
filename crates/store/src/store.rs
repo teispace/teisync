@@ -663,8 +663,15 @@ impl Store {
     /// for a change going again after a server restore (design §6.5): it only leaves its queue, since the space as the
     /// server has it holds it already (in a snapshot read again, or in the log still to come).
     pub fn ack_duplicate(&mut self, change: ChangeId, seq: Seq) -> Result<(), StoreError> {
-        if outbox_get(&self.conn, change)?.is_some() {
-            return self.ack(change, seq);
+        if let Some((space, cs)) = outbox_get(&self.conn, change)? {
+            let itself = is_discarded(&cs) && crate::left::had_itself(&self.conn, change)?;
+            self.ack(change, seq)?;
+            if itself {
+                let tx = self.conn.transaction()?;
+                crate::left::synced_after_all(&tx, change, space)?;
+                tx.commit()?;
+            }
+            return Ok(());
         }
         let tx = self.conn.transaction()?;
         let tags = crate::restore::repush_held(&tx, &self.schema, change, seq)?;
@@ -688,7 +695,6 @@ impl Store {
             let tx = self.conn.transaction()?;
             tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
             crate::restore::keep_acked(&tx, space, &cs, self.wall.now_ms())?;
-            crate::left::synced_after_all(&tx, change, space)?;
             tx.commit()?;
             self.notify(&ChangeTags { outbox: true, ..ChangeTags::default() });
             return Ok(());
@@ -782,9 +788,6 @@ impl Store {
         };
         tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()])?;
         crate::restore::keep_acked(&tx, space, &cs, self.wall.now_ms())?;
-        if is_discarded(&cs) {
-            crate::left::synced_after_all(&tx, change, space)?;
-        }
         let mut touched = std::mem::replace(&mut cs.ops, ops);
         let mut tags = ChangeTags::default();
         series::unwrite(&tx, space, &touched, &mut tags)?;
@@ -1122,9 +1125,10 @@ pub(crate) fn apply_one(
     if let Some((_, sent)) = &mine {
         // What was pushed, kept to push again after a server restore (the stream's copy can lack hidden ops).
         crate::restore::keep_acked(conn, space, sent, now_ms)?;
-        if is_discarded(sent) {
-            crate::left::synced_after_all(conn, cs.change_id, space)?;
-        }
+    }
+    if !cs.ops.is_empty() {
+        // The change itself, and not the empty copy that kept its turn while its space was left.
+        crate::left::synced_after_all(conn, cs.change_id, space)?;
     }
     let hidden: Vec<Op> = mine
         .map(|(_, m)| m.ops.into_iter().filter(|op| op.record().is_some() && schema.restricted(op.collection())))
