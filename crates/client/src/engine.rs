@@ -200,6 +200,9 @@ pub struct SyncEngine {
     resubscribe: BTreeSet<u64>,
     /// The ephemeral channels this device shows, told to the server on every connection.
     watching: BTreeSet<(SpaceId, String)>,
+    /// The private spaces kept although the server's whole list left them out: a restore may have lost the account's
+    /// membership (design §6.5).
+    kept: Vec<SpaceId>,
     /// Sleeping spaces the app opened ([`Event::Wake`]): pulled like any other while the engine runs.
     woken: BTreeSet<SpaceId>,
     /// The connection's hello sent an account-feed cursor (and no positions).
@@ -241,6 +244,7 @@ impl SyncEngine {
             exact_windows: BTreeSet::new(),
             resubscribe: BTreeSet::new(),
             watching: BTreeSet::new(),
+            kept: Vec::new(),
             woken: BTreeSet::new(),
             sent_cursor: false,
             closed: BTreeSet::new(),
@@ -845,9 +849,8 @@ impl SyncEngine {
         // A restored server: the pushes go first, the changes it lost among them, then the spaces are read again.
         let restored = self.restored(store, backend_epoch)?;
         let settling = self.settling_grants(store, spaces, feed)?;
-        let kept = settling.len() > spaces.len();
         let spaces = settling.as_slice();
-        let (dropped, whole, matches) = granted(store, account, (spaces, kept), feed, handshake)?;
+        let (dropped, whole, matches) = granted(store, account, (spaces, &self.kept), feed, handshake)?;
         let listed: BTreeSet<SpaceId> = spaces.iter().map(|g| g.space).collect();
         let spaces = whole.as_deref().unwrap_or(spaces);
         // Archived spaces sleep (design §6.3): nothing pulls them until they move (a partial list names them) or the
@@ -1164,7 +1167,7 @@ impl SyncEngine {
     /// leaves out: those aren't dropped yet, as the restore may have lost the account's membership, which a member's
     /// device posts again when it is back (design §6.5).
     fn settling_grants(
-        &self,
+        &mut self,
         store: &Store,
         spaces: &[SpaceGrant],
         feed: Option<&WelcomeFeed>,
@@ -1174,6 +1177,9 @@ impl SyncEngine {
             let settling = self.keyring.settling_spaces();
             let held = store.grants()?.into_iter();
             out.extend(held.filter(|g| settling.contains(&g.space) && !spaces.iter().any(|l| l.space == g.space)));
+            self.kept = out.iter().skip(spaces.len()).map(|g| g.space).collect();
+        } else {
+            self.kept.retain(|k| !spaces.iter().any(|l| l.space == *k));
         }
         Ok(out)
     }
@@ -1399,12 +1405,12 @@ struct Run {
 }
 
 /// The grants of a `Welcome` taken: the spaces dropped, the whole list when the account feed sent only part of it,
-/// and whether the merged list matches the server's. `kept`: `spaces` has some the server's list left out.
+/// and whether the merged list matches the server's. `kept`: the spaces held that the server's whole list left out.
 #[allow(clippy::type_complexity)]
 fn granted(
     store: &mut Store,
     account: AccountId,
-    (spaces, kept): (&[SpaceGrant], bool),
+    (spaces, kept): (&[SpaceGrant], &[SpaceId]),
     feed: Option<&WelcomeFeed>,
     handshake: bool,
 ) -> Result<(Vec<SpaceId>, Option<Vec<SpaceGrant>>, bool), StoreError> {
@@ -1415,11 +1421,12 @@ fn granted(
             partial: f.partial,
             left: &f.left,
             digest: f.digest,
+            kept,
             cursor: &f.cursor,
         };
         let done = store.apply_feed(account, &list)?;
-        // The next handshake asks for the whole list again: a partial one wouldn't match this device's.
-        if kept {
+        // The next handshake asks for the whole list again: a partial one wouldn't say that it still lacks them.
+        if !kept.is_empty() {
             store.forget_account_cursor()?;
         }
         Ok((done.dropped, Some(done.grants), done.matches))

@@ -1,6 +1,7 @@
 //! The engine takes key events in order: a gap asks for the missing run, and the run's closing event ends it.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use teisync_client::{About, Action, Event, Incoming, Keyring, Outgoing, StoreKeyring, SyncEngine, WelcomeFeed};
@@ -89,6 +90,17 @@ fn a_space_whose_addition_a_restore_lost_stays_until_the_server_says_the_account
     lost_addition(true);
 }
 
+/// What a list of only the spaces that moved says: `all` the account's spaces, in the digest, and those it `left`.
+fn partial(all: &[SpaceId], left: Vec<SpaceId>) -> WelcomeFeed {
+    WelcomeFeed {
+        cursor: b"cursor".to_vec(),
+        partial: true,
+        left,
+        digest: Some(teisync_foundation::spaces_digest(all.iter().copied())),
+        heads: vec![(Seq::ZERO, Seq::ZERO); all.len()],
+    }
+}
+
 fn lost_addition(feed: bool) {
     let schema = r#"
         version = 1
@@ -99,7 +111,7 @@ fn lost_addition(feed: bool) {
     let schema = Arc::new(Schema::from_toml(schema).unwrap());
     let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
     let ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap());
-    let mut engine = SyncEngine::new(1).with_keyring(ring.clone());
+    let engine = RefCell::new(SyncEngine::new(1).with_keyring(ring.clone()));
     let space = SpaceId::new_v7(1);
     for (i, e) in ring.create_events(space, 1).unwrap().iter().enumerate() {
         ring.receive(&mut store, space, Seq(i as u64 + 1), e).unwrap();
@@ -112,12 +124,14 @@ fn lost_addition(feed: bool) {
         role: 1,
         parent: None,
     };
-    let mut now = 0;
-    let mut connect = |store: &mut Store, spaces: Vec<SpaceGrant>, epoch: u8, answer: Option<ErrorKind>| {
-        now += 100_000;
+    let clock = Cell::new(0);
+    let connect = |store: &mut Store, spaces: Vec<SpaceGrant>, epoch: u8, answer: Option<ErrorKind>| {
+        let mut engine = engine.borrow_mut();
+        let now = clock.get() + 100_000;
         engine.handle(store, now, Event::Disconnected).unwrap();
         engine.handle(store, now, Event::Start).unwrap();
-        now += 100_000;
+        let now = now + 100_000;
+        clock.set(now);
         engine.handle(store, now, Event::Tick).unwrap();
         let hello = sent(&engine.handle(store, now, Event::Connected).unwrap());
         // After a list that left out a space kept here, the whole list again.
@@ -148,7 +162,18 @@ fn lost_addition(feed: bool) {
             whole,
         )
     };
-    connect(&mut store, vec![grant], 1, None);
+    // A list on the open connection: whether the device gives the connection up.
+    let closes = |store: &mut Store, spaces: Vec<SpaceGrant>, feed: WelcomeFeed| {
+        let welcome = Incoming::Welcome {
+            server_ms: clock.get(),
+            account: AccountId::from_bytes([1; 16]),
+            spaces,
+            feed: Some(Box::new(feed)),
+            backend_epoch: [2; 16],
+        };
+        engine.borrow_mut().handle(store, clock.get(), Event::Received(welcome)).unwrap().contains(&Action::Close)
+    };
+    connect(&mut store, vec![grant.clone()], 1, None);
     let (note, _) = store.write(space, |w| w.create("note", [("body", "mine".into())])).unwrap();
 
     if feed {
@@ -162,10 +187,20 @@ fn lost_addition(feed: bool) {
         assert_eq!((store.pending(space, 10).unwrap().len(), store.left_spaces().unwrap().len()), (1, 0));
         assert_eq!(store.grants().unwrap().len(), 1);
     }
+    if feed {
+        // Another space moves meanwhile: the server's digest lacks the kept space, and the device stays connected.
+        let other = SpaceGrant { space: SpaceId::new_v7(2), mode: SpaceMode::Readable, ..grant };
+        assert!(!closes(&mut store, vec![other.clone()], partial(&[other.space], vec![])), "the list matches");
+        assert_eq!(store.grants().unwrap().len(), 2);
+        // And leaves the list again.
+        assert!(!closes(&mut store, vec![], partial(&[], vec![other.space])), "the list matches");
+        assert_eq!(store.grants().unwrap().len(), 1);
+    }
     assert!(connect(&mut store, vec![], 2, Some(ErrorKind::Forbidden)).0);
-    assert_eq!(store.left_spaces().unwrap().len(), 0);
+    let kept = |store: &Store| store.left_spaces().unwrap().iter().all(|l| l.space != space);
+    assert!(kept(&store));
     connect(&mut store, vec![], 2, None);
-    assert_eq!((store.left_spaces().unwrap().len(), store.couldnt_sync().unwrap().len()), (1, 1));
+    assert_eq!((kept(&store), store.couldnt_sync().unwrap().len()), (false, 1));
     assert!(store.get(space, "note", note).unwrap().is_none());
     // It no longer holds the space open, but reads the server's log from its start if the account is let back in.
     assert_eq!(ring.settling_spaces(), Vec::<SpaceId>::new());
