@@ -218,8 +218,8 @@ fn a_space_joined_and_lost_between_two_lists_goes_too() {
     assert_eq!(left.iter().map(|l| (l.space, l.kind.as_str())).collect::<Vec<_>>(), [(home, "")]);
 }
 
-/// A change on its way when its space was dropped, whose answer was lost: the kept turn's push comes back accepted,
-/// so it did sync, and comes off "Couldn't sync". A space dropped again before the app dismissed it keeps the first
+/// A change on its way when its space was dropped, whose answer was lost: the server had it already when its kept turn
+/// is pushed, so it did sync, and comes off "Couldn't sync". A space dropped again before the app dismissed it keeps the first
 /// time and adds up the counts.
 #[test]
 fn a_change_the_server_took_after_all_comes_off_couldnt_sync() {
@@ -230,12 +230,14 @@ fn a_change_the_server_took_after_all_comes_off_couldnt_sync() {
     d.apply_remote(home, &log(home, &["groceries"])).unwrap();
     let (_, a) = d.write(home, |w| w.create("task", [("name", "a".into())])).unwrap();
     let (_, b) = d.write(home, |w| w.create("task", [("name", "b".into())])).unwrap();
+    d.pushed(&[a.unwrap()]).unwrap();
     d.set_grants(account(), &[]).unwrap();
     assert_eq!(d.couldnt_sync().unwrap().len(), 2);
     let first = d.left_spaces().unwrap()[0].clone();
     assert_eq!(first.couldnt_sync, 2);
 
-    d.ack(a.unwrap(), Seq(3)).unwrap();
+    d.pushed(&[a.unwrap(), b.unwrap()]).unwrap();
+    d.ack_duplicate(a.unwrap(), Seq(3)).unwrap();
     d.reject(b.unwrap(), ErrorKind::Forbidden.code(), "not a member").unwrap();
     assert_eq!(d.couldnt_sync().unwrap().iter().map(|c| Some(c.0.change_id)).collect::<Vec<_>>(), [b]);
     assert_eq!(d.left_spaces().unwrap()[0].couldnt_sync, 1);
@@ -287,4 +289,140 @@ fn a_space_never_listed_with_a_change_waiting_waits_for_the_server() {
     assert_eq!(d.set_grants(account(), &[]).unwrap(), [home]);
     assert_eq!(names(&d, home), vec![]);
     assert_eq!(d.left_spaces().unwrap()[0].couldnt_sync, 0, "the server's refusal is in Couldn't sync already");
+}
+
+/// What is written in a space after it was dropped can't sync either; in one a list has, it waits.
+#[test]
+fn a_write_in_a_space_already_dropped_is_refused_too() {
+    let mut d = device();
+    let (home, vault) = (SpaceId::new_v7(1), SpaceId::new_v7(3));
+    let grants = [home, vault].map(|s| grant(s, "vault", SpaceMode::Private, SpaceStatus::Active));
+    d.set_grants(account(), &grants).unwrap();
+    d.apply_remote(vault, &log(vault, &["passwords"])).unwrap();
+    d.set_grants(account(), &grants[..1]).unwrap();
+    assert_eq!(d.left_spaces().unwrap()[0].couldnt_sync, 0);
+    for space in [home, vault] {
+        d.write(space, |w| w.create("task", [("name", "late".into())])).unwrap();
+        d.refuse_left(space).unwrap();
+    }
+    assert_eq!((names(&d, home), names(&d, vault)), (vec![Value::from("late")], vec![]));
+    let refused = d.couldnt_sync().unwrap();
+    assert_eq!(refused.iter().map(|r| (r.0.space_id, r.2.as_str())).collect::<Vec<_>>(), [(vault, LEFT_MESSAGE)]);
+    let left = d.left_spaces().unwrap();
+    assert_eq!((left.len(), left[0].couldnt_sync, left[0].kind.as_str()), (1, 1, "vault"));
+    assert_eq!(d.pending_summary().unwrap().iter().map(|p| p.space).collect::<Vec<_>>(), [home]);
+    assert!(d.refuse_left(vault).unwrap().is_empty(), "nothing waits there any more");
+}
+
+/// A server with one space and one device that writes in it, as the push path answers: a change it took before is a
+/// duplicate, one from an account that is out is refused for good, anything else in its turn is taken.
+#[derive(Default)]
+struct OneSpace {
+    member: bool,
+    log: Vec<(Seq, ChangeSet)>,
+    known: std::collections::BTreeMap<ChangeId, Option<Seq>>,
+    last: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Answer {
+    Accepted(Seq),
+    Duplicate(Seq),
+    Refused,
+}
+
+impl OneSpace {
+    fn push(&mut self, cs: &ChangeSet) -> Answer {
+        match self.known.get(&cs.change_id) {
+            Some(Some(seq)) => return Answer::Duplicate(*seq),
+            Some(None) => return Answer::Refused,
+            None => {}
+        }
+        assert_eq!(cs.device_seq.0, self.last + 1, "no gap in the device sequence");
+        self.last += 1;
+        let taken = self.member.then(|| Seq(self.log.len() as u64 + 1));
+        self.known.insert(cs.change_id, taken);
+        let Some(seq) = taken else { return Answer::Refused };
+        self.log.push((seq, cs.clone()));
+        Answer::Accepted(seq)
+    }
+}
+
+/// The account is removed and added again at any time while the device writes, and requests and answers get lost: in
+/// the end each write is in the server's log once, or in "Couldn't sync", and never in both.
+#[test]
+fn no_write_is_lost_while_the_account_is_removed_and_added_again() {
+    for seed in 0..200u64 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut below = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 20) % n
+        };
+        let mut d = device();
+        let home = SpaceId::new_v7(1);
+        let listed = [grant(home, "family", SpaceMode::Private, SpaceStatus::Active)];
+        let mut server = OneSpace { member: true, ..OneSpace::default() };
+        d.set_grants(account(), &listed).unwrap();
+        let mut written = Vec::new();
+        // The list the device took last. A private space's changes go up only while it has the space (the key).
+        let mut has = true;
+        for step in 0..120u64 {
+            let end = step >= 100;
+            match if end { 3 + step % 4 } else { below(7) } {
+                0 | 1 => {
+                    let text = format!("w{step}");
+                    written.push(d.write(home, |w| w.create("task", [("name", text.into())])).unwrap().1.unwrap());
+                }
+                2 => server.member = !server.member,
+                // A list: on an open connection, or the first of a new one.
+                3 => {
+                    server.member |= end;
+                    has = server.member;
+                    d.set_grants(account(), if has { &listed } else { &[] }).unwrap();
+                    if below(2) == 0 {
+                        d.refuse_left(home).unwrap();
+                    }
+                }
+                4 | 5 if has => {
+                    let most = if end { 200 } else { 1 + usize::try_from(below(4)).unwrap() };
+                    let batch = d.pending_within(home, most, usize::MAX).unwrap();
+                    d.pushed(&batch.iter().map(|c| c.change_id).collect::<Vec<_>>()).unwrap();
+                    let lost = if end { 2 } else { below(5) };
+                    if lost == 0 {
+                        continue;
+                    }
+                    for (cs, answer) in batch.iter().map(|cs| (cs, server.push(cs))).collect::<Vec<_>>() {
+                        match answer {
+                            _ if lost == 1 => {}
+                            Answer::Accepted(seq) => d.ack(cs.change_id, seq).unwrap(),
+                            Answer::Duplicate(seq) => d.ack_duplicate(cs.change_id, seq).unwrap(),
+                            Answer::Refused => {
+                                d.reject(cs.change_id, ErrorKind::Forbidden.code(), "not a member")
+                                    .map(|_| ())
+                                    .unwrap();
+                            }
+                        }
+                    }
+                }
+                _ if has => {
+                    let from = d.applied_seq(home).unwrap();
+                    let page: Vec<_> = server.log.iter().filter(|(seq, _)| *seq > from).cloned().collect();
+                    d.apply_remote(home, &page).unwrap();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(d.pending_within(home, 10, usize::MAX).unwrap(), vec![], "seed {seed}");
+        let refused: Vec<_> = d.couldnt_sync().unwrap().into_iter().map(|c| c.0).collect();
+        assert!(refused.iter().all(|c| !c.ops.is_empty()), "seed {seed}: what is listed has its contents");
+        for id in &written {
+            let up = server.log.iter().filter(|(_, c)| c.change_id == *id && !c.ops.is_empty()).count();
+            let here = refused.iter().filter(|c| c.change_id == *id).count();
+            assert_eq!(up + here, 1, "seed {seed}: write {id} is in the log {up} times and listed {here} times");
+        }
+        let on_server = server.log.iter().filter(|(_, c)| !c.ops.is_empty()).count();
+        assert_eq!(names(&d, home).len(), on_server, "seed {seed}: the device shows what the server has");
+    }
 }

@@ -244,9 +244,15 @@ pub trait Keyring: Send + Sync + std::fmt::Debug {
     fn settling_spaces(&self) -> Vec<SpaceId> {
         self.resyncing()
     }
-    /// A handshake's list dropped `space` (the account is out of it): it isn't brought back in step any more.
+    /// A handshake's list dropped `space` (the account is out of it): it isn't brought back in step until the account
+    /// is let back in.
     fn resync_dropped(&self, _store: &mut Store, _space: SpaceId) -> Result<(), StoreError> {
         Ok(())
+    }
+    /// Whether the account is out of the private `space` as far as this device knows. What is written there goes to
+    /// "Couldn't sync" unless a handshake's list has the space.
+    fn out_of(&self, _space: SpaceId) -> bool {
+        false
     }
 }
 
