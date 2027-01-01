@@ -21,6 +21,16 @@ spaces) and signs. Each space has a **log** of accepted change sets in the order
   folded into the records; private spaces keep their whole log for now.
 - **Restores.** Each server database has a random `backend_epoch`; when it changes (a restore from backup), devices
   learn that the server may have lost changes ([Backups and restore](../guides/backups.md)).
+- **"Couldn't sync" when the account loses a space.** A device drops a space its account was removed from, and lists
+  the changes made there that it can't send. Three things to know:
+  - After a restore it also lists its changes of the last 14 days there, even those the server still has: the device
+    can't tell. Those leave the list if the account is let back in.
+  - An addition that a restore lost can look like a removal: if the account had been removed from the parent space
+    before the backup and was added to the child space after it, the device drops the child space at once and lists
+    its writes. They stay listed after the account is added back; nothing is lost.
+  - In readable and server spaces a change can leave the list although the server doesn't have it: the server had
+    refused it, the answer was lost, and the device came back only after the history window, when the server no longer
+    knows that change.
 
 **In the design:** [§4.3 Change set](../design.md#43-change-set-frozen),
 [§4.5 Server-side acceptance](../design.md#45-server-side-acceptance-per-space-one-transaction),

@@ -2993,10 +2993,11 @@ export class TeisyncEvents {
     account comes back. If the account is back first, the server takes the empty one, and the change stays listed:
     nothing else has it. It leaves "Couldn't sync" when the server turns out to have the change itself, as it was on
     its way and its answer was lost: the server has it already when the empty one first goes up, or the log read again
-    brings it with its ops. What is written later in a private space no list has waits, and goes up if the account is
-    let back in meanwhile; the next handshake's list without the space sends it the same way, when the space's log
-    says the account is out or the space waits for it to be let back in after a restore (§6.5): nothing seals it, so
-    no server would refuse it. The empty changes wait there too, and go if the account is back;
+    brings it with its ops. (Limit: a server that refused the change and has pruned its dedupe row since, §6.5,
+    answers `duplicate` too, and the entry goes.) What is written later in a private space no list has waits, and goes
+    up if the account is let back in meanwhile; the next handshake's list without the space sends it the same way,
+    when the space's log says the account is out or the space waits for it to be let back in after a restore (§6.5):
+    nothing seals it, so no server would refuse it. The empty changes wait there too, and go if the account is back;
   - its records, kv entries, series, merge state (`local = true` fields too), applied change ids, quarantined
     changes, window and rule bookkeeping, a snapshot in progress and franking go, and live views hear of each. On an
     open connection the device asks for its subscriptions again, since the server counts what they held as still
