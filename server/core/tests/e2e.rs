@@ -2151,7 +2151,9 @@ impl RandomMove {
             // An older build didn't keep what its copies brought.
             if self.rand.one_in(2) {
                 self.database(0).execute_batch("DELETE FROM _ts_brought").unwrap();
-                part.iter().for_each(|&i| self.unknown[i] = true);
+                for &i in part {
+                    self.unknown[i] = true;
+                }
             }
         }
     }
