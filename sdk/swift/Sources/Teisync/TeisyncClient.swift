@@ -1859,9 +1859,18 @@ public final class TeisyncClient: @unchecked Sendable {
     /// this device holds move. The copies in `to` go first and the server takes them (it waits up to `timeout`
     /// seconds in all; sync must be on) before `from` lets go; a refused copy (`refused`) stops it there. It leaves
     /// `from` when it is private and nothing was refused. What the app writes in `from` meanwhile comes along; from the
-    /// last check on, writes in a private `from` throw `.invalid` until the account is out. Files of moved records stay
-    /// held by `from` alone. A readable or server space's membership is the
-    /// app's backend's, so there it stops after the moves. Call it again when `pending` is above 0 or leaving failed:
+    /// last check on, writes in a private `from` throw `.invalid` until the account is out. When the server's answer to
+    /// the leave doesn't come in time, `pending` is above 0 and `from` stays closed until the server's next list of
+    /// spaces.
+    ///
+    /// What anyone changes on a copy in `to` meanwhile stays, and a copy put in Trash there stays there, unless its
+    /// record was written in `from` since. Three things don't come along: a field another device set in `from` before
+    /// the record was copied, heard of only after (the copy's value wins); what is counted, or added to or taken from a
+    /// set, on a record after it left `from`; and what another device of the account wrote in `from` and this one hasn't
+    /// heard of when it leaves, which stays behind or is refused on that device.
+    ///
+    /// Files of moved records stay held by `from` alone. A readable or server space's membership is the app's
+    /// backend's, so there it stops after the moves. Call it again when `pending` is above 0 or leaving failed:
     /// it moves nothing twice. Throws `.invalid` before the account is known (the first connection, or `accountRoot`
     /// for a private space) or when `from` and `to` are the same.
     public func leaveWith(from: Data, to: Data, timeout: TimeInterval = 30) async throws -> LeaveWithReply {

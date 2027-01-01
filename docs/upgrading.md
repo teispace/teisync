@@ -48,7 +48,16 @@ an older build has left a private space, or the app has deleted the local one, t
 
 `leave_with` now writes nothing until the device is connected and has caught up: offline it returns with `pending`
 above 0 (the records to move) and no copies in the outbox. Call it again when it is above 0, as before. While it leaves
-a private space, writes in that space fail with `invalid`.
+a private space, writes in that space fail with `invalid`. They do until the outcome is known: when the server's answer
+to the leave doesn't come within the timeout, the call returns with `pending` 1 and the space opens again, or is gone,
+with the server's next list of spaces. A call after one whose answer was lost returns `left`.
+
+What is done to a copy in the target while a move goes on stays, and a copy put in Trash there stays there unless its
+record was written in the source later. Three things don't come along with `leave_with`: a field another device set in
+the source before the record was copied, when this device hears of it only after (the copy's value wins); what is
+counted, or added to or taken from a set, on a record after it left the source; and what another device of the account
+wrote in the source and this one hasn't heard of when it leaves, which stays behind or shows under "Couldn't sync" on
+that device.
 
 A push that changes many large records takes more round trips: the server takes changes to 8 MiB of stored records a
 push (`[sync] max_push_stored_bytes`), and devices send the rest at once. An app build from before this upgrade waits

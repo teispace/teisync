@@ -2238,8 +2238,12 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
     - A record goes with those its strict refs lead to (through redirects too, §4.3) or after them, so refs between
       moved records come along; only a ref that leads to no live record in `to` is left out (§4.2).
     - Records others created stay, and so do kv entries and series chunks. Only records the device holds move.
-    - A record `to` already has gets only the values it lacks and comes out of Trash, so a call cut short finishes
-      on the next one without writing anything twice. That holds for a call an older build began, too: it wrote null
+    - A record `to` already has gets only the values it lacks, so a call cut short finishes on the next one without
+      writing anything twice. A register tells by its stamp which side wrote last. For counters and sets the devices
+      of the account keep what the move's changes brought to each record, and only what `from` counted, added or took
+      away beyond that goes over: what anyone does to the copy stays. A copy that was put in Trash stays there and
+      its record leaves `from` all the same, unless the record was written in `from` later; a record that once moved
+      from `to` to `from` comes out of Trash. The rest holds for a call an older build began, too: it wrote null
       for a strict ref to a record of a later change, and the next call writes the ref, unless someone cleared the
       field in `to` since.
     - Nothing is written before the device is connected and has read both logs up to the head the handshake listed:
@@ -2255,9 +2259,17 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
       sets). An app that keeps writing faster than that stops the call with work left (`pending`).
     - It then leaves `from` when it is private and nothing was refused. The check that nothing of the account's own is
       left there also closes the space to writes on this device until it is out. What another device of the account
-      writes there and this one hasn't heard of by then stays behind, or is refused and shown on that device. So does
-      an edit from before a record was copied that arrives after it. A readable space's membership belongs to the app's
-      backend.
+      writes there and this one hasn't heard of by then stays behind, or is refused and shown on that device. A field
+      set in `from` before the record was copied that arrives after loses to the copy, whose write is the later one
+      (counts and set elements do go over). A readable space's membership belongs to the app's backend.
+    - Once the server is asked to take the account out, `from` stays closed on this device until the outcome is known:
+      the answer, or, when none comes (a timeout, a cancelled call, a broken connection, a restart), the server's next
+      list of the account's spaces, for which the device connects anew. Of two calls at once one asks, and the other
+      waits for it.
+    - A part of a move or an import that is refused because it points a strict ref at a record of a part still
+      waiting goes again behind that part. Where the waiting part points back, or at one after it, they are cut into
+      changes anew, together and in the order of their refs. Nothing goes again more than 16 times: it is listed under
+      "Couldn't sync" then.
     - Files attached to moved records stay held by `from` alone: once out of it, the leaver can't download them until
       `to` holds them, which nothing does yet.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for

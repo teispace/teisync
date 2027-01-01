@@ -5619,7 +5619,13 @@ public nonisolated struct Teisync_Client_V1_DeclineReply: Sendable {
 /// `timeout_ms` in all; sync must be on) before the tombstones in `from` do; a refused copy stops it there. In a
 /// private space it then leaves, unless the server refused a change of the move. Nothing is written before the device
 /// is connected and has caught up. The app may go on writing in `from`: what it writes comes along, and from the last
-/// check on, writes in a private `from` fail with INVALID until the account is out.
+/// check on, writes in a private `from` fail with INVALID until the account is out. When the server's answer to the
+/// leave doesn't come in time, `pending` is above 0 and `from` stays closed until the server's next list of spaces.
+/// What anyone changes on a copy in `to` meanwhile stays, and a copy put in Trash there stays there, unless its record
+/// was written in `from` since. Three things don't come along: a field another device set in `from` before the record
+/// was copied, heard of only after (the copy's value wins); what is counted, or added to or taken from a set, on a
+/// record after it left `from`; and what another device of the account wrote in `from` and this one hasn't heard of
+/// when it leaves, which stays behind or is refused on that device.
 /// A readable or server space's membership is the app's backend's, so there it stops after the moves. Files attached
 /// to moved records stay held by `from` alone. Call it again when `pending` is above 0 or leaving failed:
 /// it moves nothing twice. Fails with INVALID when the account isn't known yet (before the first connection, or a
