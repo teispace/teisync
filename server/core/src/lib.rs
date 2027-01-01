@@ -3102,7 +3102,8 @@ fn gap_first(
         .is_some_and(|e| e.device_seq() != prev.next())
 }
 
-/// The window key for one account's own list (a personal feed).
+/// The window key for one account's own list (a personal feed). The stores tell these keys from the app's own by the
+/// `account:` in front (`SyncStore::window_put`).
 pub fn account_key(account: AccountId) -> String {
     format!("account:{account}")
 }

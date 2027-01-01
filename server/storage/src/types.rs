@@ -1237,7 +1237,8 @@ pub struct AccountDevice {
 pub struct StoredWindow {
     /// The space the records are in.
     pub space: SpaceId,
-    /// Raised by every publish.
+    /// Which of two windows of a stream is the newer: the time of the publish in Unix milliseconds, or more (see
+    /// [`crate::SyncStore::window_put`]). Every publish raises it.
     pub version: u64,
     /// The records, in order.
     pub ids: Vec<RecordKey>,

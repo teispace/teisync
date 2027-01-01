@@ -1000,6 +1000,17 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   `Window` carries a checksum, the wrapping sum of the listed records' fingerprints: a device whose own sum differs
   asks once more with exact fingerprints, which can't be wrong that way. A mismatch costs a resend, never a stale
   record.
+- **Versions** (#469): a device takes a window of a subscription only when its `list_version` isn't below the one it
+  shows, so an answer that arrives late never replaces a newer one. The windows a reader may be sent one after the
+  other (the one of the `key` parameter, else the account's, else everyone's) are published apart, so the server
+  orders their versions: every publish gives the window the time in Unix milliseconds, or one more than it had, or one
+  more than everyone's window of the stream has, whichever is highest. When a window goes with its space or its
+  account, everyone's window of the stream goes above it, and so do the accounts' when it had a key of the app's (one
+  update of every account's window of that stream). After a restore (§6.5) `new-epoch` raises every window to at least
+  the time of the restore, above what the lost publishes gave. No version goes down. A window that is still below the
+  one a device shows (two nodes' clocks differ, or an app-key window isn't compared with the accounts') is taken from
+  its first publish after the time that one stands for. Windows from before this counted from 1: a migration moved them
+  to the time of their last publish.
 - **Queries** (`Query { stream, params, cursor }`, #164 part 2): a long list goes a page at a time. A page is a
   `Subscribe` whose parameters carry `@limit` (1 to 1000) and, after the first page, `@cursor`: the bytes of the
   page before's `Window.next_cursor` (proto field 8, empty on the last page). Parameter names starting with `@` are
@@ -1027,7 +1038,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
   space of the tenant, never a private one, at most 1000 records (and at most `limit` when the subscription pages)
   and a 1 KiB cursor. Its pages are the backend's: `limit` and `cursor` go to it, and its `next_cursor` back to the
   device as the window's. Every provided window has list version 1, so each answer replaces the one before and a
-  window the backend publishes later (versions from 1 up) replaces it. A failure, a timeout or a bad answer is shown
+  window the backend publishes later (always a higher version) replaces it. Once that window is gone again, a device
+  that showed it goes on showing it: the provider's answers are below it. A failure, a timeout or a bad answer is shown
   to the device as `retry` (logged without values). The gateway asks off the connection's loop, at most 4 windows
   a connection at once, so a slow backend holds up only those windows; the others wait their turn, in order (a
   device asks for all its subscriptions at once when it connects, and again when it leaves a space, as a partial
