@@ -232,6 +232,22 @@ fn no_stream(id: u64, stream: &str) -> Incoming {
     Incoming::StreamError { id, kind: ErrorKind::NotFound, message: format!("no stream {stream}") }
 }
 
+/// What the window keys kept for accounts start with ([`account_key`]). The app's own keys start with something else.
+const ACCOUNT_KEYS: &str = "account:";
+
+/// The window key a subscription's `key` parameter names: one of the app's, or the `account`'s own.
+fn key_param(params: &BTreeMap<String, Value>, account: AccountId) -> Result<Option<&str>, CoreError> {
+    let Some(Value::Text(key)) = params.get("key") else { return Ok(None) };
+    let kept = key.trim_start().get(..ACCOUNT_KEYS.len()).is_some_and(|k| k.eq_ignore_ascii_case(ACCOUNT_KEYS));
+    if kept && *key != account_key(account) {
+        return Err(CoreError::Refused(
+            ErrorKind::Forbidden,
+            "window keys with `account:` are kept for accounts".into(),
+        ));
+    }
+    Ok(Some(key))
+}
+
 /// Stored bytes of records or changes that surely fit a frame. A value may take more bytes there than stored: four
 /// times, for a list of nulls.
 const SURELY_FITS: usize = teisync_proto::MAX_FRAME_BYTES / 8;
@@ -1005,8 +1021,8 @@ impl<S: SyncStore> Server<S> {
         Ok(now.is_some_and(|(key, w)| held.published != Some((key, w.version))))
     }
 
-    /// The published window a subscription reads, with its key: the `key` parameter's, else the account's, else
-    /// everyone's.
+    /// The published window a subscription reads, with its key: the `key` parameter's ([`key_param`]), else the
+    /// account's, else everyone's.
     async fn published(
         &self,
         session: &Session,
@@ -1014,8 +1030,8 @@ impl<S: SyncStore> Server<S> {
         params: &BTreeMap<String, Value>,
     ) -> Result<Option<(String, teisync_storage::StoredWindow)>, CoreError> {
         let mut keys = Vec::with_capacity(3);
-        if let Some(Value::Text(k)) = params.get("key") {
-            keys.push(k.clone());
+        if let Some(k) = key_param(params, session.account)? {
+            keys.push(k.to_owned());
         }
         keys.push(account_key(session.account));
         keys.push(String::new());
@@ -3171,4 +3187,25 @@ fn known_outcome(k: &KnownOutcome) -> PushOutcome {
 
 fn rejected(kind: ErrorKind, message: String) -> PushOutcome {
     PushOutcome::Rejected { kind, message, retryable: false }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_key_is_the_apps_or_the_accounts_own() {
+        let account = AccountId::new_random();
+        let named = |key: Value| {
+            let params = BTreeMap::from([("key".to_owned(), key)]);
+            key_param(&params, account).map(|k| k.map(str::to_owned))
+        };
+        assert_eq!(key_param(&BTreeMap::new(), account).unwrap(), None);
+        for key in ["", "post-1", "accounts", "topic:account:1", &account_key(account)] {
+            assert_eq!(named(Value::from(key)).unwrap().as_deref(), Some(key));
+        }
+        assert!(matches!(named(Value::from("account:x")), Err(CoreError::Refused(ErrorKind::Forbidden, _))));
+        assert!(account_key(account).starts_with(ACCOUNT_KEYS));
+    }
 }
