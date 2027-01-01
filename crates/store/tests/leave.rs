@@ -721,11 +721,16 @@ fn an_element_taken_out_on_the_way_stays_out() {
     assert_eq!(reacts, [("up".into(), kept)].into());
 }
 
-/// An older build's unsent copy, found to have what it has, is then refused, and goes again or is made anew: it counts
-/// once, as does what was counted on either side.
+/// An unsent copy, and what the source counted after it was made, is refused, and goes again or is made anew: it counts
+/// once. So does what was counted on a copy this build made.
 #[test]
-fn a_copy_judged_before_it_was_refused_counts_once() {
-    for code in ["too_large", "forbidden"] {
+fn a_copy_refused_after_more_came_to_it_counts_once() {
+    for (code, older, more) in
+        [("too_large", 0), ("too_large", 1), ("too_large", 2), ("forbidden", 0), ("forbidden", 1), ("forbidden", 2)]
+            .into_iter()
+            .flat_map(|(code, older)| [false, true].map(|more| (code, older, more)))
+    {
+        let what = format!("{code}, {older} copies by an older build, more: {more}");
         let (file, mut s) = Filed::new();
         let (team, mine) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
         let ids = [RecordId::new_v7(1), RecordId::new_v7(2)];
@@ -735,49 +740,112 @@ fn a_copy_judged_before_it_was_refused_counts_once() {
             ids.iter().try_for_each(|id| w.create_with_id("note", *id, fields()))
         })
         .unwrap();
-        s.copy_records(team, mine, &refs).unwrap();
-        file.db.execute_batch("DELETE FROM _ts_brought").unwrap();
-        assert_eq!(s.copy_records(team, mine, &refs).unwrap(), 0);
+        for round in 1..=2 {
+            s.copy_records(team, mine, &refs).unwrap();
+            if older >= round {
+                file.db.execute_batch("DELETE FROM _ts_brought").unwrap();
+            }
+            if round == 1 && more {
+                s.write(team, |w| w.add("note", ids[0], "likes", 100)).unwrap();
+            }
+        }
         let copy = s.pending(mine, 1).unwrap()[0].change_id;
         s.reject(copy, code, "").unwrap();
-        assert_eq!(s.pending(mine, 9).unwrap().len(), if code == "too_large" { 2 } else { 0 });
+        let waiting = if code == "too_large" { 2 } else { 0 } + usize::from(more);
+        assert_eq!(s.pending(mine, 9).unwrap().len(), waiting, "{what}");
         s.write(team, |w| w.add("note", ids[0], "likes", 10)).unwrap();
-        s.write(mine, |w| w.add("note", ids[0], "likes", 5)).unwrap();
+        let counted = older == 0;
+        if counted {
+            s.write(mine, |w| w.add("note", ids[0], "likes", 5)).unwrap();
+        }
+        let want = 13 + if more { 100 } else { 0 } + if counted { 5 } else { 0 };
         for _ in 0..2 {
             s.copy_records(team, mine, &refs).unwrap();
             let likes = ids.map(|id| s.get(mine, "note", id).unwrap().unwrap().get("likes"));
-            assert_eq!(likes, [18.into(), 3.into()], "{code}");
+            assert_eq!(likes, [want.into(), 3.into()], "{what}");
         }
-        assert_eq!(s.mark_moved(team, mine, &refs).unwrap(), 2);
+        assert_eq!(s.mark_moved(team, mine, &refs).unwrap(), 2, "{what}");
     }
 }
 
-/// A copy this device knows nothing about (an older build made it, or it came with a snapshot): what another device
-/// counted in the source before the copy was made, and this one hears of after, still comes over. What was counted on
-/// the copy stays when nobody wrote in the source since.
+/// An element taken out of a record in the source, or added again, while the record moves back to a space it was in: the
+/// copy follows, also when it had that element from before.
+#[test]
+fn a_copy_follows_its_elements_during_a_move_back() {
+    for first in [false, true] {
+        let mut s = device_at(1_000);
+        let (a, b) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+        let (id, _) = s.write(a, |w| w.create("note", [("body", "x".into())])).unwrap();
+        let put = |s: &mut Store, there: bool| {
+            s.write(a, |w| {
+                if there {
+                    w.set_add("note", id, "tags", "x")?;
+                    w.map_set_add("note", id, "reacts", "up", "x")
+                } else {
+                    w.set_remove("note", id, "tags", "x")?;
+                    w.map_set_remove("note", id, "reacts", "up", "x")
+                }
+            })
+            .unwrap();
+        };
+        put(&mut s, true);
+        s.move_records(a, b, &[note(id)]).unwrap();
+        s.move_records(b, a, &[note(id)]).unwrap();
+        if first {
+            s.copy_records(a, b, &[note(id)]).unwrap();
+        }
+        for there in [false, true, false, true] {
+            put(&mut s, there);
+            s.copy_records(a, b, &[note(id)]).unwrap();
+            let row = s.get(b, "note", id).unwrap().unwrap();
+            let Value::Map(reacts) = row.get("reacts") else { panic!("{row:?}") };
+            let none = Value::List(vec![]);
+            let want = if there { Value::List(vec!["x".into()]) } else { none.clone() };
+            assert_eq!((row.get("tags"), reacts.get("up").unwrap_or(&none)), (want.clone(), &want), "{first}");
+        }
+        assert_eq!(s.mark_moved(a, b, &[note(id)]).unwrap(), 1);
+    }
+}
+
+/// A copy this device knows nothing about (an older build made it, or it came with a snapshot) gets what it lacks, as it
+/// did from older builds: each count becomes the source's, also with what another device counted there before the copy
+/// was made and this one hears of after, and elements are added, but not taken out.
 #[test]
 fn a_copy_nothing_is_known_about_gets_what_it_lacks() {
     for on_the_copy in [false, true] {
         let (file, mut s) = Filed::new();
         let (_other, mut other) = Filed::new();
         let (team, mine) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
-        let (id, _) = s.write(team, |w| w.create("note", [("likes", 3.into())])).unwrap();
+        let fields = [("likes", 3.into()), ("tags", Value::List(vec!["out".into()]))];
+        let (id, _) = s.write(team, |w| w.create("note", fields)).unwrap();
         let seq = deliver(&mut s, &mut other, team, 1);
         other.write(team, |w| w.add("note", id, "likes", 100)).unwrap();
+        other.write(team, |w| w.add("note", id, "likes", 1_000)).unwrap();
         file.clock.0.fetch_add(60_000, Ordering::Relaxed);
         s.copy_records(team, mine, &[note(id)]).unwrap();
         file.db.execute_batch("DELETE FROM _ts_brought").unwrap();
-        let likes = |s: &Store| s.get(mine, "note", id).unwrap().unwrap().get("likes");
+        let has = |s: &Store| {
+            let row = s.get(mine, "note", id).unwrap().unwrap();
+            (row.get("likes"), row.get("tags"))
+        };
         if on_the_copy {
             s.write(mine, |w| w.add("note", id, "likes", 5)).unwrap();
-            s.copy_records(team, mine, &[note(id)]).unwrap();
-            assert_eq!(likes(&s), 8.into());
         }
-        deliver(&mut other, &mut s, team, seq);
-        for _ in 0..2 {
+        // One after the other, each after a round.
+        let late = (seq..).map(Seq).zip(other.pending(team, 9).unwrap());
+        for (change, likes) in late.zip([103, 1_103]) {
+            s.apply_remote(team, &[change]).unwrap();
             s.copy_records(team, mine, &[note(id)]).unwrap();
-            assert_eq!(likes(&s), if on_the_copy { 108 } else { 103 }.into(), "{on_the_copy}");
+            assert_eq!(has(&s), (likes.into(), Value::List(vec!["out".into()])), "{on_the_copy}");
         }
+        s.write(team, |w| {
+            w.set_remove("note", id, "tags", "out")?;
+            w.set_add("note", id, "tags", "new")
+        })
+        .unwrap();
+        s.copy_records(team, mine, &[note(id)]).unwrap();
+        assert_eq!(has(&s), (1_103.into(), Value::List(vec!["new".into(), "out".into()])), "{on_the_copy}");
+        assert_eq!(s.copy_records(team, mine, &[note(id)]).unwrap(), 0);
         assert_eq!(s.mark_moved(team, mine, &[note(id)]).unwrap(), 1);
     }
 }

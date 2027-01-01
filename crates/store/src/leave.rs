@@ -380,10 +380,10 @@ impl Store {
         let mut found = Vec::new();
         for (c, mine, theirs) in live {
             let more = if let Some(theirs) = &theirs {
-                let (brought, kept) = self.brought((from, to), c, &mine, theirs)?;
+                let (brought, keep) = self.brought((from, to), c, &mine, theirs)?;
                 let mut more = move_ops(c, &mine, theirs, &brought);
                 more.extend(lost_refs(c, &mine, theirs));
-                if !kept {
+                if keep {
                     found.push(brought);
                 }
                 more

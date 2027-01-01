@@ -1761,8 +1761,8 @@ struct RandomMove {
     off: BTreeSet<Elem>,
     /// Those added again on a copy, which stay there whatever the source does.
     back: BTreeSet<Elem>,
-    /// Notes with a copy this device knows nothing about until the move goes on: nobody writes on it before, since what
-    /// they did wouldn't be told apart from what the source did.
+    /// Notes with a copy this device knows nothing about. It gets the source's counts and the elements it lacks, as from
+    /// older builds, so nobody writes on it, or takes an element out in the source.
     unknown: Vec<bool>,
     /// The most KiB of text.
     kib: usize,
@@ -2028,7 +2028,7 @@ impl RandomMove {
                 self.write(i, space, |x, ids| x.map_set_add("note", ids[n], "marks", key, new));
             }
             4 => {
-                let Some(old) = shown.tags.first() else { return };
+                let Some(old) = shown.tags.first().filter(|_| !self.unknown[n]) else { return };
                 let elem = (n, None, old.clone());
                 if space == self.from && self.back.contains(&elem) {
                     return;
@@ -2038,7 +2038,9 @@ impl RandomMove {
                 self.write(i, space, |x, ids| x.set_remove("note", ids[n], "tags", old.clone()));
             }
             _ => {
-                let Some(old) = shown.marks.get(key).and_then(BTreeSet::first) else { return };
+                let Some(old) = shown.marks.get(key).and_then(BTreeSet::first).filter(|_| !self.unknown[n]) else {
+                    return;
+                };
                 let elem = (n, Some(key), old.clone());
                 if space == self.from && self.back.contains(&elem) {
                     return;
@@ -2151,9 +2153,7 @@ impl RandomMove {
             // An older build didn't keep what its copies brought.
             if self.rand.one_in(2) {
                 self.database(0).execute_batch("DELETE FROM _ts_brought").unwrap();
-                for &i in part {
-                    self.unknown[i] = true;
-                }
+                self.unknown[..=last].fill(true);
             }
         }
     }
@@ -2231,10 +2231,6 @@ impl RandomMove {
         for chunk in self.w.devs[0].store.move_chunks(from, to, &records).unwrap() {
             self.w.later(1);
             self.w.devs[0].store.copy_records(from, to, &chunk).unwrap();
-            let copied: BTreeSet<_> = chunk.iter().map(|r| r.id).collect();
-            for (id, unknown) in self.ids.iter().zip(&mut self.unknown) {
-                *unknown &= !copied.contains(id);
-            }
             if self.rand.one_in(3) {
                 self.edit().await;
             }

@@ -404,7 +404,7 @@ impl Store {
             ));
         }
         before.record(tx, &self.schema, space, change, stamp, wall)?;
-        crate::brought::note(tx, &self.schema, space, change, mutation.as_ref(), &ops)?;
+        crate::brought::note(tx, &self.schema, space, change, mutation.as_ref(), &ops, true)?;
         // Local-only data is applied above and never enters the outbox: a local space keeps everything, a
         // `sync = false` collection its ops, and a `local = true` field its values (kept aside for rebuilds).
         local::save_local_fields(tx, &self.schema, space, &ops)?;

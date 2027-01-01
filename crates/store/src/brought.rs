@@ -7,8 +7,8 @@
 //!
 //! It is kept change by change, with the change that brought it: one the server refuses, or the app discards, brought
 //! nothing. The account's other devices keep it as they read the changes, so one of them can go on with a move. Where
-//! nothing is known (a copy an older build made, or one read from a snapshot), the difference between the two comes
-//! over once, unless only the copy was written since it was made, and the outcome is kept as if a move had brought it.
+//! nothing is known (a copy an older build made, or one read from a snapshot), a move does what older builds did: it
+//! brings each count to the source's and adds the elements the copy lacks.
 
 use std::collections::BTreeMap;
 
@@ -47,7 +47,7 @@ fn is_tally(op: &Op) -> bool {
     )
 }
 
-/// Keeps what `change`, written here, brings to records of `space` if it is one of a move (`call`).
+/// Keeps what `change` brings to records of `space` if it is one of a move (`call`). `applied`: whether its `ops` have.
 pub(crate) fn note(
     conn: &Connection,
     schema: &Schema,
@@ -55,6 +55,7 @@ pub(crate) fn note(
     change: ChangeId,
     call: Option<&MutationCall>,
     ops: &[Op],
+    applied: bool,
 ) -> Result<(), StoreError> {
     if call.is_none_or(|m| m.name != LEAVE_MUTATION) {
         return Ok(());
@@ -73,11 +74,33 @@ pub(crate) fn note(
     }
     for (k, ops) in by_record {
         // What came before must be known for the sum to mean something.
-        if ops.iter().any(|op| matches!(op, Op::Create { .. })) || known(conn, space, k)? {
+        if known(conn, space, k)? || makes(&ops) && alone(conn, schema, space, k, change, applied.then_some(&ops))? {
             keep(conn, space, k, change, &ops)?;
         }
     }
     Ok(())
+}
+
+fn makes(ops: &[Op]) -> bool {
+    ops.iter().any(|op| matches!(op, Op::Create { .. }))
+}
+
+/// Whether the record `k` counts and holds nothing but what `ops`, if they applied already, wrote to it. One that a move
+/// makes again may have more: what it brought after the create that was refused, say.
+fn alone(
+    conn: &Connection,
+    schema: &Schema,
+    space: SpaceId,
+    k: Key,
+    change: ChangeId,
+    ops: Option<&Vec<Op>>,
+) -> Result<bool, StoreError> {
+    let (Some(c), Some(there)) = (schema.by_id(k.0), load_visible(conn, schema, space, k.0, k.1)?) else {
+        return Ok(true);
+    };
+    let mut sum = Record::new(k.0, k.1);
+    add_up(c, &mut sum, change, ops.map_or(&[], Vec::as_slice))?;
+    Ok(there.fields.iter().filter(|(_, s)| sums(s)).all(|(tag, _)| there.get(*tag) == sum.get(*tag)))
 }
 
 /// [`note`] for a change another device wrote, before it applies here.
@@ -98,20 +121,27 @@ pub(crate) fn note_theirs(
             forget(conn, space, k)?;
         }
     }
-    note(conn, schema, space, change, call, ops)
+    note(conn, schema, space, change, call, ops, false)
 }
 
-/// `cs` was undone. What a copy it made was found to have ([`Store::keep_brought`]) goes with it.
+/// `cs` was undone: it brought nothing. A copy it made that was known stays so, with what other changes brought and
+/// wrote to it.
 pub(crate) fn undo(conn: &Connection, cs: &ChangeSet) -> Result<(), StoreError> {
-    conn.exec("DELETE FROM _ts_brought WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
-    if cs.mutation.as_ref().is_some_and(|m| m.name == LEAVE_MUTATION) {
-        for k in cs.ops.iter().filter(|op| matches!(op, Op::Create { .. })).filter_map(key) {
+    for k in cs.ops.iter().filter(|op| matches!(op, Op::Create { .. })).filter_map(key) {
+        if known(conn, cs.space_id, k)? {
             conn.exec(
-                "DELETE FROM _ts_brought WHERE space = ?1 AND coll = ?2 AND id = ?3 AND change_id = ?4",
-                params![cs.space_id.as_bytes(), k.0.0, k.1.as_bytes(), ChangeId::nil().as_bytes()],
+                "INSERT OR IGNORE INTO _ts_brought (space, coll, id, change_id, ops) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    cs.space_id.as_bytes(),
+                    k.0.0,
+                    k.1.as_bytes(),
+                    ChangeId::nil().as_bytes(),
+                    enc(&Vec::<Op>::new())?
+                ],
             )?;
         }
     }
+    conn.exec("DELETE FROM _ts_brought WHERE change_id = ?1", [cs.change_id.as_bytes()])?;
     Ok(())
 }
 
@@ -150,10 +180,34 @@ fn sums(s: &FieldState) -> bool {
     matches!(s, FieldState::Counter(_) | FieldState::Set(_) | FieldState::MapCounter(_) | FieldState::MapSet(_))
 }
 
-/// The record a create with what `r` counts and holds makes.
-fn whole(r: &Record) -> Op {
-    let fields = r.fields.iter().filter(|(_, s)| sums(s)).map(|(tag, s)| (*tag, s.value())).collect();
-    Op::Create { coll: r.coll, rec: r.id, fields }
+/// What makes a record that counts and holds what `r` does, by the changes that added its elements. Its counts come
+/// under no change's id.
+fn whole(r: &Record) -> BTreeMap<ChangeId, Vec<Op>> {
+    let (coll, rec) = (r.coll, r.id);
+    let counts = |s: &FieldState| matches!(s, FieldState::Counter(_) | FieldState::MapCounter(_));
+    let fields = r.fields.iter().filter(|(_, s)| counts(s)).map(|(tag, s)| (*tag, s.value())).collect();
+    let mut out = BTreeMap::from([(ChangeId::nil(), vec![Op::Create { coll, rec, fields }])]);
+    let mut add = |e: &SetElement, op: Op| {
+        for change in &e.adds {
+            out.entry(*change).or_default().push(op.clone());
+        }
+    };
+    for (&tag, state) in &r.fields {
+        match state {
+            FieldState::Set(elems) => {
+                for e in elems.values() {
+                    add(e, Op::SetAdd { coll, rec, tag, elem: e.value.clone() });
+                }
+            }
+            FieldState::MapSet(keys) => {
+                for (key, e) in keys.iter().flat_map(|(key, elems)| elems.values().map(move |e| (key, e))) {
+                    add(e, Op::MapSetAdd { coll, rec, tag, key: key.clone(), elem: e.value.clone() });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Applies the ops a change brought to `sum`.
@@ -167,7 +221,7 @@ fn add_up(c: &Collection, sum: &mut Record, change: ChangeId, ops: &[Op]) -> Res
 
 impl Store {
     /// What `theirs`, the copy in `to`, has been given of the counters and sets of `mine` in `from`, as a record that
-    /// holds only those; and whether that is kept already.
+    /// holds only those; and whether it is to be kept from now on ([`Store::keep_brought`]).
     pub(crate) fn brought(
         &self,
         (from, to): (SpaceId, SpaceId),
@@ -177,7 +231,7 @@ impl Store {
     ) -> Result<(Record, bool), StoreError> {
         let mut sum = Record::new(c.id, mine.id);
         if !tallied(c) {
-            return Ok((sum, true));
+            return Ok((sum, false));
         }
         // It moved from there to here, by way of others or not: what it had then is in `mine`.
         let back =
@@ -185,7 +239,7 @@ impl Store {
         if back {
             // With the changes that added its elements: those `mine` has no more were taken away on the way.
             sum.fields = theirs.fields.iter().filter(|(_, s)| sums(s)).map(|(tag, s)| (*tag, s.clone())).collect();
-            return Ok((sum, false));
+            return Ok((sum, true));
         }
         let mut st = self
             .conn
@@ -200,25 +254,16 @@ impl Store {
             add_up(c, &mut sum, change, &dec::<Vec<Op>>(&ops)?)?;
             any = true;
         }
-        if any {
-            return Ok((sum, true));
-        }
-        let has = match theirs.created {
-            // Only edits of a record whose create the server refused: nothing was brought.
-            None => None,
-            // Someone wrote on the copy, and nobody in the source since it was made.
-            Some(at) if mine.updated <= at && theirs.updated > at => Some(mine),
-            // The difference between the two comes over: what another device wrote in the source before the copy was
-            // made, and this one heard of after, say.
-            _ => Some(theirs),
-        };
-        if let Some(has) = has {
-            add_up(c, &mut sum, ChangeId::nil(), &[whole(has)])?;
+        if !any {
+            // As older builds did: the source has beyond it what it has beyond the copy. Not kept: what anyone else did to
+            // the copy can't be told apart, now or later. By no change's id, so none of its elements is taken out.
+            let fields = theirs.fields.iter().filter(|(_, s)| sums(s)).map(|(tag, s)| (*tag, s.value())).collect();
+            add_up(c, &mut sum, ChangeId::nil(), &[Op::Create { coll: c.id, rec: mine.id, fields }])?;
         }
         Ok((sum, false))
     }
 
-    /// Keeps `sum`, what [`Store::brought`] found a copy to have when it wasn't known.
+    /// Keeps `sums`, what copies that came back had before ([`Store::brought`]).
     pub(crate) fn keep_brought(&mut self, to: SpaceId, sums: &[Record]) -> Result<(), StoreError> {
         if sums.is_empty() {
             return Ok(());
@@ -227,7 +272,9 @@ impl Store {
         for sum in sums {
             let k = (sum.coll, sum.id);
             forget(&tx, to, k)?;
-            keep(&tx, to, k, ChangeId::nil(), &[whole(sum)])?;
+            for (change, ops) in whole(sum) {
+                keep(&tx, to, k, change, &ops)?;
+            }
         }
         tx.commit()?;
         Ok(())

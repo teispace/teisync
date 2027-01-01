@@ -62,6 +62,10 @@ wrote in the source and this one hasn't heard of when it leaves, which stays beh
 that device. After going back to an earlier build, moving records to the same space a second time may count twice what
 counters hold.
 
+A move that an older build left half done goes on as it did there, for the records it had copied already (and for copies
+a device has from a snapshot): each round sets the copy's counts to the source's, so what was counted on the copy is
+lost, and an element taken out of a set in the source stays in the copy.
+
 A push that changes many large records takes more round trips: the server takes changes to 8 MiB of stored records a
 push (`[sync] max_push_stored_bytes`), and devices send the rest at once. An app build from before this upgrade waits
 2 seconds first when the answer starts with a change refused for good.
