@@ -2034,8 +2034,14 @@ impl Client {
     /// longer valid there, and with a conflict only when it couldn't catch up within ten seconds (offline, say).
     #[cfg(feature = "private")]
     pub async fn leave(&self, space: SpaceId) -> Result<(), Error> {
+        self.leave_asking(space, &std::sync::atomic::AtomicBool::new(false)).await
+    }
+
+    /// [`Client::leave`] that says in `asked` whether the server may have taken it ([`private::Keys::change_asking`]).
+    #[cfg(feature = "private")]
+    async fn leave_asking(&self, space: SpaceId, asked: &std::sync::atomic::AtomicBool) -> Result<(), Error> {
         let ring = self.ring()?;
-        self.keys()?.change(space, || Ok(ring.leave_events(space)?)).await
+        self.keys()?.change_asking(space, || Ok(ring.leave_events(space)?), asked).await
     }
 
     /// Puts the private `space` under `parent`, another private space: the parent's members become members of it, with

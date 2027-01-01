@@ -262,38 +262,66 @@ const PASS: u64 = 0;
 const LOSE: u64 = u64::MAX;
 /// The server gets the request, and nothing comes back while the connection stays.
 const HANG: u64 = u64::MAX - 1;
+/// No connection is made any more, and those there are end: [`GONE`] once that is so.
+const LEAVE: u64 = u64::MAX - 2;
+const GONE: u64 = u64::MAX - 3;
+
+async fn until(mode: &AtomicU64, is: impl Fn(u64) -> bool) {
+    while !is(mode.load(Ordering::SeqCst)) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 
 /// Passes connections on to `addr`, with the answers as the number returned says: the constants above, or so many
 /// milliseconds late.
 async fn proxy(addr: String) -> (String, Arc<AtomicU64>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mode = Arc::new(AtomicU64::new(PASS));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap().to_string();
-    let modes = mode.clone();
+    let (modes, here) = (mode.clone(), at.clone());
     tokio::spawn(async move {
+        let mut open = tokio::task::JoinSet::new();
         loop {
-            let (client, _) = listener.accept().await.unwrap();
+            let (client, _) = tokio::select! {
+                c = listener.accept() => c.unwrap(),
+                () = until(&modes, |m| m == LEAVE) => {
+                    drop(listener);
+                    open.shutdown().await;
+                    modes.store(GONE, Ordering::SeqCst);
+                    until(&modes, |m| m != GONE).await;
+                    listener = tokio::net::TcpListener::bind(&here).await.unwrap();
+                    continue;
+                }
+            };
             let (mode, addr) = (modes.clone(), addr.clone());
-            tokio::spawn(async move {
+            open.spawn(async move {
                 let server = tokio::net::TcpStream::connect(addr).await.unwrap();
                 let ((mut from_client, mut to_client), (mut from_server, mut to_server)) =
                     (client.into_split(), server.into_split());
-                let up = tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
-                let mut buf = vec![0; 65536];
-                while let Ok(n) = from_server.read(&mut buf).await {
-                    match mode.load(Ordering::SeqCst) {
-                        _ if n == 0 => break,
-                        PASS => {}
-                        LOSE => break,
-                        HANG => std::future::pending().await,
-                        ms => tokio::time::sleep(Duration::from_millis(ms)).await,
+                let up = async {
+                    let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+                    std::future::pending().await
+                };
+                let down = async {
+                    let mut buf = vec![0; 65536];
+                    while let Ok(n) = from_server.read(&mut buf).await {
+                        match mode.load(Ordering::SeqCst) {
+                            _ if n == 0 => break,
+                            PASS => {}
+                            LOSE => break,
+                            HANG => std::future::pending().await,
+                            ms => tokio::time::sleep(Duration::from_millis(ms)).await,
+                        }
+                        if to_client.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
                     }
-                    if to_client.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
+                };
+                tokio::select! {
+                    () = up => {}
+                    () = down => {}
                 }
-                up.abort();
             });
         }
     });
@@ -577,6 +605,26 @@ async fn a_leave_without_an_answer_ends_in_time() {
         assert_eq!(live_notes(&a, own), taken);
         assert_eq!(a.read(teisync::Store::couldnt_sync).unwrap(), vec![]);
     }
+}
+
+/// No connection to the server can be made, so the leave was never sent: the space takes writes again at once, and the
+/// next call brings them along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leave_that_never_went_out_opens_the_space_at_once() {
+    let (_server, a, _b, group, own, n, mode) = a_group_to_leave_through(true).await;
+    mode.store(LEAVE, Ordering::SeqCst);
+    until(&mode, |m| m == GONE).await;
+    let err = a.leave_with(group, own, Duration::from_secs(20)).await.unwrap_err();
+    assert_eq!(err.kind(), teisync::ErrorKind::Retry, "{err}");
+    assert_eq!(a.read(|s| Ok(s.leaving(group))).unwrap(), None);
+    let late = write_note(&a, group).unwrap();
+    assert!(listed(&a, group));
+    mode.store(PASS, Ordering::SeqCst);
+    let out = a.leave_with(group, own, Duration::from_secs(20)).await.unwrap();
+    assert_eq!((out.moved, out.pending, out.refused, out.left), (1, 0, 0, true));
+    let mut both = vec![n, late];
+    both.sort();
+    assert_eq!(live_notes(&a, own), both);
 }
 
 /// The server refuses the leave: the space takes writes again at once.
