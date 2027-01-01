@@ -1468,13 +1468,16 @@ impl<S: SyncStore> Server<S> {
 
     /// The key events after `after` for this session's account, closed by an empty event; a `KeyPoke` follows
     /// when more remain. An account the server doesn't know in the space is refused with `not_found` for 14 days after
-    /// a restore, which may have lost its addition (a member's device posts that back); else, and always for one that
-    /// was removed or left, with `forbidden`.
+    /// a restore, which may have lost its addition (a member's device posts that back); else, and always for one the
+    /// server knows to have lost the space, with `forbidden`.
     pub async fn pull_keys(&self, session: &Session, space: SpaceId, after: Seq) -> Result<Vec<Incoming>, CoreError> {
         let member = self.store.membership(session.tenant, space, session.account).await?;
         // Invited accounts read the key log too: it holds their invitation and the keys wrapped to them.
         if !member.as_ref().is_some_and(|m| matches!(m.state, MemberState::Active | MemberState::Invited)) {
-            if member.is_none() && self.restored_lately().await? {
+            if member.is_none()
+                && self.restored_lately().await?
+                && !self.lost_space(session.tenant, space, session.account).await?
+            {
                 return Err(refused(ErrorKind::NotFound, "not a member of this space since the server was restored"));
             }
             return Err(refused(ErrorKind::Forbidden, "not a member of this space"));
@@ -1490,6 +1493,18 @@ impl<S: SyncStore> Server<S> {
         }
         out.extend(key_run(space, after, events, page.upto, true));
         Ok(out)
+    }
+
+    /// Whether `account`, which has no membership of `space` (its own or through the parent), is known to have lost it:
+    /// it is out of the parent, or the space was deleted or left a parent of the account's (kept eight days at least).
+    async fn lost_space(&self, tenant: TenantId, space: SpaceId, account: AccountId) -> Result<bool, CoreError> {
+        if let Some(parent) = self.store.space(tenant, space).await?.and_then(|s| s.parent)
+            && let Some(m) = self.store.membership(tenant, parent, account).await?
+        {
+            return Ok(!matches!(m.state, MemberState::Active | MemberState::Invited));
+        }
+        // No row of the account says anything of the space, so the account feed lists it only as a departure.
+        Ok(self.store.account_spaces_since(tenant, account, Some(0)).await?.changed.contains(&space))
     }
 
     /// Whether the database was restored within [`RESTORE_GRACE_MS`].

@@ -11,7 +11,7 @@ use teisync_crypto::membership::{Action, Log};
 use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, Seq, SpaceId, SystemClock, TenantId};
 use teisync_schema::Schema;
 use teisync_server_core::{CoreError, KeyPosted, ROLE_ADMIN, ROLE_WRITER, Server};
-use teisync_storage::{MemberState, SyncStore};
+use teisync_storage::{Member, MemberState, NewSpace, ParentUpdate, SpaceMode, SpaceUpdate, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 use teisync_store::Store;
 
@@ -726,6 +726,31 @@ async fn a_key_pull_after_a_restore_tells_an_unknown_account_from_a_removed_one(
     let hello = |device| Outgoing::Hello { device, schema: 0, cursors: vec![], account: None };
     let (sb, _) = server.hello(tenant, bob.account, &hello(DeviceId::new_random())).await.unwrap();
     let (sc, _) = server.hello(tenant, carol.account, &hello(DeviceId::new_random())).await.unwrap();
+    // A family with two bikes: Bob is out of it, Carol is invited. A club that is deleted, and a boat that leaves it.
+    let [family, bike, club, boat, van] = [10, 11, 12, 13, 14].map(SpaceId::new_v7);
+    let member = |who: &Who, state| Member { account: who.account, role: ROLE_WRITER, state };
+    for (id, parent, members) in [
+        (family, None, vec![member(&bob, MemberState::Removed), member(&carol, MemberState::Invited)]),
+        (bike, Some(family), vec![]),
+        (club, None, vec![member(&bob, MemberState::Active)]),
+        (boat, Some(club), vec![]),
+        (van, Some(club), vec![]),
+    ] {
+        let new = NewSpace {
+            id,
+            kind: "notes".into(),
+            mode: SpaceMode::Private,
+            parent,
+            created_ms: 0,
+            members,
+            account: None,
+            capped: false,
+        };
+        server.store().create_space(tenant, new).await.unwrap();
+    }
+    let detach = SpaceUpdate { parent: ParentUpdate::Detach, ..SpaceUpdate::default() };
+    server.store().update_space(tenant, van, detach).await.unwrap();
+    server.store().space_delete(tenant, club, vec![]).await.unwrap();
     // Bob was removed, Carol isn't known in the space; a space the server doesn't have says no more than one it has.
     let answers = async || {
         [
@@ -738,6 +763,12 @@ async fn a_key_pull_after_a_restore_tells_an_unknown_account_from_a_removed_one(
     assert_eq!(answers().await, [out, out, out], "never restored");
     server.store().new_epoch(i64::try_from(100 * DAY).unwrap()).await.unwrap();
     assert_eq!(answers().await, [out, unknown, unknown]);
+    // The server knows who lost a child with its parent, a space that was deleted (its children too), and a child that
+    // left its parent; an invitation to the parent may have been accepted since the backup.
+    for (space, bobs) in [(bike, out), (club, out), (boat, out), (van, out), (SpaceId::new_v7(9), unknown)] {
+        assert_eq!(refused(server.pull_keys(&sb, space, Seq::ZERO).await), bobs, "{space}");
+        assert_eq!(refused(server.pull_keys(&sc, space, Seq::ZERO).await), unknown, "{space}");
+    }
     now.store(114 * DAY, Ordering::Relaxed);
     assert_eq!(answers().await, [out, unknown, unknown], "14 days");
     now.store(114 * DAY + 1, Ordering::Relaxed);
