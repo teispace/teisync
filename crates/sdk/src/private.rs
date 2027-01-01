@@ -1400,6 +1400,11 @@ impl Keys {
                 let mut changed = false;
                 for (seq, e) in seqs.iter().zip(&events) {
                     changed |= self.ring.receive(&mut store, space, Seq(*seq), e)?;
+                    // The device took a restored server's log, and reads it again from the start: the rest comes with
+                    // that. Taken here it would move the cursor past what is to be read.
+                    if self.ring.key_cursor(space) != Some(Seq(*seq)) {
+                        break;
+                    }
                 }
                 changed
             } else {
@@ -1850,6 +1855,71 @@ mod tests {
         let n = keys.ring.log(space).unwrap().epoch();
         assert!(keys.ring.current(space).is_some_and(|k| k.epoch == n), "it holds the key of the commit taken");
         assert_eq!(keys.ring.mls_uploads(), vec![(space, n)]);
+    }
+
+    /// Alice's phone removed Bob, a restore lost that, and her laptop added Dave with Bob still in. The phone posts the
+    /// removal again and then takes the server's log: it reads that log from the start, and isn't past it already
+    /// because of the events it posted after the removal.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_device_that_takes_the_servers_log_by_its_own_post_reads_it_from_the_start() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let account = Arc::new(AccountKeys::generate().unwrap());
+        let (phone, _) = offline_keys_of(account.clone());
+        let mut phone = Arc::into_inner(phone).unwrap();
+        phone.url = format!("http://{}", listener.local_addr().unwrap());
+        registered(&phone).await;
+        let (laptop, _) = offline_keys_of(account);
+        let bob = AccountKeys::generate().unwrap();
+        let space = SpaceId::new_v7(1);
+        let read = |keys: &Keys, log: &[Vec<u8>]| {
+            let at = keys.ring.key_cursor(space).map_or(0, |s| s.0);
+            take(&keys.ring, &mut keys.store.lock().unwrap(), space, &log[usize::try_from(at).unwrap()..]);
+            keys.ring.caught_up(&mut keys.store.lock().unwrap(), space).unwrap();
+        };
+        let mut log = phone.ring.create_events(space, 1).unwrap();
+        read(&phone, &log);
+        let card = teisync_crypto::delivery::AccountCard::new(&bob).unwrap();
+        log.extend(phone.ring.add_events(space, &card, 2).unwrap());
+        read(&phone, &log);
+        read(&laptop, &log);
+        let lost = phone.ring.remove_events(space, bob.identity_public()).unwrap();
+        read(&phone, &[&log[..], &lost].concat());
+        let dave = teisync_crypto::delivery::AccountCard::new(&AccountKeys::generate().unwrap()).unwrap();
+        log.extend(laptop.ring.add_events(space, &dave, 2).unwrap());
+
+        let grant = teisync_foundation::SpaceGrant {
+            space,
+            kind: "notes".into(),
+            mode: teisync_foundation::SpaceMode::Private,
+            status: teisync_foundation::SpaceStatus::Active,
+            role: 1,
+            parent: None,
+        };
+        {
+            let mut store = phone.store.lock().unwrap();
+            store.set_grants(teisync_foundation::AccountId::from_bytes([1; 16]), &[grant]).unwrap();
+            phone.ring.restore(&mut store).unwrap();
+        }
+        read(&phone, &log);
+        assert_eq!(phone.ring.removal_requests(), [(space, bob.identity_public())]);
+        let removal = phone.ring.remove_events(space, bob.identity_public()).unwrap();
+        assert!(removal.len() > 2, "a removal, a rotation and its keys");
+        log.extend(removal.clone());
+        let body = json!({ "seqs": (log.len() - removal.len() + 1..=log.len()).collect::<Vec<_>>() }).to_string();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            request_body(&mut s).await;
+            let head = format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len());
+            s.write_all(&[head.as_bytes(), body.as_bytes()].concat()).await.unwrap();
+        });
+        phone.post(space, removal).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(phone.ring.key_cursor(space), Some(Seq(0)));
+        read(&phone, &log);
+        let newest = phone.ring.log(space).unwrap().epoch();
+        assert_eq!(phone.ring.current(space).map(|k| k.epoch), Some(newest), "it seals again");
     }
 
     /// Which answers to a posted MLS commit mean that the server doesn't have it: after a 408 or a 5xx it may, so the

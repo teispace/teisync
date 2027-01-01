@@ -1199,8 +1199,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       Any admin's device removes again, or gives the role back, on the branch (with a new epoch when the role loses
       a right); then devices take the branch as their log and read it again for its keys. The keys of the epochs the
       device's own branch started after the fork, and of epoch 0 when the logs differ from the first entry, are set
-      aside (kept sealed at rest, never sealed with), so the branch's keys of those numbers count. In an MLS space the
-      device's group is then out of step and joins again.
+      aside (kept sealed at rest, never sealed with), so the branch's keys of those numbers count. In an MLS space, a
+      group that took a commit of a lost epoch is then out of step, and the device joins again.
 
       Two devices of an account can start the same epoch, or the same space, when a restore loses the first start. The
       entries that start one (the first entry, `Rotate`, `Follow`) are therefore signed with a fresh random nonce, so

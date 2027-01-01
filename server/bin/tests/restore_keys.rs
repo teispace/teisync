@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{TENANT, token};
-use teisync::keys::{AccountKeys, ROLE_WRITER, Secret};
+use teisync::keys::{AccountKeys, GroupKeysPolicy, ROLE_WRITER, Secret};
 use teisync::{Client, Config, ErrorKind, RecordId, Schema, SpaceId, SyncStatus, Value, WsTransport};
 use teisync_foundation::TenantId;
 
@@ -362,4 +362,110 @@ async fn an_epoch_started_again_after_a_restore_reads_everywhere() {
         drop(all);
         drop(server);
     }
+}
+
+/// Whether the device with the store at `path` is in an MLS group (it keeps the group's state).
+fn in_group(path: &std::path::Path) -> bool {
+    let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    db.query_row("SELECT count(*) FROM _ts_key_mls WHERE kind = 1", [], |r| r.get::<_, i64>(0)).unwrap() > 0
+}
+
+/// In a space with an MLS group, Alice's phone removes Bob, and a restore loses that. Her laptop starts an epoch before
+/// the phone is back (it removes Dave). The phone removes Bob again on the server's log; what anyone writes from then on
+/// arrives on every device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_made_again_after_a_restore_keeps_an_mls_space_writing() {
+    let sqlite = common::Options { sqlite: true, ..common::Options::default() };
+    let mut server = common::start_with(SCHEMA, &sqlite).await;
+    let dir = server.dir.clone();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let tenant: TenantId = TENANT.parse().unwrap();
+    let subs = ["alice", "bob", "carol", "dave"].map(common::subject);
+    let ids = [0, 1, 2, 3].map(|i| teisync_auth::account_id(tenant, "https://auth.test", &subs[i]));
+    let roots = [(); 4].map(|()| *AccountKeys::generate().unwrap().root().expose());
+    let open = |i: usize, name: &str, addr: &str| {
+        let c = Client::open(
+            Config::new(schema.clone())
+                .path(dir.join(name))
+                .token(token(&subs[i]))
+                .account(Arc::new(AccountKeys::from_root(Secret::from_bytes(roots[i]))))
+                // The group starts once all four accounts are in.
+                .group_keys(GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(3))
+                .server(format!("http://{addr}")),
+            WsTransport::new(format!("ws://{addr}/v1/sync")),
+        )
+        .unwrap();
+        c.start();
+        c
+    };
+    let write = |c: &Client, space: SpaceId, text: &str| {
+        c.write(space, |w| w.create("note", [("body", text.into())])).unwrap().0
+    };
+    // The space's log moves on by itself meanwhile (devices join its group): tried again then.
+    let remove = async |c: &Client, space: SpaceId, who: usize| {
+        for _ in 0..100 {
+            match c.remove_account(space, ids[who]).await {
+                Ok(_) => return,
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        panic!("account {who} isn't removed");
+    };
+
+    let names = ["phone.db", "bob.db", "carol.db", "dave.db", "laptop.db"];
+    let all = [0, 1, 2, 3, 0].into_iter().zip(names).map(|(i, name)| open(i, name, &server.addr)).collect::<Vec<_>>();
+    for d in &all {
+        live(d).await;
+    }
+    let space = all[0].create_private_space("notes").await.unwrap();
+    eventually("alice holds the key", || all[0].has_key(space).unwrap()).await;
+    for who in &ids[1..] {
+        let mut added = false;
+        for _ in 0..200 {
+            added = all[0].add_account(space, *who, ROLE_WRITER).await.is_ok();
+            if added {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(added);
+    }
+    let first = write(&all[0], space, "before");
+    eventually("all read it", || all.iter().all(|d| body(d, space, first).is_some())).await;
+    eventually("all are in the group", || names.iter().all(|n| in_group(&dir.join(n)))).await;
+    assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+    drop(all);
+    let backup = dir.join("backup.db");
+    common::copy_db(&dir.join("data.db"), &backup);
+    server.restart(&sqlite).await;
+
+    let phone = open(0, "phone.db", &server.addr);
+    live(&phone).await;
+    remove(&phone, space, 1).await;
+    let lost = write(&phone, space, "under the lost epoch");
+    eventually("it is stored", || phone.read(|s| s.pending(space, 10)).unwrap().is_empty()).await;
+    assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+    drop(phone);
+    common::restore_db(&dir, &backup);
+    server.restart(&sqlite).await;
+
+    let (laptop, carol) = (open(0, "laptop.db", &server.addr), open(2, "carol.db", &server.addr));
+    live(&laptop).await;
+    live(&carol).await;
+    remove(&laptop, space, 3).await;
+    let between = write(&laptop, space, "under the epoch started again");
+    eventually("carol reads it", || body(&carol, space, between).is_some()).await;
+
+    let phone = open(0, "phone.db", &server.addr);
+    live(&phone).await;
+    eventually("the phone's lost note goes up again", || body(&carol, space, lost).is_some()).await;
+    let devices = [("phone", phone), ("laptop", laptop), ("carol", carol)];
+    for (writer, d) in &devices {
+        let later = write(d, space, "later");
+        for (reader, r) in &devices {
+            eventually(&format!("{reader} reads what {writer} writes later"), || body(r, space, later).is_some()).await;
+        }
+    }
+    drop(devices);
+    drop(server);
 }

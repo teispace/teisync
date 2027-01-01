@@ -1684,6 +1684,12 @@ impl StoreKeyring {
         self.read(|s| !s.resync.is_empty() || !s.recert.is_empty() || !s.wraps_due.is_empty()).unwrap_or(false)
     }
 
+    /// Whether `space`'s log isn't in step yet with a restored server's ([`Self::restore`]).
+    #[cfg(feature = "mls")]
+    pub(crate) fn resyncs(&self, space: SpaceId) -> bool {
+        self.read(|s| s.resync.contains_key(&space)).unwrap_or(false)
+    }
+
     /// The private spaces reading their key log again after a restore.
     pub fn resyncing(&self) -> Vec<SpaceId> {
         self.read(|s| s.resync.iter().filter(|(_, r)| r.phase == Phase::Reading).map(|(sp, _)| *sp).collect())
@@ -1807,7 +1813,7 @@ impl StoreKeyring {
             .chain((from == 0).then_some(0))
             .collect();
         #[cfg(feature = "mls")]
-        self.mls_leave_lineage(store, space, &lineage)?;
+        self.mls_leave_lineage(store, space, &lineage, fork, &branch)?;
         let aside: Vec<u32> = self
             .read(|s| {
                 s.epochs
@@ -1835,6 +1841,14 @@ impl StoreKeyring {
         let mut kept = self.read(|s| s.set_aside.clone()).unwrap_or_default();
         kept.extend(sealed.into_iter().map(|(e, b)| (space, [&e.to_be_bytes()[..], &b].concat())));
         store.set_keyring_secret(SET_ASIDE, &parked_bytes(&kept))?;
+        // Here too, before what can still fail: tried again, it finds them set aside.
+        self.write(|s| {
+            for e in &aside {
+                s.epochs.remove(&(space, *e));
+            }
+            s.set_aside = kept;
+            s.received = received;
+        });
         store.keyring_rewind(space, Seq::ZERO, Some(fork))?;
         for e in &branch.entries()[from..] {
             let bytes = KeyPayload::Member(e.clone()).to_bytes().map_err(|_| corrupt_log())?;
@@ -1844,11 +1858,6 @@ impl StoreKeyring {
             )?;
         }
         self.write(|s| {
-            for e in &aside {
-                s.epochs.remove(&(space, *e));
-            }
-            s.set_aside = kept;
-            s.received = received;
             s.logs.insert(space, branch);
             s.cursors.insert(space, Seq::ZERO);
             s.resync.insert(space, Resync::reading());
@@ -2033,15 +2042,18 @@ impl StoreKeyring {
         self.fork_over(space).into_iter().filter_map(|(who, role)| role.is_none().then_some(who)).collect()
     }
 
+    /// The spaces whose restored server's log forks from this device's.
+    fn forked(&self) -> Vec<SpaceId> {
+        self.read(|s| s.resync.iter().filter(|(_, r)| r.phase == Phase::Forked).map(|(sp, _)| *sp).collect())
+            .unwrap_or_default()
+    }
+
     /// The accounts a forked space's server branch gives another role than this device's log does (a role change the
     /// restore lost, such as a demotion), with the role to give back: an admin's device posts
     /// [`Self::set_role_events`] for each.
     pub fn fork_demotions(&self) -> Vec<(SpaceId, SignPublic, u16)> {
-        let forked: Vec<SpaceId> = self
-            .read(|s| s.resync.iter().filter(|(_, r)| r.phase == Phase::Forked).map(|(sp, _)| *sp).collect())
-            .unwrap_or_default();
         let mut out = Vec::new();
-        for space in forked {
+        for space in self.forked() {
             if self.admin_log(space).is_err() {
                 continue;
             }
@@ -3038,6 +3050,10 @@ impl Keyring for StoreKeyring {
                 s.kinds.insert(g.space, g.kind.clone());
             }
         });
+        // A restored server's branch that was safe to take, when a write failed halfway: taken now, and read.
+        for space in self.forked() {
+            self.adopt_if_safe(store, space)?;
+        }
         let opened = self.read(|s| s.starts.clone()).unwrap_or_default();
         for g in grants.iter().filter(|g| g.mode != SpaceMode::Private && opened.contains(&g.space)) {
             let space = g.space;
