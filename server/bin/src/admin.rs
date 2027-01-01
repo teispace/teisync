@@ -461,7 +461,8 @@ async fn put_window<S: SyncStore, A: Authenticator, B: Bus>(
 #[derive(Debug, utoipa::ToSchema)]
 #[allow(dead_code)] // a description: the handler writes it with `json!`
 struct WindowPublished {
-    /// The window's new version.
+    /// The window's new version: the time in Unix milliseconds, or one more than before if that is higher. It needs 64
+    /// bits.
     version: u64,
 }
 

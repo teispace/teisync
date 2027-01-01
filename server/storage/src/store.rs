@@ -673,6 +673,16 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// Publishes a window: the list of records stream `stream` shows under `key` (an account, a post, or `""` for
     /// everyone). Returns its new version.
+    ///
+    /// A device keeps the window with the higher version when it is sent another of the stream, so versions are
+    /// ordered across the windows a reader may be sent one after the other (design §6.4), not only within one:
+    ///
+    /// - A publish gives the highest of `now_ms`, one more than the window has, and one more than everyone's window of
+    ///   the stream has. So a window that is behind (two nodes' clocks differ, or an older server counted from 1) is
+    ///   ahead again with its first publish after the clock has passed the other's version.
+    /// - [`Self::space_delete`] and [`Self::account_erase`] raise the windows that readers of a deleted one are sent
+    ///   next (everyone's, and the accounts' when it had a key of the app's) above it.
+    /// - [`Self::new_epoch`] raises every window to at least the time of the restore.
     fn window_put(
         &self,
         tenant: TenantId,

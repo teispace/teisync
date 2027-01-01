@@ -81,6 +81,38 @@ and refusals from before the upgrade, still come back as the code. So do refusal
 handler or access policy when the schema has `server_encrypt` fields: the wording may quote such a value, so it isn't
 stored. Messages are at most 1,024 bytes; a longer one is cut in the first answer too.
 
+### Window versions are now times, about 1.8 trillion (#469)
+
+Every publish of a window now gives it the time in Unix milliseconds as its version (or one more than before, when that
+is higher) instead of counting from 1. So `listVersion` on devices and the `version` in the answer to
+`PUT /v1/admin/windows/{stream}` jump from small numbers to about 1,800,000,000,000, and no longer go up by one. **They
+need 64 bits:** the SDKs, the C ABI, Swift, Kotlin and the API's description already have them, and a JSON number holds
+them exactly in JavaScript. Check only your own code: a backend that keeps the answer's `version` in a 32-bit column or
+integer must widen it before the upgrade. Use the number only to tell which of two is newer.
+
+Devices need no update. One that kept an old list (everyone's feed after its account got its own, an account's feed
+after its space was deleted) takes the right one the next time it asks: on pull to refresh or when it connects.
+
+**The migration** (`0054_window_versions` on Postgres and SQLite, `0050_window_versions` on MySQL) moves every
+published window to the time of its last publish, never down. It changes existing data, unlike the additive ones: one
+update of the whole `windows` table, a number in each row. The table has a row for each published stream and key, so
+usually this is short; with a row for each of millions of accounts, run it in a quiet hour. Reads go on meanwhile.
+A publish of a window waits until the migration has committed (on SQLite every write does).
+
+**Old and new nodes side by side** work. An old node still counts as before, so a device may ignore a window that an old
+node publishes for the first time, or go on showing one whose space an old node deleted. Either ends with the next
+publish by a new node of the window the device should show.
+
+**Rolling back** by swapping the binary works, without restoring a backup: the older server adds one to the high
+versions, so devices keep taking them. What is said of an old node above applies while it runs.
+
+**Deleting a space** whose windows have keys of the app's (a post's comments, say) now also updates every account's
+window of the same stream, in the same transaction: with 100,000 of them, about 2 seconds in a debug build on SQLite.
+Streams that have only one of the two kinds aren't affected.
+
+**Window providers:** a device that showed a published window of a stream ignores the provider's answers for that
+subscription once the window is gone with its space. Before, it took them when the window had been published only once.
+
 ### Sign-out and local spaces on Swift and Kotlin (#213)
 
 Additive, nothing to change. Apps on the bindings can now do the whole sign-out of design §8b, not just the wipe:
