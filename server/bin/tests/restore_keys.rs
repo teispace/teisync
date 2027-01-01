@@ -172,7 +172,7 @@ async fn a_restored_private_space_gets_its_key_log_back() {
 }
 
 /// Bob was taken out of a family, and so out of its bike. The server gets a new epoch and lost nothing. What Bob writes
-/// in either space from then on goes to "Couldn't sync", as before a restore; let back in, he reads and writes both.
+/// in either space from then on goes to "Couldn't sync" with the next connection; let back in, Bob reads and writes both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_in_a_space_the_account_left_before_a_restore_is_listed() {
     let sqlite = common::Options { sqlite: true, ..common::Options::default() };
@@ -231,12 +231,15 @@ async fn a_write_in_a_space_the_account_left_before_a_restore_is_listed() {
     let (a, b) = (open(0, &server.addr), open(1, &server.addr));
     live(&a).await;
     live(&b).await;
-    for (space, n) in [(bike, 1), (family, 2)] {
-        let note = write(&b, space, "too late");
-        eventually("it is listed", || b.read(|s| Ok(s.couldnt_sync()?.len())).unwrap() == n).await;
+    let late = [bike, family].map(|space| (space, write(&b, space, "too late")));
+    drop(b);
+    let b = open(1, &server.addr);
+    live(&b).await;
+    eventually("both are listed", || b.read(|s| Ok(s.couldnt_sync()?.len())).unwrap() == 2).await;
+    for (space, note) in late {
         assert_eq!(body(&b, space, note), None, "and undone");
-        assert!(b.unsynced().unwrap().is_empty());
     }
+    assert!(b.unsynced().unwrap().is_empty());
 
     add(&a, family).await;
     eventually("bob reads the bike again", || body(&b, bike, old).is_some()).await;

@@ -235,6 +235,10 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     // The furthest this device knew of the server's log as it first pushed an outbox change to this server (`sent` 1):
     // if the server took it, it is past there. NULL: not known.
     ("_ts_outbox", "known", "INTEGER"),
+    // The empty copy of a change listed in "Couldn't sync" (design §8b): how often it went up, and 1 more when the
+    // change itself never did. While it is at most 1, a server that has the change already has the change itself; past
+    // that it may be the copy. NULL: any other change.
+    ("_ts_outbox", "turn", "INTEGER"),
 ];
 
 /// Indexes on [`ENGINE_COLUMNS`], made once those are there.

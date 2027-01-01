@@ -2,7 +2,7 @@
 //! no longer has them, so this device drops what it holds of each and forgets how far it read its log; if the account
 //! is back in the space later, it reads the space from the start.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use teisync_foundation::{ChangeId, ErrorKind, SpaceId};
 use teisync_merge::ChangeSet;
 use teisync_schema::Schema;
@@ -84,7 +84,8 @@ impl Store {
 ///
 /// - each change still pending goes to "Couldn't sync" (`forbidden`), and an empty change keeps its turn in the
 ///   outbox, so the server's device sequence for the space has no gap if the account comes back (the server refuses
-///   it for good meanwhile, which takes the turn);
+///   it for good meanwhile, which takes the turn). The change stays listed when the server takes the empty one: only
+///   a server that has the change itself takes it off ([`synced_after_all`]);
 /// - its records, kv entries, series, merge state (`local = true` fields included), the changes marked applied,
 ///   quarantined changes, window and rule bookkeeping, a snapshot in progress and franking go;
 /// - its log position goes back to 0, so a later grant reads it from the start (the device sequence stays).
@@ -113,7 +114,10 @@ pub(crate) fn drop_left(
             "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, s, ErrorKind::Forbidden.code(), LEFT_MESSAGE, body],
         )?;
-        tx.exec("UPDATE _ts_outbox SET body = ?2 WHERE change_id = ?1", params![id, enc(&emptied(&cs))?])?;
+        tx.exec(
+            "UPDATE _ts_outbox SET body = ?2, turn = CASE WHEN sent IS NULL THEN 1 ELSE 0 END WHERE change_id = ?1",
+            params![id, enc(&emptied(&cs))?],
+        )?;
         refused = refused.saturating_add(1);
     }
     let mut tags = drop_visible(tx, schema, space)?;
@@ -174,16 +178,37 @@ pub(crate) fn pending_in(tx: &Connection, space: SpaceId) -> Result<bool, StoreE
     Ok(false)
 }
 
-/// The server took `change` after all: it was on its way when its space was dropped (the answer was lost), and the
-/// kept turn's push came back as accepted. It isn't one that couldn't sync, so it comes off that list and off its
-/// space's count.
-pub(crate) fn synced_after_all(conn: &Connection, change: ChangeId, space: SpaceId) -> Result<(), StoreError> {
-    let gone = conn.exec(
-        "DELETE FROM _ts_couldnt_sync WHERE change_id = ?1 AND code = ?2 AND message = ?3",
-        params![change.as_bytes(), ErrorKind::Forbidden.code(), LEFT_MESSAGE],
-    )?;
-    if gone > 0 {
+/// Whether the server, which answered that it had `change` already, has the change itself and not the empty copy that
+/// keeps its turn: an earlier push of the copy may have got there with its answer lost.
+pub(crate) fn had_itself(conn: &Connection, change: ChangeId) -> Result<bool, StoreError> {
+    let turn: Option<i64> = conn
+        .row("SELECT turn FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0))
+        .optional()?
+        .flatten();
+    Ok(turn.is_some_and(|t| t <= 1))
+}
+
+/// The server has `change` after all: it was on its way when its space was dropped (the answer was lost), and the server
+/// said it had it already, or the log brought it. It isn't one that couldn't sync, so it comes off that list and off
+/// its space's count, and is kept whole to go again after a server restore, as any change the server took.
+pub(crate) fn synced_after_all(
+    conn: &Connection,
+    change: ChangeId,
+    space: SpaceId,
+    now_ms: u64,
+) -> Result<(), StoreError> {
+    let body: Option<Vec<u8>> = conn
+        .row(
+            "DELETE FROM _ts_couldnt_sync WHERE change_id = ?1 AND code = ?2 AND message = ?3 RETURNING body",
+            params![change.as_bytes(), ErrorKind::Forbidden.code(), LEFT_MESSAGE],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(body) = body {
         conn.exec("UPDATE _ts_left SET couldnt_sync = max(couldnt_sync - 1, 0) WHERE space = ?1", [space.as_bytes()])?;
+        crate::restore::keep_acked(conn, space, &dec(&body)?, now_ms)?;
+        // Kept as its empty copy until now, if the server took that turn before.
+        conn.exec("UPDATE _ts_acked SET body = ?2 WHERE change_id = ?1", params![change.as_bytes(), body])?;
     }
     Ok(())
 }

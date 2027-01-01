@@ -2964,10 +2964,13 @@ export class TeisyncEvents {
   - each change still pending goes to "Couldn't sync" (`forbidden`, "this account no longer has access to the
     space"), and an empty change keeps its turn in the outbox, as `discard_pending` does. The server refuses that
     one for good, which takes the turn, so the device sequence for the space has no gap if the account comes back.
-    A turn it answers as taken was a change on its way whose answer was lost: it synced, and leaves "Couldn't sync".
-    What is written later in a private space no list has goes the same way, when the space's log says the account is
-    out or the space waits for it to be let back in after a restore (§6.5): nothing seals it, so no server would
-    refuse it. The empty changes wait there too, and go if the account is back;
+    If the account is back first, the server takes the empty one, and the change stays listed: nothing else has it. It
+    leaves "Couldn't sync" when the server turns out to have the change itself, as it was on its way and its answer was
+    lost: the server has it already when the empty one first goes up, or the log read again brings it with its ops.
+    What is written later in a private space no list has waits, and goes up if the account is let back in meanwhile;
+    the next handshake's list without the space sends it the same way, when the space's log says the account is out or
+    the space waits for it to be let back in after a restore (§6.5): nothing seals it, so no server would refuse it.
+    The empty changes wait there too, and go if the account is back;
   - its records, kv entries, series, merge state (`local = true` fields too), applied change ids, quarantined
     changes, window and rule bookkeeping, a snapshot in progress and franking go, and live views hear of each. On an
     open connection the device asks for its subscriptions again, since the server counts what they held as still
