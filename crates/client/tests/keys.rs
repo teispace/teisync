@@ -206,3 +206,62 @@ fn lost_addition(feed: bool) {
     assert_eq!(ring.settling_spaces(), Vec::<SpaceId>::new());
     assert_eq!(ring.resyncing(), vec![space]);
 }
+
+/// The addition comes back to a server whose key log is shorter than the old one's was: the device reads it to its end
+/// and settles there. It doesn't ask for the events up to the old server's head.
+#[test]
+fn a_kept_space_settles_at_the_restored_servers_head() {
+    let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+    let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+    let ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap());
+    let mut engine = SyncEngine::new(1).with_keyring(ring.clone());
+    let space = SpaceId::new_v7(1);
+    let events = ring.create_events(space, 1).unwrap();
+    for (i, e) in events.iter().enumerate() {
+        ring.receive(&mut store, space, Seq(i as u64 + 1), e).unwrap();
+    }
+    let grant = SpaceGrant {
+        space,
+        kind: "notes".into(),
+        mode: SpaceMode::Private,
+        status: SpaceStatus::Active,
+        role: 1,
+        parent: None,
+    };
+    let mut now = 0;
+    // The old server's key log has 9 events; the restored one doesn't know the account (the second time it lists it).
+    for (epoch, spaces) in [(1, vec![grant]), (2, vec![]), (2, vec![])] {
+        engine.handle(&mut store, now, Event::Disconnected).unwrap();
+        engine.handle(&mut store, now, Event::Start).unwrap();
+        now += 100_000;
+        engine.handle(&mut store, now, Event::Tick).unwrap();
+        engine.handle(&mut store, now, Event::Connected).unwrap();
+        let feed =
+            WelcomeFeed { cursor: vec![1], heads: vec![(Seq::ZERO, Seq(9)); spaces.len()], ..Default::default() };
+        let welcome = Incoming::Welcome {
+            server_ms: now,
+            account: AccountId::from_bytes([1; 16]),
+            spaces,
+            feed: Some(Box::new(feed)),
+            backend_epoch: [epoch; 16],
+        };
+        engine.handle(&mut store, now, Event::Received(welcome)).unwrap();
+        if epoch == 2 {
+            let about = Some(About::PullKeys(space));
+            let refused = Incoming::Error { kind: ErrorKind::NotFound, message: "no".into(), about, retry_after_ms: 0 };
+            engine.handle(&mut store, now, Event::Received(refused)).unwrap();
+        }
+    }
+    assert_eq!(ring.settling_spaces(), vec![space]);
+    // A member's device posted the addition back: its log has 4 events now.
+    let mut got = |m| sent(&engine.handle(&mut store, now, Event::Received(m)).unwrap());
+    let pull = Outgoing::PullKeys { space, after: Seq::ZERO };
+    assert_eq!(got(Incoming::KeyPoke { space, seq: Seq(4) }), vec![pull]);
+    for (i, e) in events.iter().enumerate() {
+        let (seq, prev) = (Seq(i as u64 + 1), Seq(i as u64));
+        assert_eq!(got(Incoming::KeyEvent { space, seq, prev, payload: e.clone() }), NONE);
+    }
+    let asked = got(Incoming::KeyEvent { space, seq: Seq(4), prev: Seq(4), payload: vec![] });
+    assert!(!asked.iter().any(|m| matches!(m, Outgoing::PullKeys { .. })), "{asked:?}");
+    assert_eq!(ring.settling_spaces(), vec![]);
+}

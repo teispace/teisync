@@ -87,7 +87,9 @@ impl Store {
             // again once the log read again brings it. What was kept for them stays: this device applied it, as it
             // keeps what it applied to the records it holds.
             crate::recent::doubt_owed(&tx)?;
-            for t in ["_ts_boot", "_ts_boot_seen"] {
+            // The heads the old server listed too: a log may end earlier now, and a space the new list leaves out keeps
+            // its head, past which nothing would come.
+            for t in ["_ts_boot", "_ts_boot_seen", "_ts_head"] {
                 tx.exec(&format!("DELETE FROM {t}"), [])?;
             }
             // Changes held for a key or certificate are the old log's, at its seqs: opened later, one would move the

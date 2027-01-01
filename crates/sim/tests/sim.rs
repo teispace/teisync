@@ -151,10 +151,12 @@ fn seeds_converge_without_losing_writes() {
 /// - 369, 765, 2504422: restores that lost the second account's addition to the private space, whose device came back
 ///   before the first account's posted it again;
 /// - 2500745: the same, but the first device had posted the addition before its first handshake (skipped: it can't tell
-///   the server was restored).
+///   the server was restored);
+/// - 2607067: the same, with a key log shorter than the old one once the addition was back: the second account's device
+///   asked for the rest over and over.
 #[test]
 fn restore_seeds_of_423() {
-    let seeds = [939, 1_402_301, 370, 1_402_096, 229, 1_400_510, 369, 765, 2_500_745, 2_504_422];
+    let seeds = [939, 1_402_301, 370, 1_402_096, 229, 1_400_510, 369, 765, 2_500_745, 2_504_422, 2_607_067];
     let failures: Vec<String> = std::thread::scope(|s| {
         let runs: Vec<_> = seeds.iter().map(|&seed| s.spawn(move || teisync_sim::run_seed(seed))).collect();
         runs.into_iter().filter_map(|r| r.join().unwrap().err()).map(|f| f.to_string()).collect()
