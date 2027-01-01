@@ -903,22 +903,22 @@ impl SyncStore for SqliteStore {
         s: SpaceId,
         coll: CollectionId,
         after: Option<RecordId>,
-        limit: u32,
+        limit: Limit,
     ) -> Result<SnapshotPage, StoreError> {
         call(&self.reader, move |conn| {
             let tx = conn.transaction().db()?;
             let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
             let after: &[u8] = after.as_ref().map_or(&[], |r| r.as_bytes());
-            let limit = limit.max(1);
+            let rows = limit.rows.max(1);
             let mut stmt = tx
                 .prepare_cached(
                     "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
                      WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec > ?4 ORDER BY rec LIMIT ?5",
                 )
                 .db()?;
-            let p = params![t.as_bytes(), s.as_bytes(), coll.0, after, i64::from(limit) + 1];
-            let (records, cut) = fitting(&mut stmt, p, PAGE_BYTES, |r| row::record_at(r, 0), |r| r.body.len())?;
-            Ok(row::snapshot(info.seq, records, limit, cut))
+            let p = params![t.as_bytes(), s.as_bytes(), coll.0, after, i64::from(rows) + 1];
+            let (records, cut) = fitting(&mut stmt, p, limit.bytes, |r| row::record_at(r, 0), |r| r.body.len())?;
+            Ok(row::snapshot(info.seq, records, rows, cut))
         })
         .await
     }
@@ -3427,7 +3427,7 @@ impl SyncStore for SqliteStore {
         s: SpaceId,
         a: AccountId,
         after: Seq,
-        limit: u32,
+        limit: Limit,
     ) -> Result<KeyPage, StoreError> {
         call(&self.reader, move |conn| {
             let (tb, sb) = (t.as_bytes(), s.as_bytes());
@@ -3449,12 +3449,12 @@ impl SyncStore for SqliteStore {
                          ORDER BY seq LIMIT ?6",
                     )
                     .db()?,
-                params![tb, sb, after.0 as i64, head, a.as_bytes(), i64::from(limit) + 1],
-                PAGE_BYTES,
+                params![tb, sb, after.0 as i64, head, a.as_bytes(), i64::from(limit.rows) + 1],
+                limit.bytes,
                 |r| row::key_event(r),
                 |e| e.payload.len(),
             )?;
-            Ok(row::key_page(events, limit, cut, Seq((head as u64).max(after.0))))
+            Ok(row::key_page(events, limit.rows, cut, Seq((head as u64).max(after.0))))
         })
         .await
     }

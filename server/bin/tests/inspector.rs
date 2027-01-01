@@ -38,11 +38,16 @@ async fn hello(addr: &str, user: &str, device: DeviceId, schema: u32) -> Incomin
     let frame =
         encode_frame(&codec.encode(Outgoing::Hello { device, schema, cursors: vec![], account: None }).unwrap());
     tx.send(Message::Binary(frame.into())).await.unwrap();
+    let mut welcome = None;
     loop {
         let msg = tokio::time::timeout(Duration::from_secs(5), rx.next()).await.unwrap().unwrap().unwrap();
         let Message::Binary(b) = msg else { continue };
-        if let Ok(Some(incoming)) = codec.decode(decode_frame(&b).unwrap()) {
-            return incoming;
+        match codec.decode(decode_frame(&b).unwrap()) {
+            // The space's changes follow a welcome.
+            Ok(Some(w @ Incoming::Welcome { .. })) => welcome = Some(w),
+            Ok(Some(Incoming::Changes { .. })) if welcome.is_some() => return welcome.unwrap(),
+            Ok(Some(incoming)) => return incoming,
+            _ => {}
         }
     }
 }
