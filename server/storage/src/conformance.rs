@@ -142,6 +142,7 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     scheduled_notify_fires_once(&*store).await;
     scheduled_notify_hears_its_channel(&*store).await;
     scheduled_notify_cap_holds_under_races(store.clone()).await;
+    leases_keep_to_their_limit(&*store).await;
     lock_conflicts_are_run_again(store.clone()).await;
     notify_stats_count_the_backlog(&*store).await;
     windows_publish_and_read(&*store).await;
@@ -1896,6 +1897,42 @@ pub async fn notify_stats_count_the_backlog<S: SyncStore>(store: &S) {
     assert!(store.notify_finish(job, TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap());
     assert!(store.scheduled_cancel(t, a, "stats").await.unwrap());
     assert_eq!(store.notify_stats().await.unwrap(), before);
+}
+
+/// A lease with a limit takes no more than it, whatever plan the database picks: files to delete, notifications and
+/// scheduled notifications.
+pub async fn leases_keep_to_their_limit<S: SyncStore>(store: &S) {
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let space = new_space(SpaceMode::Readable, vec![]);
+    let s = space.id;
+    store.create_space(t, space).await.unwrap();
+    let now = NOW_MS + 30_000_000;
+    let mut jobs = Vec::new();
+    for i in 0..4u8 {
+        store.blob_gc_schedule(t, *AccountId::new_random().as_bytes(), now).await.unwrap();
+        jobs.push(store.notify_enqueue(t, vec![i], now).await.unwrap());
+        let timer = ScheduledNotify {
+            tenant: t,
+            account: a,
+            name: format!("limit {i}"),
+            space: s,
+            due_ms: now,
+            silence_ms: 0,
+            generation: 0,
+            created_ms: now,
+            payload: vec![i],
+            channel: None,
+            heard_ms: 0,
+        };
+        assert!(store.scheduled_put(&timer, 10).await.unwrap());
+    }
+    let files = store.blob_gc_lease(now, 60_000, 1).await.unwrap().len();
+    let notifications = store.notify_lease(now, 60_000, 1).await.unwrap().len();
+    let timers = store.scheduled_lease(now, 60_000, 1).await.unwrap().len();
+    assert_eq!((files, notifications, timers), (1, 1, 1), "files, notifications, timers");
+    for id in jobs {
+        store.notify_finish(id, TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap();
+    }
 }
 
 /// Scheduled notifications: armed per account under a cap, re-armed and extended with a new generation, leased
