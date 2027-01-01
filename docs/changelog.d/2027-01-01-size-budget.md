@@ -1,0 +1,2 @@
+change: §1: the Android and iOS client libraries' budget is 5 MB compressed (was 4.5 MB); the other platforms stay under 4 MB. `size_android_arm64` and `size_ios_arm64` in `crates/bench/budgets.toml` follow, with their baselines moved to main's measurements of 2027-01-01 (4.41 MB and 4.23 MB, run 53130431943)
+why: Owner's decision of 2027-01-01: fixes for restores, moved records and private spaces took the Android library from 4.18 MB on 2026-12-24 to 4.50 MB with #474, and more of them are coming
