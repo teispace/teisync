@@ -1058,6 +1058,11 @@ pub struct Limit {
 }
 
 impl Limit {
+    /// `rows` and [`PAGE_BYTES`](crate::PAGE_BYTES): a page of a read that names no byte limit of its own.
+    pub const fn page(rows: u32) -> Self {
+        Self { rows, bytes: crate::PAGE_BYTES }
+    }
+
     /// A row limit with no byte limit.
     pub const fn rows(rows: u32) -> Self {
         Self { rows, bytes: u32::MAX }
@@ -1232,7 +1237,8 @@ pub struct AccountDevice {
 pub struct StoredWindow {
     /// The space the records are in.
     pub space: SpaceId,
-    /// Raised by every publish.
+    /// Which of two windows of a stream is the newer: the time of the publish in Unix milliseconds, or more (see
+    /// [`crate::SyncStore::window_put`]). Every publish raises it.
     pub version: u64,
     /// The records, in order.
     pub ids: Vec<RecordKey>,

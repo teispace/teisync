@@ -184,6 +184,8 @@ jobs:
         if: failure()
         run: |
           $COMPOSE ps -a || true
+          # Now and then Caddy can't start because the runner's port 443 is taken: this says by what.
+          sudo ss -Hantup '( sport = :80 or sport = :443 )' || true
           for s in caddy teisync postgres valkey; do
             echo "::group::$s"
             $COMPOSE logs --tail 200 "$s" || true

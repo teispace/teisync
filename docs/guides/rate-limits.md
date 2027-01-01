@@ -10,6 +10,9 @@ on by default with safe values; most deployments only raise them for large tenan
 - **What a client sees:** `429` with `Retry-After` and `retry_after_ms` over HTTP, or an error with `retry_after_ms`
   over sync. The sync engine closes and waits at least that long; file transfers retry; the SDKs hand the wait to the
   app (`Error::retry_after`, `TeisyncError.retryAfterMs`, `TeisyncException.retryAfterMs`).
+- **Large reads at once:** what a node holds in memory for reads is limited too, per account and in all. A read past it
+  waits a few seconds, then gets the same answer as a rate limit (or `503` when it is the node that is full). See
+  [Memory for reads](../operations.md#memory-for-reads).
 - **Per tenant:** `[[limits.tenant]]` raises a tenant's rates. Per space and per account, the app's backend sets plan
   limits (`PUT /v1/admin/spaces/{space}/limits`, `PUT /v1/admin/accounts/{account}/limits`).
 - **Across nodes:** with a Valkey bus the rates hold for the whole cluster, checked in one script call per request.

@@ -142,9 +142,11 @@ pub async fn run_all<S: SyncStore>(store: Arc<S>) {
     scheduled_notify_fires_once(&*store).await;
     scheduled_notify_hears_its_channel(&*store).await;
     scheduled_notify_cap_holds_under_races(store.clone()).await;
+    leases_keep_to_their_limit(&*store).await;
     lock_conflicts_are_run_again(store.clone()).await;
     notify_stats_count_the_backlog(&*store).await;
     windows_publish_and_read(&*store).await;
+    window_versions_order_a_readers_windows(&*store).await;
     account_cards(&*store).await;
     recovery_envelopes(&*store).await;
     recovery_capped_family(&*store).await;
@@ -728,11 +730,19 @@ pub async fn pages_of_large_rows<S: SyncStore>(store: &S, relay: Option<&Relay>)
     let full = PAGE_BYTES as usize / ROW;
     let sizes = |r: &[RecordRow]| r.iter().map(|r| r.body.len()).sum::<usize>();
     let named = |r: &[RecordRow]| r.iter().map(|r| r.key.rec).collect::<Vec<_>>();
-    let p = reads(relay, store.snapshot_page(t, s, coll, None, 500), |p| sizes(&p.records)).await;
+    let p = reads(relay, store.snapshot_page(t, s, coll, None, Limit::page(500)), |p| sizes(&p.records)).await;
     assert_eq!((named(&p.records), p.as_of, p.next), (recs[..full].to_vec(), Seq(ROWS + 1), Some(recs[full - 1])));
     assert!(p.records.iter().enumerate().all(|(n, r)| r.body == noise(n as u64, ROW)));
-    let p = reads(relay, store.snapshot_page(t, s, coll, p.next, 500), |p| sizes(&p.records)).await;
+    let p = reads(relay, store.snapshot_page(t, s, coll, p.next, Limit::page(500)), |p| sizes(&p.records)).await;
     assert_eq!((named(&p.records), p.next), (recs[full..].to_vec(), None));
+    // And no more than asked for, where a byte limit is.
+    for (bytes, n) in limits {
+        let (limit, n) = (Limit { rows: 500, bytes: bytes as u32 }, n as usize);
+        let p = reads(relay, store.snapshot_page(t, s, coll, Some(recs[0]), limit), |p| sizes(&p.records)).await;
+        assert_eq!((named(&p.records), p.next), (recs[1..=n].to_vec(), Some(recs[n])));
+        let p = store.snapshot_page(t, s, coll, Some(recs[ROWS as usize - 1 - n]), limit).await.unwrap();
+        assert_eq!((p.records.len(), p.next), (n, None));
+    }
     let p = reads(relay, store.trash_page(t, s, coll, None, 500), |p| sizes(p)).await;
     assert_eq!(named(&p), recs[..full]);
     assert_eq!(named(&store.trash_page(t, s, coll, Some(recs[full - 1]), 500).await.unwrap()), recs[full..]);
@@ -807,11 +817,19 @@ pub async fn pages_of_large_rows<S: SyncStore>(store: &S, relay: Option<&Relay>)
     store.key_append(t, s, half(0)).await.unwrap();
     store.key_append(t, s, half(10)).await.unwrap();
     let size = |p: &crate::KeyPage| p.events.iter().map(|e| e.payload.len()).sum();
-    let p = reads(relay, store.key_events_after(t, s, alice, Seq::ZERO, 500), size).await;
+    let p = reads(relay, store.key_events_after(t, s, alice, Seq::ZERO, Limit::page(500)), size).await;
     assert_eq!((p.events.len(), p.upto, p.has_more), (full, Seq(full as u64), true));
     assert!(p.events.iter().enumerate().all(|(n, e)| e.seq == Seq(n as u64 + 1) && e.payload == payload(n)));
-    let p = reads(relay, store.key_events_after(t, s, alice, p.upto, 500), size).await;
+    let p = reads(relay, store.key_events_after(t, s, alice, p.upto, Limit::page(500)), size).await;
     assert_eq!((p.events.len(), p.upto, p.has_more), (20 - full, Seq(20), false));
+
+    for (bytes, n) in limits {
+        let limit = Limit { rows: 500, bytes: bytes as u32 };
+        let p = reads(relay, store.key_events_after(t, s, alice, Seq(3), limit), size).await;
+        assert_eq!((p.events.len() as u64, p.upto, p.has_more), (n, Seq(3 + n), true));
+        let p = store.key_events_after(t, s, alice, Seq(20 - n), limit).await.unwrap();
+        assert_eq!((p.events.len() as u64, p.upto, p.has_more), (n, Seq(20), false));
+    }
 
     let feed = FeedId(format!("large-{}", ChangeId::new_random()));
     store.feed_put(&feed, "{}", NOW_MS).await.unwrap();
@@ -1881,6 +1899,42 @@ pub async fn notify_stats_count_the_backlog<S: SyncStore>(store: &S) {
     assert_eq!(store.notify_stats().await.unwrap(), before);
 }
 
+/// A lease with a limit takes no more than it, whatever plan the database picks: files to delete, notifications and
+/// scheduled notifications.
+pub async fn leases_keep_to_their_limit<S: SyncStore>(store: &S) {
+    let (t, a) = (TenantId::new_random(), AccountId::new_random());
+    let space = new_space(SpaceMode::Readable, vec![]);
+    let s = space.id;
+    store.create_space(t, space).await.unwrap();
+    let now = NOW_MS + 30_000_000;
+    let mut jobs = Vec::new();
+    for i in 0..4u8 {
+        store.blob_gc_schedule(t, *AccountId::new_random().as_bytes(), now).await.unwrap();
+        jobs.push(store.notify_enqueue(t, vec![i], now).await.unwrap());
+        let timer = ScheduledNotify {
+            tenant: t,
+            account: a,
+            name: format!("limit {i}"),
+            space: s,
+            due_ms: now,
+            silence_ms: 0,
+            generation: 0,
+            created_ms: now,
+            payload: vec![i],
+            channel: None,
+            heard_ms: 0,
+        };
+        assert!(store.scheduled_put(&timer, 10).await.unwrap());
+    }
+    let files = store.blob_gc_lease(now, 60_000, 1).await.unwrap().len();
+    let notifications = store.notify_lease(now, 60_000, 1).await.unwrap().len();
+    let timers = store.scheduled_lease(now, 60_000, 1).await.unwrap().len();
+    assert_eq!((files, notifications, timers), (1, 1, 1), "files, notifications, timers");
+    for id in jobs {
+        store.notify_finish(id, TenantId::nil(), SpaceId::nil(), vec![]).await.unwrap();
+    }
+}
+
 /// Scheduled notifications: armed per account under a cap, re-armed and extended with a new generation, leased
 /// once when due, fired at most once and never past an extend that raced the lease (firing queues the
 /// notification in the same transaction), cancelled, and removed with their space or their account.
@@ -2210,12 +2264,14 @@ pub async fn windows_publish_and_read<S: SyncStore>(store: &S) {
     let coll = CollectionId(3);
     let recs: Vec<RecordKey> = (0..3).map(|i| RecordKey { coll, rec: RecordId::new_v7(NOW_MS as u64 + i) }).collect();
     assert_eq!(store.window_get(t, "feed", "").await.unwrap(), None);
-    assert_eq!(store.window_put(t, "feed", "", s, &recs, NOW_MS).await.unwrap(), 1);
+    let first = NOW_MS as u64;
+    assert_eq!(store.window_put(t, "feed", "", s, &recs, NOW_MS).await.unwrap(), first, "the time");
     let reversed: Vec<_> = recs.iter().rev().copied().collect();
-    assert_eq!(store.window_put(t, "feed", "", s, &reversed, NOW_MS).await.unwrap(), 2);
-    assert_eq!(store.window_put(t, "feed", "account:x", s, &recs[..1], NOW_MS).await.unwrap(), 1);
+    assert_eq!(store.window_put(t, "feed", "", s, &reversed, NOW_MS).await.unwrap(), first + 1, "one more");
+    let later = store.window_put(t, "feed", "account:x", s, &recs[..1], NOW_MS + 60).await.unwrap();
+    assert_eq!(later, first + 60, "the time, after everyone's");
     let w = store.window_get(t, "feed", "").await.unwrap().unwrap();
-    assert_eq!((w.space, w.version, w.ids), (s, 2, reversed));
+    assert_eq!((w.space, w.version, w.ids), (s, first + 1, reversed));
     assert_eq!(store.window_get(t, "feed", "account:x").await.unwrap().unwrap().ids, recs[..1].to_vec());
     assert_eq!(store.window_get(TenantId::new_random(), "feed", "").await.unwrap(), None);
 
@@ -2637,20 +2693,20 @@ pub async fn key_events_append_and_deliver<S: SyncStore>(store: &S) {
     assert_eq!(store.membership_log(t, s).await.unwrap(), vec![vec![1; 3], vec![2; 3]]);
 
     let seqs = |p: &crate::KeyPage| p.events.iter().map(|e| e.seq.0).collect::<Vec<_>>();
-    let all = store.key_events_after(t, s, alice, Seq::ZERO, 100).await.unwrap();
+    let all = store.key_events_after(t, s, alice, Seq::ZERO, Limit::page(100)).await.unwrap();
     assert_eq!((seqs(&all), all.upto, all.has_more), (vec![1, 2, 3, 5], Seq(5), false), "not bob's key");
     assert_eq!((all.events[2].kind, all.events[2].epoch, &all.events[2].payload), (Epoch, 3, &vec![3; 3]));
-    let b = store.key_events_after(t, s, bob, Seq(2), 100).await.unwrap();
+    let b = store.key_events_after(t, s, bob, Seq(2), Limit::page(100)).await.unwrap();
     assert_eq!((seqs(&b), b.upto), (vec![4, 5], Seq(5)));
-    let first = store.key_events_after(t, s, carol, Seq::ZERO, 1).await.unwrap();
+    let first = store.key_events_after(t, s, carol, Seq::ZERO, Limit::page(1)).await.unwrap();
     assert_eq!((seqs(&first), first.upto, first.has_more), (vec![1], Seq(1), true));
-    let rest = store.key_events_after(t, s, carol, first.upto, 1).await.unwrap();
+    let rest = store.key_events_after(t, s, carol, first.upto, Limit::page(1)).await.unwrap();
     assert_eq!((seqs(&rest), rest.upto, rest.has_more), (vec![2], Seq(2), true));
-    let tail = store.key_events_after(t, s, carol, Seq(2), 1).await.unwrap();
+    let tail = store.key_events_after(t, s, carol, Seq(2), Limit::page(1)).await.unwrap();
     assert_eq!((seqs(&tail), tail.upto, tail.has_more), (vec![5], Seq(5), false), "skips others' keys");
-    let none = store.key_events_after(t, s, carol, Seq(9), 10).await.unwrap();
+    let none = store.key_events_after(t, s, carol, Seq(9), Limit::page(10)).await.unwrap();
     assert_eq!((none.events.len(), none.upto), (0, Seq(9)));
-    let other = store.key_events_after(TenantId::new_random(), s, alice, Seq::ZERO, 10).await.unwrap();
+    let other = store.key_events_after(TenantId::new_random(), s, alice, Seq::ZERO, Limit::page(10)).await.unwrap();
     assert!(other.events.is_empty(), "per tenant");
 
     // Rules policies (design §7.3): the last one of the space, and the last one of an epoch.
@@ -2711,7 +2767,7 @@ pub async fn record_redirects_round_trip<S: SyncStore>(store: &S) {
     let mut w = store.begin_write(t, s).await.unwrap();
     assert_eq!(targets(&w.read_records(&keys).await.unwrap()), vec![None, Some(winner)]);
     drop(w);
-    let page = store.snapshot_page(t, s, coll, None, 10).await.unwrap();
+    let page = store.snapshot_page(t, s, coll, None, Limit::page(10)).await.unwrap();
     assert_eq!(page.records.iter().map(|r| r.redirect_to).collect::<Vec<_>>(), vec![None, Some(winner)]);
     let scan = store.records_scan(coll, Some((t, s, RecordId::nil())), 10).await.unwrap();
     let scanned: Vec<_> = scan.iter().filter(|r| (r.tenant, r.space) == (t, s)).map(|r| r.row.redirect_to).collect();
@@ -2764,16 +2820,16 @@ pub async fn mls_key_events_store_and_deliver<S: SyncStore>(store: &S) {
     };
     assert_eq!(store.key_append(t, s, batch).await.unwrap(), KeyAppend::Appended((1..=6).map(Seq).collect()));
     let kinds = |p: &crate::KeyPage| p.events.iter().map(|e| (e.seq.0, e.kind)).collect::<Vec<_>>();
-    let a = store.key_events_after(t, s, alice, Seq::ZERO, 100).await.unwrap();
+    let a = store.key_events_after(t, s, alice, Seq::ZERO, Limit::page(100)).await.unwrap();
     assert_eq!(kinds(&a), [(1, M), (2, MlsCommit), (4, MlsGroupInfo), (5, MlsCommit), (6, MlsGroupInfo)]);
-    let b = store.key_events_after(t, s, bob, Seq(1), 100).await.unwrap();
+    let b = store.key_events_after(t, s, bob, Seq(1), Limit::page(100)).await.unwrap();
     assert_eq!(kinds(&b)[..2], [(2, MlsCommit), (3, MlsWelcome)], "the welcome to bob reaches him");
     let info = store.key_event_last(t, s, MlsGroupInfo, None).await.unwrap().unwrap();
     assert_eq!((info.seq, info.kind, info.epoch, info.payload), (Seq(6), MlsGroupInfo, 3, vec![3; 3]));
     let batch = KeyBatch { events: vec![key_event(MlsKeyPackage, None, None, bob, 3)], ..KeyBatch::default() };
     assert_eq!(store.key_append(t, s, batch).await.unwrap(), KeyAppend::Appended(vec![Seq(7)]));
     for who in [alice, bob] {
-        let page = store.key_events_after(t, s, who, Seq(6), 100).await.unwrap();
+        let page = store.key_events_after(t, s, who, Seq(6), Limit::page(100)).await.unwrap();
         assert_eq!(kinds(&page)[..1], [(7, MlsKeyPackage)], "a key package reaches every member");
     }
     let package = store.key_event_last(t, s, MlsKeyPackage, None).await.unwrap().unwrap();
@@ -2870,15 +2926,15 @@ pub async fn records_and_snapshot_pages<S: SyncStore>(store: &S) {
     assert_eq!((tomb.seq, tomb.deleted, tomb.body.as_slice()), (Seq(2), true, [9u8].as_slice()));
     drop(w);
 
-    let p1 = store.snapshot_page(t, s, coll, None, 2).await.unwrap();
+    let p1 = store.snapshot_page(t, s, coll, None, Limit::page(2)).await.unwrap();
     assert_eq!(p1.as_of, Seq(2));
     assert_eq!(p1.records.iter().map(|r| r.key.rec).collect::<Vec<_>>(), recs[..2]);
-    let p2 = store.snapshot_page(t, s, coll, p1.next, 2).await.unwrap();
+    let p2 = store.snapshot_page(t, s, coll, p1.next, Limit::page(2)).await.unwrap();
     assert_eq!(p2.records.iter().map(|r| r.key.rec).collect::<Vec<_>>(), recs[2..4]);
-    let p3 = store.snapshot_page(t, s, coll, p2.next, 2).await.unwrap();
+    let p3 = store.snapshot_page(t, s, coll, p2.next, Limit::page(2)).await.unwrap();
     assert_eq!(p3.records.iter().map(|r| r.key.rec).collect::<Vec<_>>(), recs[4..]);
     assert_eq!(p3.next, None);
-    assert_eq!(store.snapshot_page(t, s, CollectionId(8), None, 10).await.unwrap().records, vec![]);
+    assert_eq!(store.snapshot_page(t, s, CollectionId(8), None, Limit::page(10)).await.unwrap().records, vec![]);
 }
 
 /// Search rows (design §14.2 B6): written with a commit and taken out by one, matched when every word has any of
@@ -3742,8 +3798,21 @@ pub async fn restore_marks_device_seqs<S: SyncStore>(store: &S) {
     assert!(!w.restored(a, NOW_MS).await.unwrap(), "no restore since its last commit");
     drop(w);
 
+    // Two windows, one published before the restore's time and one with a version already past it (design §6.4).
+    let rec = [RecordKey { coll: CollectionId(1), rec: RecordId::new_v7(NOW_MS as u64) }];
+    store.window_put(t, "feed", "", s, &rec, NOW_MS - 60_000).await.unwrap();
+    store.window_put(t, "feed", "account:x", s, &rec, NOW_MS + 60_000).await.unwrap();
+
     let old = store.backend_epoch().await.unwrap();
     let epoch = store.new_epoch(NOW_MS).await.unwrap();
+    let now = NOW_MS as u64;
+    assert_eq!(window_version(store, t, "feed", "").await, Some(now), "raised to the restore's time");
+    assert_eq!(window_version(store, t, "feed", "account:x").await, Some(now + 60_000), "never down");
+    // A node whose clock is at zero counts from one, and the window moves up once the clock is right. Here, as a restore
+    // raises such a window too.
+    for (at, version) in [(0, 1), (0, 2), (NOW_MS, now), (NOW_MS, now + 1), (NOW_MS + 5, now + 5)] {
+        assert_eq!(store.window_put(t, "clock", "", s, &rec, at).await.unwrap(), version);
+    }
     assert_ne!(epoch, old);
     assert_ne!(epoch.0, [0; 16]);
     // The restore is noted, with the epoch it replaced, and so is the deletion ledger's replay for it.
@@ -3815,6 +3884,85 @@ pub async fn spaces_and_members_page<S: SyncStore>(store: &S) {
     assert_eq!(store.members_page(t, SpaceId::new_v7(1), None, 3).await.unwrap(), vec![]);
 }
 
+async fn window_version<S: SyncStore>(store: &S, t: TenantId, stream: &str, key: &str) -> Option<u64> {
+    store.window_get(t, stream, key).await.unwrap().map(|w| w.version)
+}
+
+/// Window versions are ordered across the windows a reader is sent one after the other (design §6.4, #469): a publish
+/// is above everyone's window whatever the node's clock says, and the windows readers fall back to go above a deleted
+/// one. No version goes down, windows no reader falls back to keep theirs, and one that is behind another is ahead with
+/// its first publish after that one's time.
+pub async fn window_versions_order_a_readers_windows<S: SyncStore>(store: &S) {
+    let t = TenantId::new_random();
+    let owner = Member { account: AccountId::new_random(), role: 1, state: MemberState::Active };
+    let (kept, own, page) = (
+        new_space(SpaceMode::Server, vec![owner]),
+        new_space(SpaceMode::Server, vec![owner]),
+        new_space(SpaceMode::Server, vec![owner]),
+    );
+    let (k, o, p) = (kept.id, own.id, page.id);
+    for space in [kept, own, page] {
+        store.create_space(t, space).await.unwrap();
+    }
+    let rec = [RecordKey { coll: CollectionId(1), rec: RecordId::new_v7(NOW_MS as u64) }];
+    // A day after the restore of `restore_marks_device_seqs`, which raises every window of the database meanwhile.
+    let at = NOW_MS + 86_400_000;
+    let now = at as u64;
+    let put = async |stream: &str, key: &str, s: SpaceId, ms: i64| {
+        store.window_put(t, stream, key, s, &rec, ms).await.unwrap()
+    };
+
+    // The publishing node's clock is a minute behind the one that published everyone's window.
+    assert_eq!(put("feed", "", k, at).await, now);
+    assert_eq!(put("feed", "account:x", o, at - 60_000).await, now + 1);
+    assert_eq!(put("feed", "post-1", p, at - 60_000).await, now + 1);
+    assert_eq!(put("feed", "account:x", o, at - 50_000).await, now + 2, "never down");
+    // Another stream's or tenant's window doesn't count.
+    assert_eq!(put("other", "account:x", k, at - 60_000).await, now - 60_000);
+    let elsewhere = store.window_put(TenantId::new_random(), "feed", "account:x", k, &rec, at - 9).await.unwrap();
+    assert_eq!(elsewhere, now - 9);
+
+    // An account's window goes with its space: its readers are sent everyone's next.
+    assert_eq!(put("feed", "account:y", k, at - 60_000).await, now + 1);
+    store.space_delete(t, o, vec![]).await.unwrap();
+    assert_eq!(window_version(store, t, "feed", "account:x").await, None);
+    assert_eq!(window_version(store, t, "feed", "").await, Some(now + 3), "above the deleted one");
+    assert_eq!(window_version(store, t, "feed", "account:y").await, Some(now + 1), "no reader of x sees y's");
+    assert_eq!(window_version(store, t, "other", "account:x").await, Some(now - 60_000));
+
+    // One with a key of the app's: its readers are sent their account's, else everyone's.
+    for _ in 0..5 {
+        put("feed", "post-1", p, at).await;
+    }
+    assert_eq!(window_version(store, t, "feed", "post-1").await, Some(now + 8), "above everyone's, then one more each");
+    assert_eq!(put("feed", "post-2", k, at).await, now + 4);
+    assert_eq!(put("feed", "account:z", k, at + 60_000).await, now + 60_000);
+    store.space_delete(t, p, vec![]).await.unwrap();
+    assert_eq!(window_version(store, t, "feed", "").await, Some(now + 9));
+    assert_eq!(window_version(store, t, "feed", "account:y").await, Some(now + 9));
+    assert_eq!(window_version(store, t, "feed", "account:z").await, Some(now + 60_000), "already above: never down");
+    assert_eq!(window_version(store, t, "feed", "post-2").await, Some(now + 4), "no reader falls back to it");
+
+    // An erased account's window, for a device that signs in again.
+    store.account_erase(t, AccountId::new_random(), "account:z".into(), true, vec![]).await.unwrap();
+    assert_eq!(window_version(store, t, "feed", "account:z").await, None);
+    assert_eq!(window_version(store, t, "feed", "").await, Some(now + 60_001));
+    assert_eq!(window_version(store, t, "feed", "account:y").await, Some(now + 9));
+
+    // The account's window by a node whose clock is five minutes ahead, then one with a key of the app's: that isn't
+    // compared with the accounts' (there may be many), so it starts below. Its next publish past that time is above.
+    let ahead = put("late", "account:y", k, at + 300_000).await;
+    assert_eq!(put("late", "post-1", k, at).await, now);
+    assert!(put("late", "post-1", k, at + 300_001).await > ahead);
+    // Everyone's window behind the account's, published on: above that too, so readers of either take it.
+    assert_eq!(put("late", "", k, at).await, now);
+    assert_eq!(put("late", "", k, at + 300_002).await, now + 300_002);
+    // An account's window behind everyone's: above with its next publish, whatever the clock.
+    assert_eq!(put("late", "account:w", k, at).await, now + 300_003);
+    assert_eq!(put("late", "", k, at + 600_000).await, now + 600_000);
+    assert_eq!(put("late", "account:w", k, at).await, now + 600_001);
+}
+
 /// Deleting a space removes all of it, and names the files no other space holds.
 pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
     let t = TenantId::new_random();
@@ -3849,7 +3997,7 @@ pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
     assert_eq!(store.members(t, s).await.unwrap(), vec![]);
     assert_eq!(store.account_spaces(t, owner.account).await.unwrap(), vec![(k, owner)]);
     // Backends differ on a missing space here (SQLite: empty, Postgres: not found); neither has records.
-    assert!(store.snapshot_page(t, s, rec.coll, None, 10).await.map_or(true, |p| p.records.is_empty()));
+    assert!(store.snapshot_page(t, s, rec.coll, None, Limit::page(10)).await.map_or(true, |p| p.records.is_empty()));
     assert_eq!(store.key_head(t, s).await.unwrap(), Seq::ZERO);
     assert_eq!(store.blob_spaces(t, shared).await.unwrap(), vec![k]);
     assert_eq!(store.blob_spaces(t, own).await.unwrap(), vec![]);
@@ -3874,7 +4022,7 @@ pub async fn space_delete_removes_everything<S: SyncStore>(store: &S) {
         store.changes_after(t, k, Seq::ZERO, Limit { rows: 10, bytes: 1 << 20 }).await.unwrap().changes.len(),
         1
     );
-    assert_eq!(store.snapshot_page(t, k, rec.coll, None, 10).await.unwrap().records.len(), 1);
+    assert_eq!(store.snapshot_page(t, k, rec.coll, None, Limit::page(10)).await.unwrap().records.len(), 1);
     store
         .create_space(t, NewSpace { account: None, capped: false, id: s, ..new_space(SpaceMode::Readable, vec![]) })
         .await
@@ -4351,7 +4499,7 @@ pub async fn purge_trash_empties_old_tombstones<S: SyncStore>(store: &S) {
     }
     assert_eq!(store.purge_trash(TenantId::new_random(), Hlc::new(10_000, 0)).await.unwrap(), 0);
     assert_eq!(store.purge_trash(t, Hlc::new(2_000, 0)).await.unwrap(), 1);
-    let left = store.snapshot_page(t, s, coll, None, 10).await.unwrap().records;
+    let left = store.snapshot_page(t, s, coll, None, Limit::page(10)).await.unwrap().records;
     assert_eq!(left.iter().map(|r| r.key.rec).collect::<Vec<_>>(), vec![new, live]);
     assert_eq!(store.purge_trash(t, Hlc::new(2_000, 0)).await.unwrap(), 0, "idempotent");
 }
@@ -4388,11 +4536,15 @@ pub async fn trash_expiry_drops_tombstones_still_unchanged<S: SyncStore>(store: 
     let due = [(k(a), Seq(1)), (k(b), Seq(1)), (k(c), Seq(1)), (k(live), Seq(1))];
     assert_eq!(store.trash_expire(t, s, &due).await.unwrap(), 1);
     assert_eq!(store.trash_expire(t, s, &due).await.unwrap(), 0, "idempotent");
-    let left = store.snapshot_page(t, s, coll, None, 10).await.unwrap().records;
+    let left = store.snapshot_page(t, s, coll, None, Limit::page(10)).await.unwrap().records;
     assert_eq!(left.iter().map(|r| r.key.rec).collect::<Vec<_>>(), vec![b, c, live]);
     assert_eq!(store.trash_expire(t, s, &[(k(c), Seq(2))]).await.unwrap(), 1);
     assert_eq!(store.trash_page(t, s, coll, None, 10).await.unwrap(), vec![]);
-    assert_eq!(store.snapshot_page(t, s, other, None, 10).await.unwrap().records.len(), 1, "other collections stay");
+    assert_eq!(
+        store.snapshot_page(t, s, other, None, Limit::page(10)).await.unwrap().records.len(),
+        1,
+        "other collections stay"
+    );
 
     let mut w = store.begin_write(t, s).await.unwrap();
     let mut expired = w.expired(&[k(a), k(b), k(c), k(live), RecordKey { coll: other, rec: a }]).await.unwrap();

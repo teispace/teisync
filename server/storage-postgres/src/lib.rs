@@ -91,6 +91,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0051_record_redirects.sql"),
     include_str!("migrations/0052_change_months.sql"),
     include_str!("migrations/0053_refusal_messages.sql"),
+    include_str!("migrations/0054_window_versions.sql"),
 ];
 
 /// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
@@ -799,9 +800,32 @@ async fn upsert_bucket_rows<C: GenericClient>(
     Ok(())
 }
 
-/// Marks every stored device sequence as restored and notes when (design §6.5).
+/// Raises the windows that readers of deleted ones are sent next above them, so their devices take them (design §6.4):
+/// everyone's window of the stream, and the accounts' too when a deleted one had a key of the app's. `gone` holds the
+/// deleted windows' highest version for each stream, and whether they were accounts'.
+async fn raise_windows(
+    tx: &deadpool_postgres::Transaction<'_>,
+    t: TenantId,
+    gone: &[tokio_postgres::Row],
+) -> Result<(), StoreError> {
+    for r in gone {
+        let (stream, accounts, version): (&str, bool, i64) = (get(r, 0)?, get(r, 1)?, get(r, 2)?);
+        tx.execute(
+            "UPDATE windows SET version = $3::bigint + 1 WHERE tenant_id = $1 AND stream = $2 AND version <= $3
+               AND (key = '' OR (NOT $4 AND key LIKE 'account:%'))",
+            &[&&t.as_bytes()[..], &stream, &version, &accounts],
+        )
+        .await
+        .pg()?;
+    }
+    Ok(())
+}
+
+/// Marks every stored device sequence as restored, raises every window's version to the time of the restore, above
+/// what the lost publishes gave (design §6.4), and notes when (design §6.5).
 async fn mark_restored(tx: &deadpool_postgres::Transaction<'_>, now_ms: i64) -> Result<(), StoreError> {
     tx.execute("UPDATE device_seqs SET restored = true", &[]).await.pg()?;
+    tx.execute("UPDATE windows SET version = $1 WHERE version < $1", &[&now_ms]).await.pg()?;
     // The epoch it replaced belongs to this restore only (`new_epoch` notes it again).
     tx.execute("DELETE FROM meta WHERE key = 'restored_from'", &[]).await.pg()?;
     tx.execute(
@@ -1236,7 +1260,7 @@ impl SyncStore for PgStore {
         s: SpaceId,
         coll: CollectionId,
         after: Option<RecordId>,
-        limit: u32,
+        limit: Limit,
     ) -> Result<SnapshotPage, StoreError> {
         let mut client = self.client().await?;
         let tx = client
@@ -1248,7 +1272,7 @@ impl SyncStore for PgStore {
             .pg()?;
         let info = read_space(&tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
         let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
-        let limit = limit.max(1);
+        let most = limit.rows.max(1);
         let stmt = tx
             .prepare_cached(&fitting(
                 "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
@@ -1263,13 +1287,13 @@ impl SyncStore for PgStore {
             &&s.as_bytes()[..],
             &i64::from(coll.0),
             &after,
-            &(i64::from(limit) + 1),
-            &i64::from(PAGE_BYTES),
+            &(i64::from(most) + 1),
+            &i64::from(limit.bytes),
         ];
         let rows = tx.query(&stmt, &args).await.pg()?;
         tx.commit().await.pg()?;
         let records = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<_, _>>()?;
-        Ok(row::snapshot(info.seq, records, limit, cut(&rows)?))
+        Ok(row::snapshot(info.seq, records, most, cut(&rows)?))
     }
 
     async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
@@ -1657,12 +1681,14 @@ impl SyncStore for PgStore {
         retried("blob_gc_lease", || async {
             let until = now_ms.saturating_add(lease_ms);
             let client = self.client().await?;
-            // SKIP LOCKED: nodes sweeping at once take different files.
+            // SKIP LOCKED: nodes sweeping at once take different files. MATERIALIZED, here and below: a subquery that
+            // locks runs again for each row in some plans, skips the rows already updated and so goes past its limit.
             let stmt = client
                 .prepare_cached(
-                    "UPDATE blob_gc g SET due_ms = $2 FROM
-                       (SELECT tenant_id, blob_id FROM blob_gc WHERE due_ms <= $1 ORDER BY due_ms LIMIT $3
-                        FOR UPDATE SKIP LOCKED) d
+                    "WITH d AS MATERIALIZED (
+                       SELECT tenant_id, blob_id FROM blob_gc WHERE due_ms <= $1 ORDER BY due_ms LIMIT $3
+                       FOR UPDATE SKIP LOCKED)
+                     UPDATE blob_gc g SET due_ms = $2 FROM d
                      WHERE g.tenant_id = d.tenant_id AND g.blob_id = d.blob_id
                      RETURNING g.tenant_id, g.blob_id",
                 )
@@ -3292,7 +3318,7 @@ impl SyncStore for PgStore {
         s: SpaceId,
         a: AccountId,
         after: Seq,
-        limit: u32,
+        limit: Limit,
     ) -> Result<KeyPage, StoreError> {
         let mut client = self.client().await?;
         let tx = client.build_transaction().isolation_level(IsolationLevel::RepeatableRead).start().await.pg()?;
@@ -3322,8 +3348,8 @@ impl SyncStore for PgStore {
                     &(after.0 as i64),
                     &head,
                     &&a.as_bytes()[..],
-                    &(i64::from(limit) + 1),
-                    &i64::from(PAGE_BYTES),
+                    &(i64::from(limit.rows) + 1),
+                    &i64::from(limit.bytes),
                 ],
             )
             .await
@@ -3331,7 +3357,7 @@ impl SyncStore for PgStore {
         tx.commit().await.pg()?;
         Ok(row::key_page(
             rows.iter().map(row::key_event).collect::<Result<_, _>>()?,
-            limit,
+            limit.rows,
             cut(&rows)?,
             Seq((head as u64).max(after.0)),
         ))
@@ -3500,6 +3526,14 @@ impl SyncStore for PgStore {
                     .await
                     .pg()?;
             }
+            let gone = tx
+                .query(
+                    "SELECT stream, true, version FROM windows WHERE tenant_id = $1 AND key = $2 ORDER BY stream",
+                    &[&&t.as_bytes()[..], &window_key],
+                )
+                .await
+                .pg()?;
+            raise_windows(&tx, t, &gone).await?;
             n += tx
                 .execute("DELETE FROM windows WHERE tenant_id = $1 AND key = $2", &[&&t.as_bytes()[..], &window_key])
                 .await
@@ -3632,9 +3666,11 @@ impl SyncStore for PgStore {
             let rows = client
                 .query(
                     &format!(
-                        "UPDATE notify_jobs SET due_ms = $2, attempts = attempts + 1
-                         WHERE job_id IN (SELECT job_id FROM notify_jobs WHERE due_ms <= $1 ORDER BY due_ms, job_id
-                                          LIMIT $3 FOR UPDATE SKIP LOCKED)
+                        "WITH due AS MATERIALIZED (
+                             SELECT job_id FROM notify_jobs WHERE due_ms <= $1 ORDER BY due_ms, job_id
+                             LIMIT $3 FOR UPDATE SKIP LOCKED)
+                         UPDATE notify_jobs SET due_ms = $2, attempts = attempts + 1
+                         WHERE job_id IN (SELECT job_id FROM due)
                          RETURNING {NOTIFY_COLUMNS}"
                     ),
                     &[&now_ms, &now_ms.saturating_add(lease_ms), &i64::from(limit)],
@@ -3848,10 +3884,11 @@ impl SyncStore for PgStore {
             let rows = client
                 .query(
                     &format!(
-                        "UPDATE scheduled_notify SET due_ms = $2
-                         WHERE (tenant_id, account_id, name) IN (
+                        "WITH due AS MATERIALIZED (
                              SELECT tenant_id, account_id, name FROM scheduled_notify WHERE due_ms <= $1 ORDER BY due_ms
                              LIMIT $3 FOR UPDATE SKIP LOCKED)
+                         UPDATE scheduled_notify SET due_ms = $2
+                         WHERE (tenant_id, account_id, name) IN (SELECT tenant_id, account_id, name FROM due)
                          RETURNING {SCHEDULED_COLUMNS}"
                     ),
                     &[&now_ms, &now_ms.saturating_add(lease_ms), &i64::from(limit)],
@@ -4009,10 +4046,13 @@ impl SyncStore for PgStore {
             let row = client
                 .query_one(
                     "INSERT INTO windows (tenant_id, stream, key, space_id, version, ids, updated_ms)
-                     VALUES ($1, $2, $3, $4, 1, $5, $6)
+                     VALUES ($1, $2, $3, $4,
+                             greatest($6::bigint, 1 + coalesce((SELECT version FROM windows WHERE tenant_id = $1
+                                                                AND stream = $2 AND key = '' AND $3 <> ''), 0)),
+                             $5, $6)
                      ON CONFLICT (tenant_id, stream, key) DO UPDATE
-                     SET space_id = excluded.space_id, version = windows.version + 1, ids = excluded.ids,
-                         updated_ms = excluded.updated_ms
+                     SET space_id = excluded.space_id, ids = excluded.ids, updated_ms = excluded.updated_ms,
+                         version = greatest(windows.version + 1, excluded.version)
                      RETURNING version",
                     &[&&t.as_bytes()[..], &stream, &key, &&s.as_bytes()[..], &list, &now_ms],
                 )
@@ -4203,9 +4243,22 @@ impl SyncStore for PgStore {
                  ON CONFLICT (tenant_id, account_id, space_id) DO UPDATE SET at_ms = excluded.at_ms"
             );
             tx.execute(depart, &key).await.pg()?;
+            let mut gone = Vec::new();
             for table in SPACE_TABLES {
+                if table == "windows" {
+                    gone = tx
+                        .query(
+                            "SELECT stream, key LIKE 'account:%', max(version) FROM windows
+                             WHERE tenant_id = $1 AND space_id = $2 AND key <> '' GROUP BY 1, 2 ORDER BY 1, 2",
+                            &key,
+                        )
+                        .await
+                        .pg()?;
+                }
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND space_id = $2"), &key).await.pg()?;
             }
+            // After the deletes: `mark_restored` locks device sequences before windows too.
+            raise_windows(&tx, t, &gone).await?;
             let detach = concat!(
                 "UPDATE spaces SET parent = NULL, changed_ms = ",
                 now_ms!(),
@@ -4589,12 +4642,13 @@ impl SyncStore for PgStore {
                 .query(
                     // Not due while a later event of its space is out (leased, or waiting for a retry): one space's
                     // events never go to two consumers at once.
-                    "UPDATE outbox o SET state = 0, attempts = 0, done_ms = NULL, next_ms = GREATEST($2, (
-                       SELECT max(p.next_ms) FROM outbox p WHERE p.feed = o.feed AND p.tenant_id = o.tenant_id
-                         AND p.space_id = o.space_id AND p.state = 0)) WHERE id IN (
+                    "WITH picked AS MATERIALIZED (
                        SELECT id FROM outbox WHERE feed = $1 AND (state = 2 OR ($3 AND state = 1)) AND id > $4
                          AND ($5::bigint IS NULL OR id <= $5) AND ($6::bigint IS NULL OR created_ms >= $6)
                          AND ($7::bigint[] IS NULL OR id = ANY($7)) ORDER BY id LIMIT $8 FOR UPDATE)
+                     UPDATE outbox o SET state = 0, attempts = 0, done_ms = NULL, next_ms = GREATEST($2, (
+                       SELECT max(p.next_ms) FROM outbox p WHERE p.feed = o.feed AND p.tenant_id = o.tenant_id
+                         AND p.space_id = o.space_id AND p.state = 0)) WHERE id IN (SELECT id FROM picked)
                      RETURNING id",
                     &[&feed.0, &now_ms, &pick.delivered, &after, &until, &pick.since_ms, &ids, &i64::from(pick.limit)],
                 )
@@ -4634,8 +4688,10 @@ impl SyncStore for PgStore {
             let client = self.client().await?;
             client
                 .execute(
+                    // The condition again on the row itself: one queued again since the subquery read it stays.
                     "DELETE FROM outbox WHERE id IN (SELECT id FROM outbox WHERE feed = $1
-                       AND ((state = 1 AND done_ms < $2) OR (state = 2 AND done_ms < $3)) ORDER BY id LIMIT $4)",
+                       AND ((state = 1 AND done_ms < $2) OR (state = 2 AND done_ms < $3)) ORDER BY id LIMIT $4)
+                     AND ((state = 1 AND done_ms < $2) OR (state = 2 AND done_ms < $3))",
                     &[&feed.0, &delivered_before_ms, &dead_before_ms, &i64::from(limit)],
                 )
                 .await

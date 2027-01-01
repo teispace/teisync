@@ -86,6 +86,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("0051_record_redirects.sql"),
     include_str!("0052_change_months.sql"),
     include_str!("0053_refusal_messages.sql"),
+    include_str!("0054_window_versions.sql"),
 ];
 
 type Shared = Arc<Mutex<Connection>>;
@@ -903,22 +904,22 @@ impl SyncStore for SqliteStore {
         s: SpaceId,
         coll: CollectionId,
         after: Option<RecordId>,
-        limit: u32,
+        limit: Limit,
     ) -> Result<SnapshotPage, StoreError> {
         call(&self.reader, move |conn| {
             let tx = conn.transaction().db()?;
             let info = read_space(&tx, t, s)?.ok_or(StoreError::SpaceNotFound)?;
             let after: &[u8] = after.as_ref().map_or(&[], |r| r.as_bytes());
-            let limit = limit.max(1);
+            let rows = limit.rows.max(1);
             let mut stmt = tx
                 .prepare_cached(
                     "SELECT coll, rec, seq, deleted, body, redirect_to FROM records
                      WHERE tenant_id = ?1 AND space_id = ?2 AND coll = ?3 AND rec > ?4 ORDER BY rec LIMIT ?5",
                 )
                 .db()?;
-            let p = params![t.as_bytes(), s.as_bytes(), coll.0, after, i64::from(limit) + 1];
-            let (records, cut) = fitting(&mut stmt, p, PAGE_BYTES, |r| row::record_at(r, 0), |r| r.body.len())?;
-            Ok(row::snapshot(info.seq, records, limit, cut))
+            let p = params![t.as_bytes(), s.as_bytes(), coll.0, after, i64::from(rows) + 1];
+            let (records, cut) = fitting(&mut stmt, p, limit.bytes, |r| row::record_at(r, 0), |r| r.body.len())?;
+            Ok(row::snapshot(info.seq, records, rows, cut))
         })
         .await
     }
@@ -1591,6 +1592,14 @@ impl SyncStore for SqliteStore {
             for table in ACCOUNT_TABLES {
                 n += tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1 AND account_id = ?2"), key).db()?;
             }
+            let gone = tx
+                .prepare_cached("SELECT stream, 1, version FROM windows WHERE tenant_id = ?1 AND key = ?2")
+                .db()?
+                .query_map(params![t.as_bytes(), window_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .db()?
+                .collect::<Result<Vec<_>, _>>()
+                .db()?;
+            raise_windows(&tx, t, &gone)?;
             n += tx
                 .execute("DELETE FROM windows WHERE tenant_id = ?1 AND key = ?2", params![t.as_bytes(), window_key])
                 .db()?;
@@ -2101,10 +2110,13 @@ impl SyncStore for SqliteStore {
             let v: i64 = conn
                 .query_row(
                     "INSERT INTO windows (tenant_id, stream, key, space_id, version, ids, updated_ms)
-                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)
+                     VALUES (?1, ?2, ?3, ?4,
+                             max(?6, 1 + coalesce((SELECT version FROM windows WHERE tenant_id = ?1 AND stream = ?2
+                                                   AND key = '' AND ?3 <> ''), 0)),
+                             ?5, ?6)
                      ON CONFLICT (tenant_id, stream, key) DO UPDATE
-                     SET space_id = excluded.space_id, version = windows.version + 1, ids = excluded.ids,
-                         updated_ms = excluded.updated_ms
+                     SET space_id = excluded.space_id, ids = excluded.ids, updated_ms = excluded.updated_ms,
+                         version = max(windows.version + 1, excluded.version)
                      RETURNING version",
                     params![t.as_bytes(), stream, key, s.as_bytes(), list, now_ms],
                     |r| r.get(0),
@@ -3427,7 +3439,7 @@ impl SyncStore for SqliteStore {
         s: SpaceId,
         a: AccountId,
         after: Seq,
-        limit: u32,
+        limit: Limit,
     ) -> Result<KeyPage, StoreError> {
         call(&self.reader, move |conn| {
             let (tb, sb) = (t.as_bytes(), s.as_bytes());
@@ -3449,12 +3461,12 @@ impl SyncStore for SqliteStore {
                          ORDER BY seq LIMIT ?6",
                     )
                     .db()?,
-                params![tb, sb, after.0 as i64, head, a.as_bytes(), i64::from(limit) + 1],
-                PAGE_BYTES,
+                params![tb, sb, after.0 as i64, head, a.as_bytes(), i64::from(limit.rows) + 1],
+                limit.bytes,
                 |r| row::key_event(r),
                 |e| e.payload.len(),
             )?;
-            Ok(row::key_page(events, limit, cut, Seq((head as u64).max(after.0))))
+            Ok(row::key_page(events, limit.rows, cut, Seq((head as u64).max(after.0))))
         })
         .await
     }
@@ -3688,9 +3700,23 @@ impl SyncStore for SqliteStore {
                 key,
             )
             .db()?;
+            let mut gone: Vec<(String, bool, i64)> = Vec::new();
             for table in SPACE_TABLES {
+                if table == "windows" {
+                    gone = tx
+                        .prepare_cached(
+                            "SELECT stream, key GLOB 'account:*', max(version) FROM windows
+                             WHERE tenant_id = ?1 AND space_id = ?2 AND key <> '' GROUP BY 1, 2",
+                        )
+                        .db()?
+                        .query_map(key, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .db()?
+                        .collect::<Result<Vec<_>, _>>()
+                        .db()?;
+                }
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = ?1 AND space_id = ?2"), key).db()?;
             }
+            raise_windows(&tx, t, &gone)?;
             tx.execute(
                 concat!(
                     "UPDATE spaces SET parent = NULL, changed_ms = ",
@@ -4764,9 +4790,26 @@ fn device_account(conn: &Connection, t: TenantId, d: DeviceId) -> Result<Option<
     a.map(|a| AccountId::from_slice(&a).ok_or_else(|| corrupt("account id"))).transpose()
 }
 
-/// Marks every stored device sequence as restored and notes when (design §6.5).
+/// Raises the windows that readers of deleted ones are sent next above them, so their devices take them (design §6.4):
+/// everyone's window of the stream, and the accounts' too when a deleted one had a key of the app's. `gone` holds the
+/// deleted windows' highest version for each stream, and whether they were accounts'.
+fn raise_windows(tx: &Connection, t: TenantId, gone: &[(String, bool, i64)]) -> Result<(), StoreError> {
+    for (stream, accounts, version) in gone {
+        tx.execute(
+            "UPDATE windows SET version = ?3 + 1 WHERE tenant_id = ?1 AND stream = ?2 AND version <= ?3
+               AND (key = '' OR (NOT ?4 AND key GLOB 'account:*'))",
+            params![t.as_bytes(), stream, version, accounts],
+        )
+        .db()?;
+    }
+    Ok(())
+}
+
+/// Marks every stored device sequence as restored, raises every window's version to the time of the restore, above
+/// what the lost publishes gave (design §6.4), and notes when (design §6.5).
 fn mark_restored(tx: &Connection, now_ms: i64) -> Result<(), StoreError> {
     tx.execute("UPDATE device_seqs SET restored = 1", []).db()?;
+    tx.execute("UPDATE windows SET version = ?1 WHERE version < ?1", [now_ms]).db()?;
     // The epoch it replaced belongs to this restore only (`new_epoch` notes it again).
     tx.execute("DELETE FROM meta WHERE key = 'restored_from'", []).db()?;
     tx.execute(

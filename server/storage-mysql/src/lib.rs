@@ -88,6 +88,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0047_record_redirects.sql"),
     include_str!("migrations/0048_change_months.sql"),
     include_str!("migrations/0049_refusal_messages.sql"),
+    include_str!("migrations/0050_window_versions.sql"),
 ];
 
 /// The named lock that serialises `migrate` across nodes.
@@ -861,9 +862,27 @@ fn statements(sql: &str) -> impl Iterator<Item = String> + '_ {
 type IdentityRow = (Vec<u8>, Vec<u8>, Vec<u8>, bool, i64);
 type DeviceRow = (Vec<u8>, Vec<u8>, i64, Option<i64>);
 
-/// Marks every stored device sequence as restored and notes when (design §6.5).
+/// Raises the windows that readers of deleted ones are sent next above them, so their devices take them (design §6.4):
+/// everyone's window of the stream, and the accounts' too when a deleted one had a key of the app's. `gone` holds the
+/// deleted windows' highest version for each stream, and whether they were accounts'.
+async fn raise_windows<Q: Queryable>(q: &mut Q, t: TenantId, gone: &[(String, bool, i64)]) -> Result<(), StoreError> {
+    for (stream, accounts, version) in gone {
+        q.exec_drop(
+            "UPDATE windows SET version = ? WHERE tenant_id = ? AND stream = ? AND version <= ?
+               AND (`key` = '' OR (NOT ? AND `key` LIKE 'account:%'))",
+            (int(*version + 1), b(t.as_bytes()), stream, int(*version), *accounts),
+        )
+        .await
+        .my()?;
+    }
+    Ok(())
+}
+
+/// Marks every stored device sequence as restored, raises every window's version to the time of the restore, above
+/// what the lost publishes gave (design §6.4), and notes when (design §6.5).
 async fn mark_restored<Q: Queryable>(q: &mut Q, now_ms: i64) -> Result<(), StoreError> {
     q.query_drop("UPDATE device_seqs SET restored = TRUE").await.my()?;
+    q.exec_drop("UPDATE windows SET version = ? WHERE version < ?", (int(now_ms), int(now_ms))).await.my()?;
     // The epoch it replaced belongs to this restore only (`new_epoch` notes it again).
     q.query_drop("DELETE FROM meta WHERE `key` = 'restored_from'").await.my()?;
     q.exec_drop(
@@ -1296,12 +1315,12 @@ impl SyncStore for MyStore {
         s: SpaceId,
         coll: CollectionId,
         after: Option<RecordId>,
-        limit: u32,
+        limit: Limit,
     ) -> Result<SnapshotPage, StoreError> {
         let mut tx = self.read_tx().await?;
         let info = read_space(&mut tx, t, s, false).await?.ok_or(StoreError::SpaceNotFound)?;
         let after: &[u8] = after.as_ref().map_or(&[], |r| &r.as_bytes()[..]);
-        let limit = limit.max(1);
+        let most = limit.rows.max(1);
         let sql = fitting(
             RECORD_COLUMNS,
             "SELECT coll, rec, LENGTH(body) AS len FROM records
@@ -1310,11 +1329,11 @@ impl SyncStore for MyStore {
             PAGE_RECORDS,
         );
         let (tb, sb) = (b(t.as_bytes()), b(s.as_bytes()));
-        let p = (tb.clone(), sb.clone(), int(coll.0), b(after), int(i64::from(limit) + 1), tb, sb, PAGE_BYTES);
+        let p = (tb.clone(), sb.clone(), int(coll.0), b(after), int(i64::from(most) + 1), tb, sb, limit.bytes);
         let rows: Vec<Row> = tx.exec(sql, p).await.my()?;
         tx.commit().await.my()?;
         let records = rows.iter().map(|r| row::record_at(r, 0)).collect::<Result<_, _>>()?;
-        Ok(row::snapshot(info.seq, records, limit, cut(&rows)?))
+        Ok(row::snapshot(info.seq, records, most, cut(&rows)?))
     }
 
     async fn expired_members(&self, now_ms: i64, limit: u32) -> Result<Vec<(TenantId, SpaceId, Member)>, StoreError> {
@@ -3320,7 +3339,7 @@ impl SyncStore for MyStore {
         s: SpaceId,
         a: AccountId,
         after: Seq,
-        limit: u32,
+        limit: Limit,
     ) -> Result<KeyPage, StoreError> {
         let mut tx = self.read_tx().await?;
         let head = key_head(&mut tx, t, s).await?;
@@ -3341,10 +3360,10 @@ impl SyncStore for MyStore {
                     u(after.0),
                     int(head),
                     b(a.as_bytes()),
-                    int(i64::from(limit) + 1),
+                    int(i64::from(limit.rows) + 1),
                     b(t.as_bytes()),
                     b(s.as_bytes()),
-                    int(PAGE_BYTES),
+                    int(limit.bytes),
                 ],
             )
             .await
@@ -3353,7 +3372,7 @@ impl SyncStore for MyStore {
         #[allow(clippy::cast_sign_loss)]
         Ok(row::key_page(
             rows.iter().map(row::key_event).collect::<Result<_, _>>()?,
-            limit,
+            limit.rows,
             cut(&rows)?,
             Seq((head as u64).max(after.0)),
         ))
@@ -3513,6 +3532,14 @@ impl SyncStore for MyStore {
                 .my()?;
                 n += tx.affected_rows();
             }
+            let gone: Vec<(String, bool, i64)> = tx
+                .exec(
+                    "SELECT stream, TRUE, version FROM windows WHERE tenant_id = ? AND `key` = ? ORDER BY stream",
+                    (b(t.as_bytes()), window_key.as_str()),
+                )
+                .await
+                .my()?;
+            raise_windows(&mut tx, t, &gone).await?;
             tx.exec_drop("DELETE FROM windows WHERE tenant_id = ? AND `key` = ?", (b(t.as_bytes()), window_key))
                 .await
                 .my()?;
@@ -4051,12 +4078,24 @@ impl SyncStore for MyStore {
         retried("window_put", || async {
             let mut tx = self.write_tx().await?;
             let list = teisync_storage::window_ids(ids);
+            // Read first: MySQL refuses a subquery on the table a statement writes.
+            let everyones: Option<i64> = if key.is_empty() {
+                None
+            } else {
+                tx.exec_first(
+                    "SELECT version FROM windows WHERE tenant_id = ? AND stream = ? AND `key` = ''",
+                    (b(t.as_bytes()), stream),
+                )
+                .await
+                .my()?
+            };
+            let least = now_ms.max(everyones.unwrap_or(0) + 1);
             tx.exec_drop(
                 "INSERT INTO windows (tenant_id, stream, `key`, space_id, version, ids, updated_ms)
-                 VALUES (?, ?, ?, ?, 1, ?, ?) AS new
-                 ON DUPLICATE KEY UPDATE space_id = new.space_id, version = windows.version + 1, ids = new.ids,
-                     updated_ms = new.updated_ms",
-                (b(t.as_bytes()), stream, key, b(s.as_bytes()), Value::Bytes(list), int(now_ms)),
+                 VALUES (?, ?, ?, ?, ?, ?, ?) AS new
+                 ON DUPLICATE KEY UPDATE space_id = new.space_id, ids = new.ids, updated_ms = new.updated_ms,
+                     version = greatest(windows.version + 1, new.version)",
+                (b(t.as_bytes()), stream, key, b(s.as_bytes()), int(least), Value::Bytes(list), int(now_ms)),
             )
             .await
             .my()?;
@@ -4387,11 +4426,25 @@ impl SyncStore for MyStore {
                  ON DUPLICATE KEY UPDATE at_ms = d.at_ms"
             );
             tx.exec_drop(depart, (b(t.as_bytes()), b(s.as_bytes()), b(s.as_bytes()))).await.my()?;
+            let mut gone: Vec<(String, bool, i64)> = Vec::new();
             for table in SPACE_TABLES {
+                if table == "windows" {
+                    gone = tx
+                        .exec(
+                            "SELECT stream, `key` LIKE 'account:%' AS accounts, max(version) FROM windows
+                             WHERE tenant_id = ? AND space_id = ? AND `key` <> '' GROUP BY stream, accounts
+                             ORDER BY stream, accounts",
+                            key.clone(),
+                        )
+                        .await
+                        .my()?;
+                }
                 tx.exec_drop(format!("DELETE FROM {table} WHERE tenant_id = ? AND space_id = ?"), key.clone())
                     .await
                     .my()?;
             }
+            // After the deletes: `mark_restored` locks device sequences before windows too.
+            raise_windows(&mut tx, t, &gone).await?;
             let detach = concat!(
                 "UPDATE spaces SET parent = NULL, changed_ms = ",
                 now_ms!(),

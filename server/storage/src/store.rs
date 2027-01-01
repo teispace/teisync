@@ -130,14 +130,14 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// One page of a collection's materialised records after `after`, by record id. Pages are resumable across
     /// calls; the device pulls the log after the first page's `as_of` (field merges make re-applying safe). At most
-    /// `limit` records and, past the first, [`PAGE_BYTES`](crate::PAGE_BYTES) of bodies.
+    /// `limit.rows` records and, past the first, `limit.bytes` of bodies.
     fn snapshot_page(
         &self,
         tenant: TenantId,
         space: SpaceId,
         coll: CollectionId,
         after: Option<RecordId>,
-        limit: u32,
+        limit: Limit,
     ) -> impl Future<Output = Result<SnapshotPage, StoreError>> + Send;
 
     /// One account's membership of a space: its own active (or banned) row, else the one it inherits from the space's
@@ -673,6 +673,16 @@ pub trait SyncStore: Send + Sync + 'static {
 
     /// Publishes a window: the list of records stream `stream` shows under `key` (an account, a post, or `""` for
     /// everyone). Returns its new version.
+    ///
+    /// A device keeps the window with the higher version when it is sent another of the stream, so versions are
+    /// ordered across the windows a reader may be sent one after the other (design §6.4), not only within one:
+    ///
+    /// - A publish gives the highest of `now_ms`, one more than the window has, and one more than everyone's window of
+    ///   the stream has. So a window that is behind (two nodes' clocks differ, or an older server counted from 1) is
+    ///   ahead again with its first publish after the clock has passed the other's version.
+    /// - [`Self::space_delete`] and [`Self::account_erase`] raise the windows that readers of a deleted one are sent
+    ///   next (everyone's, and the accounts' when it had a key of the app's) above it.
+    /// - [`Self::new_epoch`] raises every window to at least the time of the restore.
     fn window_put(
         &self,
         tenant: TenantId,
@@ -947,14 +957,14 @@ pub trait SyncStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<KeyAppend, StoreError>> + Send;
 
     /// The key events after `after` that `account` may see (those for every member and those addressed to it),
-    /// at most `limit` and, past the first, [`PAGE_BYTES`](crate::PAGE_BYTES) of payloads.
+    /// at most `limit.rows` and, past the first, `limit.bytes` of payloads.
     fn key_events_after(
         &self,
         tenant: TenantId,
         space: SpaceId,
         account: AccountId,
         after: Seq,
-        limit: u32,
+        limit: Limit,
     ) -> impl Future<Output = Result<KeyPage, StoreError>> + Send;
 
     /// The space's membership log entries (payloads), by index.
