@@ -25,7 +25,15 @@ async fn postgres_passes_the_conformance_suite() {
     store.migrate().await.unwrap();
     store.migrate().await.unwrap(); // idempotent
     conformance::run_all(Arc::new(store)).await;
+
+    // Again with plans Postgres picks only now and then: joins as nested loops that run a subquery again for each row.
+    // After the first run, as leases of notifications and files take every tenant's.
+    let store = PgStore::connect(&format!("{url}?options={NESTED_LOOPS}"), 8).unwrap();
+    conformance::run_all(Arc::new(store)).await;
 }
+
+const NESTED_LOOPS: &str = "-c%20enable_hashjoin%3Doff%20-c%20enable_mergejoin%3Doff%20-c%20enable_hashagg%3Doff\
+    %20-c%20enable_sort%3Doff%20-c%20enable_material%3Doff";
 
 /// A page's byte limit bounds what the database sends for it, counted on the wire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
