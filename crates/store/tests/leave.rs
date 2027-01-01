@@ -920,6 +920,31 @@ fn going_on_with_another_devices_move_keeps_what_the_source_hasnt_heard_of() {
     }
 }
 
+/// The server refuses a copy, and takes what the app counted on it before the copy goes again. Another device of the
+/// account goes on with the move: what was counted on the copy stays.
+#[test]
+fn what_is_counted_on_a_copy_before_it_arrives_stays() {
+    let mut two = Two::new();
+    two.copy(0, 0, 1);
+    two.write(0, 1, 5, "early");
+    let (target, seq) = (two.spaces[1], two.seq);
+    let mut sent = two.devices[0].pending(target, 10).unwrap();
+    assert_eq!(sent.len(), 2);
+    sent.reverse();
+    for (i, cs) in sent.into_iter().enumerate() {
+        let seq = Seq(seq + i as u64);
+        two.devices[0].ack(cs.change_id, seq).unwrap();
+        two.devices[1].apply_remote(target, &[(seq, cs)]).unwrap();
+    }
+    two.seq += 2;
+    two.write(1, 0, 10, "more");
+    two.copy(1, 0, 1);
+    assert_eq!(two.mark(1, 0, 1), 1);
+    two.sync();
+    let tags = ["first", "early", "more"].map(str::to_owned);
+    assert_eq!(two.there(1), (18.into(), tags.into()));
+}
+
 /// A device copies a note, and another moves the copy on before the first wrote its tombstone. The note comes back to
 /// where it was first: with everything once, whether or not anyone wrote on it since.
 #[test]

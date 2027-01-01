@@ -78,32 +78,33 @@ pub(crate) fn note(
     }
     for (k, ops) in by_record {
         // What came before must be known for the sum to mean something.
-        if known(conn, space, k)? || makes(&ops) && alone(conn, schema, space, k, change, applied.then_some(&ops))? {
+        if known(conn, space, k)? || starts(conn, schema, (space, k), (change, &ops), applied)? {
             keep(conn, space, k, change, &ops)?;
         }
     }
     Ok(())
 }
 
-fn makes(ops: &[Op]) -> bool {
-    ops.iter().any(|op| matches!(op, Op::Create { .. }))
-}
-
-/// Whether the record `k` counts and holds nothing but what `ops`, if they applied already, wrote to it. One that a move
-/// makes again may have more: what it brought after the create that was refused, say.
-fn alone(
+/// Whether nothing was brought to the record `k` before `ops`, which a move writes (and wrote already, if `applied`).
+fn starts(
     conn: &Connection,
     schema: &Schema,
-    space: SpaceId,
-    k: Key,
-    change: ChangeId,
-    ops: Option<&Vec<Op>>,
+    (space, k): (SpaceId, Key),
+    (change, ops): (ChangeId, &[Op]),
+    applied: bool,
 ) -> Result<bool, StoreError> {
-    let (Some(c), Some(there)) = (schema.by_id(k.0), load_visible(conn, schema, space, k.0, k.1)?) else {
+    let there = load_visible(conn, schema, space, k.0, k.1)?;
+    // What an app counted on a copy can come before the copy, when that was refused and went again.
+    if !applied && there.as_ref().is_none_or(|r| r.created.is_none()) {
         return Ok(true);
-    };
+    }
+    if !ops.iter().any(|op| matches!(op, Op::Create { .. })) {
+        return Ok(false);
+    }
+    let (Some(c), Some(there)) = (schema.by_id(k.0), there) else { return Ok(true) };
+    // One that this device makes again may have more: what it brought after the create that was refused, say.
     let mut sum = Record::new(k.0, k.1);
-    add_up(c, &mut sum, change, ops.map_or(&[], Vec::as_slice))?;
+    add_up(c, &mut sum, change, if applied { ops } else { &[] })?;
     Ok(there.fields.iter().filter(|(_, s)| sums(s)).all(|(tag, _)| there.get(*tag) == sum.get(*tag)))
 }
 
