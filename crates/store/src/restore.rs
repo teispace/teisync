@@ -198,6 +198,12 @@ impl Store {
                 self.conn.exec(sql, params![c.as_bytes(), at])?;
             }
         }
+        for c in changes {
+            self.conn.exec(
+                "UPDATE _ts_outbox SET turn = turn + 1 WHERE change_id = ?1 AND turn IS NOT NULL",
+                [c.as_bytes()],
+            )?;
+        }
         Ok(())
     }
 

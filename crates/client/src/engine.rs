@@ -913,6 +913,11 @@ impl SyncEngine {
             self.pull_keys(s, have, Seq::ZERO, out);
         }
         for s in spaces {
+            // Written since it was dropped, in a private space the account is out of: nothing seals it, so no server
+            // would answer it. It waited until this list, as the account may have been let back in meanwhile.
+            if opened && self.keyring.is_private(s) && self.keyring.out_of(s) {
+                store.refuse_left(s)?;
+            }
             self.push_next(store, s, out)?;
         }
         if restored {
@@ -1297,10 +1302,6 @@ impl SyncEngine {
     }
 
     fn push_next(&mut self, store: &mut Store, space: SpaceId, out: &mut Vec<Action>) -> Result<(), StoreError> {
-        // Written in a private space the account is out of: nothing seals it, so no server would answer it.
-        if self.conn == Conn::Live && self.keyring.is_private(space) && self.keyring.out_of(space) {
-            store.refuse_left(space)?;
-        }
         let waiting = self.retry.get(&space).is_some_and(|(at, _)| *at > self.now_ms);
         if self.conn != Conn::Live
             || self.in_flight.contains_key(&space)
