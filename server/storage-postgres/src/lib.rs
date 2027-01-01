@@ -91,6 +91,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/0051_record_redirects.sql"),
     include_str!("migrations/0052_change_months.sql"),
     include_str!("migrations/0053_refusal_messages.sql"),
+    include_str!("migrations/0054_window_versions.sql"),
 ];
 
 /// The database's clock in Unix milliseconds, as SQL: when a space or membership changed, for the account feed
@@ -799,9 +800,32 @@ async fn upsert_bucket_rows<C: GenericClient>(
     Ok(())
 }
 
-/// Marks every stored device sequence as restored and notes when (design §6.5).
+/// Raises the windows that readers of deleted ones are sent next above them, so their devices take them (design §6.4):
+/// everyone's window of the stream, and the accounts' too when a deleted one had a key of the app's. `gone` holds the
+/// deleted windows' highest version for each stream, and whether they were accounts'.
+async fn raise_windows(
+    tx: &deadpool_postgres::Transaction<'_>,
+    t: TenantId,
+    gone: &[tokio_postgres::Row],
+) -> Result<(), StoreError> {
+    for r in gone {
+        let (stream, accounts, version): (&str, bool, i64) = (get(r, 0)?, get(r, 1)?, get(r, 2)?);
+        tx.execute(
+            "UPDATE windows SET version = $3::bigint + 1 WHERE tenant_id = $1 AND stream = $2 AND version <= $3
+               AND (key = '' OR (NOT $4 AND key LIKE 'account:%'))",
+            &[&&t.as_bytes()[..], &stream, &version, &accounts],
+        )
+        .await
+        .pg()?;
+    }
+    Ok(())
+}
+
+/// Marks every stored device sequence as restored, raises every window's version to the time of the restore, above
+/// what the lost publishes gave (design §6.4), and notes when (design §6.5).
 async fn mark_restored(tx: &deadpool_postgres::Transaction<'_>, now_ms: i64) -> Result<(), StoreError> {
     tx.execute("UPDATE device_seqs SET restored = true", &[]).await.pg()?;
+    tx.execute("UPDATE windows SET version = $1 WHERE version < $1", &[&now_ms]).await.pg()?;
     // The epoch it replaced belongs to this restore only (`new_epoch` notes it again).
     tx.execute("DELETE FROM meta WHERE key = 'restored_from'", &[]).await.pg()?;
     tx.execute(
@@ -3500,6 +3524,14 @@ impl SyncStore for PgStore {
                     .await
                     .pg()?;
             }
+            let gone = tx
+                .query(
+                    "SELECT stream, true, version FROM windows WHERE tenant_id = $1 AND key = $2 ORDER BY stream",
+                    &[&&t.as_bytes()[..], &window_key],
+                )
+                .await
+                .pg()?;
+            raise_windows(&tx, t, &gone).await?;
             n += tx
                 .execute("DELETE FROM windows WHERE tenant_id = $1 AND key = $2", &[&&t.as_bytes()[..], &window_key])
                 .await
@@ -4009,10 +4041,13 @@ impl SyncStore for PgStore {
             let row = client
                 .query_one(
                     "INSERT INTO windows (tenant_id, stream, key, space_id, version, ids, updated_ms)
-                     VALUES ($1, $2, $3, $4, 1, $5, $6)
+                     VALUES ($1, $2, $3, $4,
+                             greatest($6::bigint, 1 + coalesce((SELECT version FROM windows WHERE tenant_id = $1
+                                                                AND stream = $2 AND key = '' AND $3 <> ''), 0)),
+                             $5, $6)
                      ON CONFLICT (tenant_id, stream, key) DO UPDATE
-                     SET space_id = excluded.space_id, version = windows.version + 1, ids = excluded.ids,
-                         updated_ms = excluded.updated_ms
+                     SET space_id = excluded.space_id, ids = excluded.ids, updated_ms = excluded.updated_ms,
+                         version = greatest(windows.version + 1, excluded.version)
                      RETURNING version",
                     &[&&t.as_bytes()[..], &stream, &key, &&s.as_bytes()[..], &list, &now_ms],
                 )
@@ -4203,9 +4238,22 @@ impl SyncStore for PgStore {
                  ON CONFLICT (tenant_id, account_id, space_id) DO UPDATE SET at_ms = excluded.at_ms"
             );
             tx.execute(depart, &key).await.pg()?;
+            let mut gone = Vec::new();
             for table in SPACE_TABLES {
+                if table == "windows" {
+                    gone = tx
+                        .query(
+                            "SELECT stream, key LIKE 'account:%', max(version) FROM windows
+                             WHERE tenant_id = $1 AND space_id = $2 AND key <> '' GROUP BY 1, 2 ORDER BY 1, 2",
+                            &key,
+                        )
+                        .await
+                        .pg()?;
+                }
                 tx.execute(&format!("DELETE FROM {table} WHERE tenant_id = $1 AND space_id = $2"), &key).await.pg()?;
             }
+            // After the deletes: `mark_restored` locks device sequences before windows too.
+            raise_windows(&tx, t, &gone).await?;
             let detach = concat!(
                 "UPDATE spaces SET parent = NULL, changed_ms = ",
                 now_ms!(),

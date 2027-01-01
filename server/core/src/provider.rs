@@ -24,7 +24,8 @@ pub const MAX_PROVIDER_CURSOR: usize = 1024;
 /// subscription asked for).
 pub const MAX_PROVIDER_IDS: usize = crate::MAX_WINDOW;
 /// The list version of every window a provider ranks: each answer replaces the one before, and any window the
-/// backend publishes (versions count from 1 and only go up) replaces them.
+/// backend publishes (its version is a time in Unix milliseconds) replaces them. Never the other way: a device that
+/// showed a published window ignores the provider's answers for that subscription, also once that window is gone.
 pub const PROVIDED_VERSION: u64 = 1;
 
 /// What a provider is asked.
