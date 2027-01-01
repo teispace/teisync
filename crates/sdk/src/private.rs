@@ -911,7 +911,7 @@ impl Keys {
     }
 
     /// How long to sleep after a pass that went well: until a box key this device waits for is due, or its turn to take
-    /// a revoked device out of an MLS group, else [`IDLE`].
+    /// a revoked device out of an MLS group or to ask for a tree, else [`IDLE`].
     fn box_wait(&self) -> Duration {
         let idle = self.turn_wait();
         if !self.ring.wants_box() {
@@ -921,8 +921,8 @@ impl Keys {
         at.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(100), idle)
     }
 
-    /// How long until this device's turn to take a revoked device out of an MLS group, as the last pass saw it, else
-    /// [`IDLE`].
+    /// How long until this device's turn to take a revoked device out of an MLS group, or to ask the server for a tree
+    /// another device of its account may not have uploaded, as the last pass saw it, else [`IDLE`].
     #[cfg_attr(not(feature = "mls"), allow(clippy::unused_self))]
     fn turn_wait(&self) -> Duration {
         #[cfg(feature = "mls")]
@@ -1186,11 +1186,12 @@ impl Keys {
         }
     }
 
-    /// The MLS side of the background task (#186): this device's key packages, the ratchet trees it waits for to
-    /// join (or to join again by an external commit) and the ones it owes the server, an admin's switch of a big
-    /// space to MLS and its scheduled post-quantum rotation, and the commits that add waiting devices or warm the tree.
-    /// Another device may post first: a conflict waits for the next pass, after the log synced. A failure in one space
-    /// doesn't stop the others; the first one is returned at the end (the task backs off and tries again).
+    /// The MLS side of the background task (#186): this device's key packages, the ratchet trees it waits for to join
+    /// (or to join again by an external commit), the ones it owes the server and those another device of its account
+    /// does (asked for once each, when their turn comes), an admin's switch of a big space to MLS and its scheduled
+    /// post-quantum rotation, and the commits that add waiting devices or warm the tree. Another device may post
+    /// first: a conflict waits for the next pass, after the log synced. A failure in one space doesn't stop the
+    /// others; the first one is returned at the end (the task backs off and tries again).
     #[cfg(feature = "mls")]
     async fn mls(&self) -> Result<(), Error> {
         let mut first: Option<Error> = None;
@@ -1222,12 +1223,28 @@ impl Keys {
                 .await,
             );
         }
-        keep(self.mls_upload(None).await);
+        let now = self.clock.now_ms();
+        self.mls_looked.store(now, Ordering::Relaxed);
+        // (A tree may be megabytes: after a failure a space's others wait for the next pass.)
+        let mut failed = None;
+        for (space, epoch) in self.ring.mls_trees_to_check(now) {
+            if failed != Some(space) {
+                let r = self.mls_tree_check(space, epoch).await;
+                failed = r.is_err().then_some(space);
+                keep(r);
+            }
+        }
+        failed = None;
+        for (space, epoch) in self.ring.mls_uploads() {
+            if failed != Some(space) {
+                let r = self.mls_upload(space, epoch).await;
+                failed = r.is_err().then_some(space);
+                keep(r);
+            }
+        }
         for (space, epoch) in self.ring.mls_trees_wanted() {
             keep(self.mls_join(space, epoch).await);
         }
-        let now = self.clock.now_ms();
-        self.mls_looked.store(now, Ordering::Relaxed);
         for space in self.ring.admin_spaces() {
             keep(
                 async {
@@ -1305,28 +1322,43 @@ impl Keys {
         Ok(())
     }
 
-    /// Uploads the ratchet trees this device owes the server for the epochs it committed (of `space`, or all). A tree
-    /// the server refuses for good (403, 404, 400, 413: no longer the epoch's committer, the space gone) is dropped;
-    /// anything else is tried again on the next pass.
+    /// Asks the server whether it has the ratchet tree of an epoch another device of this account committed in `space`:
+    /// this device uploads its copy if it doesn't. `HEAD`: the tree itself (megabytes in a big group) stays there. What
+    /// refuses that method gets the copy too. What wants no tree (400, 403, 410: not a member any more, say) drops the
+    /// copy; after anything else the next pass asks again.
     #[cfg(feature = "mls")]
-    async fn mls_upload(&self, space: Option<SpaceId>) -> Result<(), Error> {
-        for (sp, epoch) in self.ring.mls_uploads().into_iter().filter(|(s, _)| space.is_none_or(|x| x == *s)) {
-            let tree = {
-                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                self.ring.mls_tree_bytes(&store, sp, epoch)?
-            };
-            if let Some(tree) = tree {
-                let url = format!("{}/v1/spaces/{sp}/mls/tree/{epoch}", self.url);
-                let r = self.http.put(url).bearer_auth(self.token()).body(tree).send().await;
-                let status = r.map_err(|e| Error::Network(e.to_string()))?.status().as_u16();
-                if !matches!(status, 200..=299 | 400 | 403 | 404 | 413) {
-                    return Err(Error::Server { status, message: String::new(), kind: None, retry_after_ms: None });
-                }
+    async fn mls_tree_check(&self, space: SpaceId, epoch: u32) -> Result<(), Error> {
+        let url = format!("{}/v1/spaces/{space}/mls/tree/{epoch}", self.url);
+        let r = self.http.head(url).bearer_auth(self.token()).send().await;
+        let there = match r.map_err(|e| Error::Network(e.to_string()))?.status().as_u16() {
+            404 | 405 | 501 => false,
+            200..=299 | 400 | 403 | 410 => true,
+            status => {
+                return Err(Error::Server { status, message: String::new(), kind: None, retry_after_ms: None });
             }
-            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-            self.ring.mls_tree_uploaded(&mut store, sp, epoch)?;
+        };
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(self.ring.mls_tree_checked(&mut store, space, epoch, there)?)
+    }
+
+    /// Uploads a ratchet tree this device owes the server, of an epoch it or another of its account committed in
+    /// `space`. One the server refuses for good (400, 403, 404, 410, 413: no longer the epoch's committer, the space
+    /// gone) is dropped; anything else is tried again on the next pass.
+    #[cfg(feature = "mls")]
+    async fn mls_upload(&self, space: SpaceId, epoch: u32) -> Result<(), Error> {
+        let tree = {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.mls_tree_bytes(&store, space, epoch)?
+        };
+        let Some(tree) = tree else { return Ok(()) };
+        let url = format!("{}/v1/spaces/{space}/mls/tree/{epoch}", self.url);
+        let r = self.http.put(url).bearer_auth(self.token()).body(tree).send().await;
+        let status = r.map_err(|e| Error::Network(e.to_string()))?.status().as_u16();
+        if !matches!(status, 200..=299 | 400 | 403 | 404 | 410 | 413) {
+            return Err(Error::Server { status, message: String::new(), kind: None, retry_after_ms: None });
         }
-        Ok(())
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(self.ring.mls_tree_uploaded(&mut store, space, epoch)?)
     }
 
     /// The ratchet tree of `space`'s MLS group at `epoch`, as its committer left it on the server: `None` when the
@@ -1416,7 +1448,11 @@ impl Keys {
         // A commit of this device's that applied here: its epoch's tree goes to the server now, before joiners ask for
         // it. A failure is tried again on the next pass of the background task.
         #[cfg(feature = "mls")]
-        let _ = self.mls_upload(Some(space)).await;
+        for (space, epoch) in self.ring.mls_uploads().into_iter().filter(|(s, _)| *s == space) {
+            if self.mls_upload(space, epoch).await.is_err() {
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -1904,6 +1940,219 @@ mod tests {
         }
     }
 
+    /// A server that keeps the MLS trees put to it, by path, and refuses every post; the lines of the requests for
+    /// trees. `first` may answer a request instead, by its method and path.
+    #[cfg(feature = "mls")]
+    async fn serve_trees(
+        keys: &mut Keys,
+        first: impl Fn(&str, &str) -> Option<&'static str> + Send + 'static,
+    ) -> Arc<Mutex<(std::collections::HashMap<String, Vec<u8>>, Vec<String>)>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        keys.url = format!("http://{}", listener.local_addr().unwrap());
+        *keys.registered.lock().await = true;
+        let held = Arc::new(Mutex::new((std::collections::HashMap::new(), Vec::new())));
+        let seen = held.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut got = Vec::new();
+                let (request, start) = loop {
+                    s.read_buf(&mut got).await.unwrap();
+                    if let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (String::from_utf8(got[..at].to_vec()).unwrap().to_lowercase(), at + 4);
+                    }
+                };
+                let length =
+                    request.lines().find_map(|l| l.strip_prefix("content-length: ")?.parse().ok()).unwrap_or(0);
+                while got.len() < start + length {
+                    s.read_buf(&mut got).await.unwrap();
+                }
+                let line = request.lines().next().unwrap().trim_end_matches(" http/1.1").to_owned();
+                let (method, path) = line.split_once(' ').unwrap();
+                let status = {
+                    let mut held = seen.lock().unwrap();
+                    if path.contains("/mls/tree/") {
+                        held.1.push(line.clone());
+                    }
+                    match (first(method, path), method) {
+                        (Some(answer), _) => answer,
+                        (None, "put") => {
+                            held.0.insert(path.to_owned(), got.split_off(start));
+                            "204 No Content"
+                        }
+                        (None, "head") if held.0.contains_key(path) => "200 OK",
+                        (None, "post") => "409 Conflict",
+                        _ => "404 Not Found",
+                    }
+                };
+                s.write_all(format!("HTTP/1.1 {status}\r\nconnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            }
+        });
+        held
+    }
+
+    /// Makes `space`, with two of an account's devices, `laptop` and `phone`, in its MLS group: the laptop added two
+    /// members' devices one after the other and uploaded neither epoch's tree. Returns the epoch before those.
+    #[cfg(feature = "mls")]
+    fn added_two(laptop: &Keys, phone: &Keys, space: SpaceId) -> u32 {
+        for keys in [laptop, phone] {
+            keys.ring.set_group_keys_policy(
+                teisync_client::group_keys::GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(0),
+            );
+        }
+        let mut log = Vec::new();
+        // The log's next events, given to each of `to`.
+        let mut post = |to: &[&Keys], events: Vec<Vec<u8>>| {
+            log.extend(events);
+            for keys in to {
+                let at = keys.ring.key_cursor(space).map_or(0, |s| s.0);
+                for (seq, e) in (1..).zip(&log).skip(at as usize) {
+                    keys.ring.receive(&mut keys.store.lock().unwrap(), space, Seq(seq), e).unwrap();
+                }
+            }
+        };
+        // The key package a device posts.
+        let package = |keys: &Keys| {
+            let event = keys.ring.mls_key_package_events(&mut keys.store.lock().unwrap()).unwrap().remove(0).1;
+            keys.ring.mls_key_package_posted(&mut keys.store.lock().unwrap(), space).unwrap();
+            vec![event]
+        };
+        let tree = |epoch| laptop.ring.mls_tree_bytes(&laptop.store.lock().unwrap(), space, epoch).unwrap().unwrap();
+        let both = [laptop, phone];
+        post(&both, laptop.ring.create_events(space, 1).unwrap());
+        post(&both, vec![phone.ring.device_event(1).unwrap()]);
+        post(&both, package(phone));
+        post(&both, laptop.ring.switch_events(space).unwrap().unwrap());
+        let n = laptop.ring.log(space).unwrap().epoch();
+        assert!(phone.ring.mls_tree(&mut phone.store.lock().unwrap(), space, n, Some(&tree(n))).unwrap().is_none());
+
+        for _ in 0..2 {
+            let (member, _) = offline_keys();
+            post(&both, laptop.ring.add_events(space, &member.ring.card().unwrap(), 2).unwrap());
+            post(&[laptop, phone, &member], vec![member.ring.device_event(1).unwrap()]);
+            post(&both, package(&member));
+            post(&both, laptop.ring.mls_commit_events(space, 0).unwrap().unwrap());
+        }
+        n
+    }
+
+    /// A device whose account's other device committed asks the server once, when its turn comes, whether it has the
+    /// epoch's tree, and uploads its own copy only if it hasn't: a device added by that commit waits for it.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_tree_its_committer_never_uploaded_comes_from_another_device_of_its_account() {
+        struct Set(AtomicU64);
+        impl Clock for Set {
+            fn now_ms(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+        let account = Arc::new(AccountKeys::generate().unwrap());
+        let (laptop, _) = offline_keys_of(account.clone());
+        let mut phone = Arc::into_inner(offline_keys_of(account).0).unwrap();
+        let clock = Arc::new(Set(AtomicU64::new(SystemClock.now_ms())));
+        phone.clock = clock.clone();
+        let server = serve_trees(&mut phone, |_, _| None).await;
+        let space = SpaceId::new_v7(1);
+        let n = added_two(&laptop, &phone, space);
+        let newest = laptop.ring.log(space).unwrap().epoch();
+        assert!(phone.ring.current(space).is_some_and(|k| k.epoch == newest), "it took both commits");
+        let path = |epoch| format!("/v1/spaces/{space}/mls/tree/{epoch}");
+        let tree = |epoch| laptop.ring.mls_tree_bytes(&laptop.store.lock().unwrap(), space, epoch).unwrap().unwrap();
+        // The laptop went away; the server has the tree of the first commit's epoch only.
+        server.lock().unwrap().0.insert(path(n + 1), tree(n + 1));
+
+        // Nothing at first: the laptop's upload may be on its way.
+        let _ = phone.mls().await;
+        assert_eq!(server.lock().unwrap().1, Vec::<String>::new());
+        let turn = phone.ring.mls_turn_in(clock.now_ms()).expect("the task wakes for its turn");
+        assert!(turn < 2 * 60 * 1000, "long before a device added gives up: {turn} ms");
+        clock.0.fetch_add(turn, Ordering::Relaxed);
+        let _ = phone.mls().await;
+        let asked =
+            ["head ".to_owned() + &path(n + 1), "head ".to_owned() + &path(newest), "put ".to_owned() + &path(newest)];
+        {
+            let mut held = server.lock().unwrap();
+            held.1.sort();
+            assert_eq!(held.1, asked);
+            assert_eq!(held.0.get(&path(newest)), Some(&tree(newest)), "the committer's tree");
+        }
+
+        // Both are there: it doesn't ask again.
+        assert_eq!(phone.ring.mls_turn_in(clock.now_ms()), None);
+        clock.0.fetch_add(60 * 60 * 1000, Ordering::Relaxed);
+        let _ = phone.mls().await;
+        assert_eq!(server.lock().unwrap().1, asked);
+    }
+
+    /// A server that fails for one space's trees is asked once for it in a pass, and for another space's all the same;
+    /// so for their uploads.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn one_spaces_trees_dont_wait_for_anothers() {
+        for (down, asks, held) in [("head", 1 + 2, 2), ("put", 2 + 2, 2)] {
+            let account = Arc::new(AccountKeys::generate().unwrap());
+            let (laptop, _) = offline_keys_of(account.clone());
+            let mut phone = Arc::into_inner(offline_keys_of(account).0).unwrap();
+            let [first, second] = [1, 2].map(SpaceId::new_v7);
+            let server = serve_trees(&mut phone, move |method, path| {
+                (method == down && path.contains(&first.to_string())).then_some("503 Service Unavailable")
+            })
+            .await;
+            added_two(&laptop, &phone, first);
+            let m = added_two(&laptop, &phone, second);
+            // First looked at long ago: their turn has come.
+            phone.ring.mls_trees_to_check(0);
+            assert!(phone.mls().await.is_err());
+            let server = server.lock().unwrap();
+            let heads = server.1.iter().filter(|l| l.starts_with("head")).count();
+            assert_eq!(heads, asks, "{down}: {:?}", server.1);
+            assert_eq!(server.0.len(), held, "{down}");
+            assert!([m + 1, m + 2].iter().all(|e| server.0.contains_key(&format!("/v1/spaces/{second}/mls/tree/{e}"))));
+            let puts = server.1.iter().filter(|l| l.starts_with("put") && l.contains(&first.to_string())).count();
+            assert_eq!(puts, usize::from(down == "put"));
+        }
+    }
+
+    /// What the server's answers to the question for a tree, and to its upload, make of it: kept to ask again, still to
+    /// upload, or gone.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_kept_tree_goes_only_when_the_server_has_it_or_wants_none() {
+        for (head, put, kept, owed) in [
+            ("200 OK", "", 0, 0),
+            ("400 Bad Request", "", 0, 0),
+            ("403 Forbidden", "", 0, 0),
+            ("410 Gone", "", 0, 0),
+            ("401 Unauthorized", "", 2, 0),
+            ("429 Too Many Requests", "", 2, 0),
+            ("503 Service Unavailable", "", 2, 0),
+            ("404 Not Found", "204 No Content", 0, 0),
+            ("405 Method Not Allowed", "204 No Content", 0, 0),
+            ("404 Not Found", "410 Gone", 0, 0),
+            ("404 Not Found", "413 Payload Too Large", 0, 0),
+            ("404 Not Found", "503 Service Unavailable", 0, 2),
+        ] {
+            let account = Arc::new(AccountKeys::generate().unwrap());
+            let (laptop, _) = offline_keys_of(account.clone());
+            let mut phone = Arc::into_inner(offline_keys_of(account).0).unwrap();
+            serve_trees(&mut phone, move |method, _| Some(if method == "head" { head } else { put })).await;
+            let space = SpaceId::new_v7(1);
+            let n = added_two(&laptop, &phone, space);
+            let now = phone.clock.now_ms();
+            phone.ring.mls_trees_to_check(now);
+            for epoch in [n + 1, n + 2] {
+                let _ = phone.mls_tree_check(space, epoch).await;
+                if phone.ring.mls_uploads().contains(&(space, epoch)) {
+                    let _ = phone.mls_upload(space, epoch).await;
+                }
+            }
+            let asks = phone.ring.mls_trees_to_check(now + 60 * 60 * 1000).len();
+            assert_eq!((asks, phone.ring.mls_uploads().len()), (kept, owed), "{head}, {put}");
+        }
+    }
+
     /// A server with one tree of an MLS space, which answers every post with the next of `answers` (then 503); the
     /// posts' and the tree requests' counts.
     #[cfg(feature = "mls")]
@@ -2080,14 +2329,16 @@ mod tests {
         tree_server(listener, Arc::new(Mutex::new(None)), vec![]);
         assert!(keys.mls().await.is_err());
         assert!(!woken(changed.clone()).await, "it waits for the tree");
-        // As if it began to wait long ago: the row ends with that time, six bytes for one of these years.
+        // As if it began to wait long ago: that time is in the row, six bytes (seven bits each) for one of these years.
         let mut keys = Arc::into_inner(keys).unwrap();
         {
             const META: u8 = 5;
             let mut store = keys.store.lock().unwrap();
             let mut row = store.mls_row(space, META, &[]).unwrap().unwrap();
-            row.truncate(row.len() - 6);
-            row.push(0);
+            let now = SystemClock.now_ms();
+            let time = |b: &[u8]| b.iter().rev().fold(0, |ms, b| (ms << 7) | u64::from(b & 0x7f));
+            let at = row.windows(6).rposition(|b| (now - 60_000..=now).contains(&time(b))).unwrap();
+            row.splice(at..at + 6, [0]);
             store.mls_write(space, &[], &[(META, Vec::new(), Some(row))]).unwrap();
             let account = AccountKeys::from_root(keys.ring.account().root().clone());
             keys.ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(account)).unwrap());

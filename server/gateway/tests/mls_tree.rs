@@ -99,6 +99,11 @@ async fn a_tree_of_several_mb_goes_through_its_route() {
     assert!(body == tree, "the tree comes back raw");
     let (status, _, _) = http(&addr, "GET", &format!("{route}/0"), &bearer, &[]).await;
     assert_eq!(status, 404, "none stored for that epoch");
+    // Another device of the committer's account asks whether a tree is there without reading it.
+    let (status, head, body) = http(&addr, "HEAD", &format!("{route}/1"), &bearer, &[]).await;
+    assert_eq!((status, body.len()), (200, 0), "{head}");
+    let (status, _, body) = http(&addr, "HEAD", &format!("{route}/0"), &bearer, &[]).await;
+    assert_eq!((status, body.len()), (404, 0));
     let (status, _, _) = http(&addr, "PUT", &format!("{route}/0"), &bearer, &[1; 10]).await;
     assert_eq!(status, 400, "a phase-1 epoch");
     let (status, _, _) = http(&addr, "GET", &format!("{route}/one"), &bearer, &[]).await;
