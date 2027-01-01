@@ -29,7 +29,7 @@ fn spaces(s: &Store) -> Vec<(SpaceId, SpaceStatus)> {
 }
 
 fn list<'a>(grants: &'a [SpaceGrant], heads: &'a [(Seq, Seq)], cursor: &'a [u8]) -> FeedList<'a> {
-    FeedList { grants, heads, partial: false, left: &[], digest: None, cursor }
+    FeedList { grants, heads, partial: false, left: &[], digest: None, kept: &[], cursor }
 }
 
 #[test]

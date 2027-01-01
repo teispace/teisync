@@ -1220,7 +1220,18 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       never saw its own removal), or one that lacks a box move only its account can make again. That is the same
       cost as a server that never comes back: the members move the space to a new one. A whole handshake list that
       leaves out a space still reading its key log doesn't drop it (the account's membership may be on its way back);
-      a refused key pull ends that.
+      a refused key pull ends that, except one refused with `not_found`: for 14 days after a restore it could tell,
+      the server answers so when nothing it has says what became of the account in the space, as the restore may have
+      lost its addition. The device then keeps the space, what it holds of it and the changes waiting there, seals
+      nothing, and asks again with each list, until a member's device has posted the addition back. An account that
+      was removed or left has a membership that says so, of the space or its parent, and a space deleted or detached
+      is on its account feed as one it lost (§6.3): it is refused with `forbidden` at once, as anyone is after the 14
+      days; the next whole list then drops the space (§8b). A space kept so is in no list, so it is left out of the
+      digest a partial list is checked with. Two more look like a lost addition and are kept until the 14 days are
+      over: a space deleted after the restore that the restored server never had the account in, and a space made
+      after the backup, the account's own too: a relay adds only to a log the server has the start of, so the space
+      doesn't come back, and then its records go and the changes waiting there, and those the restore lost, are
+      listed.
     - What goes back after the entries: each device's certificate (posted once the read settles, not while it
       reads, nor while events the device posted are still on their way to it: each post is an entry every device
       reads through) and the certificates it verified of accounts the log names, the key of each epoch as wrapped to
@@ -1233,7 +1244,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       history keys of an account added after the restore point when the device that posts its addition back may not
       wrap them, and the account box (outside the key log). An entry whose check needs a card or identity change the
       restored server lost (a `SetBox` after a box rotation, a `Repin`) is refused until the account posts its card
-      again, and the space stays sealed meanwhile (fail closed).
+      again, and the space stays sealed meanwhile (fail closed). A device learns of a restore from its handshake's
+      `Welcome`: one that posts key events to a restored server before its first handshake with it may have them taken
+      on the older log, and doesn't notice the restore in that space.
 - **History window** (default 90 days, configurable) must be at least the longest supported offline period. A device
   older than the window re-bootstraps and **keeps and re-pushes its outbox**: no client reset, no resurrected
   deletes.
@@ -2973,16 +2986,18 @@ export class TeisyncEvents {
   list that has it comes, so an account removed meanwhile never sees it listed. Such a space with a change made here
   waits for the server's answer to that change (refused for good, or taken if the account is in after all), and a
   later list drops the rest. Dropping a space means:
-  - each change still pending goes to "Couldn't sync" (`forbidden`, "this account no longer has access to the
-    space"), and an empty change keeps its turn in the outbox, as `discard_pending` does. The server refuses that
-    one for good, which takes the turn, so the device sequence for the space has no gap if the account comes back.
-    If the account is back first, the server takes the empty one, and the change stays listed: nothing else has it. It
-    leaves "Couldn't sync" when the server turns out to have the change itself, as it was on its way and its answer was
-    lost: the server has it already when the empty one first goes up, or the log read again brings it with its ops.
-    What is written later in a private space no list has waits, and goes up if the account is let back in meanwhile;
-    the next handshake's list without the space sends it the same way, when the space's log says the account is out or
-    the space waits for it to be let back in after a restore (§6.5): nothing seals it, so no server would refuse it.
-    The empty changes wait there too, and go if the account is back;
+  - each change still pending, and each one going again after a restore (§6.5) that the server hasn't answered, goes
+    to "Couldn't sync" (`forbidden`, "this account no longer has access to the space"), and an empty change keeps its
+    turn in its queue, as `discard_pending` does (not one below changes the server took since, which has its turn).
+    The server refuses that one for good, which takes the turn, so the device sequence for the space has no gap if the
+    account comes back. If the account is back first, the server takes the empty one, and the change stays listed:
+    nothing else has it. It leaves "Couldn't sync" when the server turns out to have the change itself, as it was on
+    its way and its answer was lost: the server has it already when the empty one first goes up, or the log read again
+    brings it with its ops. (Limit: a server that refused the change and has pruned its dedupe row since, §6.5,
+    answers `duplicate` too, and the entry goes.) What is written later in a private space no list has waits, and goes
+    up if the account is let back in meanwhile; the next handshake's list without the space sends it the same way,
+    when the space's log says the account is out or the space waits for it to be let back in after a restore (§6.5):
+    nothing seals it, so no server would refuse it. The empty changes wait there too, and go if the account is back;
   - its records, kv entries, series, merge state (`local = true` fields too), applied change ids, quarantined
     changes, window and rule bookkeeping, a snapshot in progress and franking go, and live views hear of each. On an
     open connection the device asks for its subscriptions again, since the server counts what they held as still
