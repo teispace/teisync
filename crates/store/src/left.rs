@@ -190,13 +190,8 @@ pub(crate) fn had_itself(conn: &Connection, change: ChangeId) -> Result<bool, St
 
 /// The server has `change` after all: it was on its way when its space was dropped (the answer was lost), and the server
 /// said it had it already, or the log brought it. It isn't one that couldn't sync, so it comes off that list and off
-/// its space's count, and is kept whole to go again after a server restore, as any change the server took.
-pub(crate) fn synced_after_all(
-    conn: &Connection,
-    change: ChangeId,
-    space: SpaceId,
-    now_ms: u64,
-) -> Result<(), StoreError> {
+/// its space's count, and goes again whole after a server restore, where the empty copy would.
+pub(crate) fn synced_after_all(conn: &Connection, change: ChangeId, space: SpaceId) -> Result<(), StoreError> {
     let body: Option<Vec<u8>> = conn
         .row(
             "DELETE FROM _ts_couldnt_sync WHERE change_id = ?1 AND code = ?2 AND message = ?3 RETURNING body",
@@ -206,8 +201,8 @@ pub(crate) fn synced_after_all(
         .optional()?;
     if let Some(body) = body {
         conn.exec("UPDATE _ts_left SET couldnt_sync = max(couldnt_sync - 1, 0) WHERE space = ?1", [space.as_bytes()])?;
-        crate::restore::keep_acked(conn, space, &dec(&body)?, now_ms)?;
-        // Kept as its empty copy until now, if the server took that turn before.
+        // Only where the copy of its turn is kept: a turn kept below ones let go of with the space would leave a second
+        // gap in the sequence after a restore, and the server takes one.
         conn.exec("UPDATE _ts_acked SET body = ?2 WHERE change_id = ?1", params![change.as_bytes(), body])?;
     }
     Ok(())

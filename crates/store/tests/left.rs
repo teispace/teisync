@@ -387,7 +387,7 @@ fn no_write_is_lost_while_the_account_is_removed_and_added_again() {
                 }
                 4 | 5 if has => {
                     let most = if end { 200 } else { 1 + usize::try_from(below(4)).unwrap() };
-                    let batch = d.pending(home, most).unwrap();
+                    let batch = d.pending_within(home, most, usize::MAX).unwrap();
                     d.pushed(&batch.iter().map(|c| c.change_id).collect::<Vec<_>>()).unwrap();
                     let lost = if end { 2 } else { below(5) };
                     if lost == 0 {
@@ -414,7 +414,7 @@ fn no_write_is_lost_while_the_account_is_removed_and_added_again() {
                 _ => {}
             }
         }
-        assert_eq!(d.pending(home, 10).unwrap(), vec![], "seed {seed}");
+        assert_eq!(d.pending_within(home, 10, usize::MAX).unwrap(), vec![], "seed {seed}");
         let refused: Vec<_> = d.couldnt_sync().unwrap().into_iter().map(|c| c.0).collect();
         assert!(refused.iter().all(|c| !c.ops.is_empty()), "seed {seed}: what is listed has its contents");
         for id in &written {
