@@ -6207,7 +6207,7 @@ public nonisolated struct Teisync_Client_V1_CouldntSyncReply: Sendable {
   public init() {}
 }
 
-/// A change the server refused.
+/// A change the server refused. A write that went again after a refusal has a new id.
 public nonisolated struct Teisync_Client_V1_CouldntSync: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -6345,7 +6345,8 @@ public nonisolated struct Teisync_Client_V1_LostClaim: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// The change that made it (16 bytes): the id its write returned.
+  /// The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
+  /// id.
   public var changeID: Data = Data()
 
   /// The space (16 bytes).
@@ -6501,7 +6502,8 @@ public nonisolated struct Teisync_Client_V1_DiscardPendingRequest: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+  /// The changes (16 bytes each; LocalChange.change_id from the newest METHOD_PENDING: a write that went again after a
+  /// refusal has a new id).
   public var changes: [Data] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -9546,7 +9548,7 @@ public nonisolated struct Teisync_Client_V1_UndoRequest: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// The change (16 bytes), from HistoryEntry.change_id.
+  /// The change (16 bytes), from HistoryEntry.change_id: a write that went again after a refusal has a new id.
   public var changeID: Data = Data()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()

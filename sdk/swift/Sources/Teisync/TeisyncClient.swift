@@ -760,7 +760,8 @@ public final class TeisyncClient: @unchecked Sendable {
     /// Undoes a change from `history(space:collection:id:)` with a new change that syncs like any write: fields back
     /// to their earlier values, a create to Trash, a delete restored. A field that changed again since stays as it is
     /// and is listed in `skipped`, so an undo never overwrites a later edit; undoing the undo redoes the change.
-    /// Throws `.notFound` when the change isn't in any history on this device.
+    /// Throws `.notFound` when the change isn't in any history on this device. Take the id from
+    /// `history(space:collection:id:)`: a write that went again after a refusal has a new one.
     public func undo(changeID: Data) async throws -> Undone {
         var req = Teisync_Client_V1_UndoRequest()
         req.changeID = changeID
@@ -2306,7 +2307,8 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.changes
     }
 
-    /// The changes the server refused for good, with its code and reason.
+    /// The changes the server refused for good, with its code and reason. A write that went again after a refusal has
+    /// a new id.
     public func couldntSync() async throws -> [CouldntSync] {
         let reply: Teisync_Client_V1_CouldntSyncReply =
             try await call(.couldntSync, Teisync_Client_V1_CouldntSyncRequest())
@@ -2359,7 +2361,8 @@ public final class TeisyncClient: @unchecked Sendable {
 
     /// This device's `first_wins` writes that lost to an earlier one in the server's order, oldest first, so the app
     /// can tell the person ("that name was taken"). `changes()` names the changes in `lostClaims` as it happens; this
-    /// list keeps them until `dismissLostClaims(_:)`. A write still pending shows as written, tentatively. Local.
+    /// list keeps them until `dismissLostClaims(_:)`. A write still pending shows as written, tentatively. A write that
+    /// went again after a refusal has a new id. Local.
     public func lostClaims() async throws -> [LostClaim] {
         let reply: Teisync_Client_V1_LostClaimsReply =
             try await call(.lostClaims, Teisync_Client_V1_LostClaimsRequest())
@@ -2415,7 +2418,8 @@ public final class TeisyncClient: @unchecked Sendable {
 
     /// Drops pending changes (`LocalChange.changeID` from `pending()`) and undoes them on this device, at the person's
     /// request: what they touched goes back to what the server confirmed plus the changes still pending. Ids no longer
-    /// pending are skipped. A change already on its way may still reach the server: `stop()` first to be sure. Local.
+    /// pending are skipped, so take them from the newest list: a write that went again after a refusal has a new id. A
+    /// change already on its way may still reach the server: `stop()` first, then read `pending()`, to be sure. Local.
     public func discardPending(_ changes: [Data]) async throws {
         var req = Teisync_Client_V1_DiscardPendingRequest()
         req.changes = changes

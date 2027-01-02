@@ -2199,7 +2199,7 @@ message CouldntSyncReply {
   repeated CouldntSync changes = 1;
 }
 
-// A change the server refused.
+// A change the server refused. A write that went again after a refusal has a new id.
 message CouldntSync {
   // The change.
   LocalChange change = 1;
@@ -2255,7 +2255,8 @@ message LostClaimsReply {
 
 // One first_wins write that lost.
 message LostClaim {
-  // The change that made it (16 bytes): the id its write returned.
+  // The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
+  // id.
   bytes change_id = 1;
   // The space (16 bytes).
   bytes space = 2;
@@ -2322,7 +2323,8 @@ message FlushRequest {
 // plus the changes still pending. Ids no longer pending are skipped. A change already on its way may still reach
 // the server: METHOD_STOP first to be sure. METHOD_CHANGES reports what changed.
 message DiscardPendingRequest {
-  // The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+  // The changes (16 bytes each; LocalChange.change_id from the newest METHOD_PENDING: a write that went again after a
+  // refusal has a new id).
   repeated bytes changes = 1;
 }
 
@@ -3740,7 +3742,7 @@ message FieldChange {
 // is as the change left it, and a counter gets the opposite add, so an undo never overwrites a later edit. NOT_FOUND
 // when the change isn't in any history here.
 message UndoRequest {
-  // The change (16 bytes), from HistoryEntry.change_id.
+  // The change (16 bytes), from HistoryEntry.change_id: a write that went again after a refusal has a new id.
   bytes change_id = 1;
 }
 

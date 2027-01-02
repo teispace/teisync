@@ -7,7 +7,7 @@ package com.teispace.teisync.proto.client.v1;
 
 /**
  * <pre>
- * A change the server refused.
+ * A change the server refused. A write that went again after a refusal has a new id.
  * </pre>
  *
  * Protobuf type {@code teisync.client.v1.CouldntSync}
@@ -309,7 +309,7 @@ public  final class CouldntSync extends
 
   /**
    * <pre>
-   * A change the server refused.
+   * A change the server refused. A write that went again after a refusal has a new id.
    * </pre>
    *
    * Protobuf type {@code teisync.client.v1.CouldntSync}

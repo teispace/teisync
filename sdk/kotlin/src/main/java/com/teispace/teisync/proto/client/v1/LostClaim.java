@@ -30,7 +30,8 @@ public  final class LostClaim extends
   private com.google.protobuf.ByteString changeId_;
   /**
    * <pre>
-   * The change that made it (16 bytes): the id its write returned.
+   * The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
+   * id.
    * </pre>
    *
    * <code>bytes change_id = 1;</code>
@@ -42,7 +43,8 @@ public  final class LostClaim extends
   }
   /**
    * <pre>
-   * The change that made it (16 bytes): the id its write returned.
+   * The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
+   * id.
    * </pre>
    *
    * <code>bytes change_id = 1;</code>
@@ -55,7 +57,8 @@ public  final class LostClaim extends
   }
   /**
    * <pre>
-   * The change that made it (16 bytes): the id its write returned.
+   * The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
+   * id.
    * </pre>
    *
    * <code>bytes change_id = 1;</code>
@@ -552,7 +555,8 @@ public  final class LostClaim extends
 
     /**
      * <pre>
-     * The change that made it (16 bytes): the id its write returned.
+     * The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
+     * id.
      * </pre>
      *
      * <code>bytes change_id = 1;</code>
@@ -564,7 +568,8 @@ public  final class LostClaim extends
     }
     /**
      * <pre>
-     * The change that made it (16 bytes): the id its write returned.
+     * The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
+     * id.
      * </pre>
      *
      * <code>bytes change_id = 1;</code>
@@ -578,7 +583,8 @@ public  final class LostClaim extends
     }
     /**
      * <pre>
-     * The change that made it (16 bytes): the id its write returned.
+     * The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
+     * id.
      * </pre>
      *
      * <code>bytes change_id = 1;</code>

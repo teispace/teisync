@@ -991,8 +991,8 @@ impl Client {
     }
 
     /// Undoes a change in a record's history with a new change that syncs like any write: fields back to their
-    /// earlier values, a create to Trash, a delete restored. What changed again since is left alone and listed. See
-    /// [`Store::undo`].
+    /// earlier values, a create to Trash, a delete restored. What changed again since is left alone and listed. Take
+    /// the id from [`Client::history`]: a write that went again after a refusal has a new one. See [`Store::undo`].
     pub fn undo(&self, change: ChangeId) -> Result<Undone, Error> {
         let out = self.store.lock().unwrap_or_else(PoisonError::into_inner).undo(change)?;
         if let (Some(_), Some(space)) = (out.change, out.space) {

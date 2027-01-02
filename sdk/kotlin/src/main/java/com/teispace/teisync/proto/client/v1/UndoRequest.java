@@ -29,7 +29,7 @@ public  final class UndoRequest extends
   private com.google.protobuf.ByteString changeId_;
   /**
    * <pre>
-   * The change (16 bytes), from HistoryEntry.change_id.
+   * The change (16 bytes), from HistoryEntry.change_id: a write that went again after a refusal has a new id.
    * </pre>
    *
    * <code>bytes change_id = 1;</code>
@@ -41,7 +41,7 @@ public  final class UndoRequest extends
   }
   /**
    * <pre>
-   * The change (16 bytes), from HistoryEntry.change_id.
+   * The change (16 bytes), from HistoryEntry.change_id: a write that went again after a refusal has a new id.
    * </pre>
    *
    * <code>bytes change_id = 1;</code>
@@ -54,7 +54,7 @@ public  final class UndoRequest extends
   }
   /**
    * <pre>
-   * The change (16 bytes), from HistoryEntry.change_id.
+   * The change (16 bytes), from HistoryEntry.change_id: a write that went again after a refusal has a new id.
    * </pre>
    *
    * <code>bytes change_id = 1;</code>
@@ -171,7 +171,7 @@ public  final class UndoRequest extends
 
     /**
      * <pre>
-     * The change (16 bytes), from HistoryEntry.change_id.
+     * The change (16 bytes), from HistoryEntry.change_id: a write that went again after a refusal has a new id.
      * </pre>
      *
      * <code>bytes change_id = 1;</code>
@@ -183,7 +183,7 @@ public  final class UndoRequest extends
     }
     /**
      * <pre>
-     * The change (16 bytes), from HistoryEntry.change_id.
+     * The change (16 bytes), from HistoryEntry.change_id: a write that went again after a refusal has a new id.
      * </pre>
      *
      * <code>bytes change_id = 1;</code>
@@ -197,7 +197,7 @@ public  final class UndoRequest extends
     }
     /**
      * <pre>
-     * The change (16 bytes), from HistoryEntry.change_id.
+     * The change (16 bytes), from HistoryEntry.change_id: a write that went again after a refusal has a new id.
      * </pre>
      *
      * <code>bytes change_id = 1;</code>

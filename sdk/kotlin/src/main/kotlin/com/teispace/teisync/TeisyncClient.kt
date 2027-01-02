@@ -1438,7 +1438,10 @@ public class TeisyncClient(
         return PendingReply.parseFrom(call(Method.METHOD_PENDING, request)).changesList
     }
 
-    /** The changes the server refused for good, with its code and reason. */
+    /**
+     * The changes the server refused for good, with its code and reason. A write that went again after a refusal has a
+     * new id.
+     */
     public suspend fun couldntSync(): List<CouldntSync> =
         CouldntSyncReply.parseFrom(call(Method.METHOD_COULDNT_SYNC, couldntSyncRequest {})).changesList
 
@@ -1488,7 +1491,8 @@ public class TeisyncClient(
     /**
      * This device's `first_wins` writes that lost to an earlier one in the server's order, oldest first, so the app
      * can tell the person ("that name was taken"). [changes] names the changes in `lostClaimsList` as it happens;
-     * this list keeps them until [dismissLostClaims]. A write still pending shows as written, tentatively. Local.
+     * this list keeps them until [dismissLostClaims]. A write still pending shows as written, tentatively. A write
+     * that went again after a refusal has a new id. Local.
      */
     public suspend fun lostClaims(): List<LostClaim> =
         LostClaimsReply.parseFrom(call(Method.METHOD_LOST_CLAIMS, lostClaimsRequest {})).claimsList
@@ -1516,7 +1520,8 @@ public class TeisyncClient(
     /**
      * Drops pending changes (`LocalChange.changeId` from [pending]) and undoes them on this device, at the person's
      * request: what they touched goes back to what the server confirmed plus the changes still pending. Ids no longer
-     * pending are skipped. A change already on its way may still reach the server: [stop] first to be sure. Local.
+     * pending are skipped, so take them from the newest list: a write that went again after a refusal has a new id. A
+     * change already on its way may still reach the server: [stop] first, then read [pending], to be sure. Local.
      */
     public suspend fun discardPending(changes: List<ByteString>) {
         call(Method.METHOD_DISCARD_PENDING, discardPendingRequest { this.changes.addAll(changes) })
@@ -1672,7 +1677,8 @@ public class TeisyncClient(
      * Undoes a change from [history] with a new change that syncs like any write: fields back to their earlier values, a
      * create to Trash, a delete restored. A field that changed again since stays as it is and is listed in `skippedList`,
      * so an undo never overwrites a later edit; undoing the undo redoes the change. Throws [TeisyncException] with
-     * `ERROR_CODE_NOT_FOUND` when the change isn't in any history on this device.
+     * `ERROR_CODE_NOT_FOUND` when the change isn't in any history on this device. Take the id from [history]: a write
+     * that went again after a refusal has a new one.
      */
     public suspend fun undo(changeId: ByteString): Undone =
         UndoReply.parseFrom(call(Method.METHOD_UNDO, undoRequest { this.changeId = changeId }))

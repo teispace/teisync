@@ -21,7 +21,7 @@ use crate::{ChangeTags, Store, StoreError};
 #[derive(Clone, PartialEq, Debug)]
 #[non_exhaustive]
 pub struct LostClaim {
-    /// The change that made the claim (the id a write returned).
+    /// The change that made the claim (the id a write returned). A write that went again after a refusal has a new id.
     pub change: ChangeId,
     /// The space.
     pub space: SpaceId,

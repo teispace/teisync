@@ -884,7 +884,7 @@ impl Store {
         Ok((pending, u64::try_from(refused).unwrap_or(0)))
     }
 
-    /// Changes the server refused: (change, code, message).
+    /// Changes the server refused: (change, code, message). A write that went again after a refusal has a new id.
     pub fn couldnt_sync(&self) -> Result<Vec<(ChangeSet, String, String)>, StoreError> {
         let mut st = self.conn.prepare_cached("SELECT body, code, message FROM _ts_couldnt_sync")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?)))?;
