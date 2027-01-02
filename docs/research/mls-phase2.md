@@ -286,7 +286,8 @@ scheduled phase-1 rotation (§7.4, §7.5) as the post-quantum anchor.
   post-quantum one, or an invitation without history (whose key the invitee then holds as its anchor, with no
   history). Any member's device may commit, so a revocation by a non-admin works as in phase 1.
 - **The SDK's background task** posts this device's key packages, fetches the trees it needs to join, uploads the
-  trees of the epochs it committed, and, on an admin's device, switches a space above the threshold and runs the
+  trees of the epochs it committed (and, when the server lacks them, of those another device of its account did), and,
+  on an admin's device, switches a space above the threshold and runs the
   scheduled phase-1 rotation (the timer starts when a device first sees the newest phase-1 epoch); any device in the
   group adds waiting devices (an admin's any account's, others their own account's) and warms its block of the tree.
 
@@ -320,6 +321,19 @@ that group info is waited for as long as a welcome's, across restarts; then the 
 whose account isn't a member any more asks for none (the server gives it none), nor does one while the log owes an
 epoch. The external joiner posts the new epoch's group info and uploads its tree like any committer. A device keeps the tree of each epoch it committed
 in its key store until the upload went through (it survives a restart), and uploads it right after the commit's post.
+A committer that goes away before that (revoked, offline, wiped) never does. The server takes the tree from any device of
+its account, so each of these that takes the commit keeps the epoch's tree in its key store too. 30 s later (5 s more
+for each of the account's devices before it in the group) it asks the server once, with `HEAD`, whether it has the tree,
+and uploads its copy if not; the copy goes once the server has the tree or wants none. A failure is tried again as the
+task's others are; with nothing kept it asks for nothing. After a restart it waits for its turn only (5 s at least, for
+the log to catch up), not the 30 s. The account's first 16 devices in the group do this, revoked ones not counted. Once
+the log names the committer revoked they ask at once, and so, seconds later, does any other device of the account that
+was still at the committer's epoch then. The trees a device keeps for the server, of its own commits too, are of the newest
+16 epochs of the space's log (what the server keeps) and at most 24 MiB in all (at 12,500 leaves the newest five), the
+oldest dropped first, and copies of other devices' trees before those it owes the server; the newest one stays,
+whatever its size. After a server restore, which may have lost the commit, a kept tree is neither asked for nor
+uploaded until the log read again shows that commit, by its hash; it goes when the log has another one for its epoch,
+or at once when an earlier build kept it without the hash.
 A device takes only a welcome that names its own key package, and only the first.
 
 The cost moves to the committer's upload (4.3 MB at 12,500 leaves, about 100 KB at the 200-member switch). Uploading
@@ -387,7 +401,7 @@ the roughly 4x of a mid-range phone.
   package, can't read the space's MLS epochs until it is added; the switch doesn't wait for every device.
 - A device keeps each commit it posts in its key store until the key log settles the epoch: the group's next state and
   the tree pages it changes. A restart, or a post whose answer was lost and that the device tries again, so doesn't
-  lose the commit the log took (its device alone can upload the epoch's tree). Once the server took one it refuses the
+  lose the commit the log took (only its account's devices can upload the epoch's tree). Once the server took one it refuses the
   others for that epoch, so tries whose outcome isn't known pile up only while it doesn't answer: the SDK posts another
   only when it does, and a device keeps at most eight, the first always. The simulation does both. A commit goes once
   the log has another entry in its place. A device takes its own back by the checks every member makes, and stores the
@@ -425,6 +439,7 @@ step meanwhile). Now:
   - A device out of step posts no external commit while the group still has a leaf the log doesn't keep (a device revoked in a phase-1 epoch): it can't take that leaf out, so every member refused the commit, fell out of step too, and all joined again without end. Any member's device now takes such leaves out (an admin's and the group's first at once, the others in turn, seconds later, if they are still there); the device joins from the group info that comes with it.
   - Nor does it post one once the log started a newer epoch than the group info's whose commit or key isn't here yet: the `Rotate` comes first, maybe in an earlier page, and a join built from the older group puts every other device out of step. A phase-1 epoch's key without a commit shows that the group stayed as it was. The usual seeds (1–1000) make no external join at all; `Config::out_of_step` puts devices out of step, with nothing written in that space, as such a device never gets the keys of the epochs it missed.
   - The SDK tells its engine about keys gained when a fetched tree completes a join.
+  - A device added by a commit whose author was revoked before it uploaded the epoch's tree waited for that tree for good, or joined by an external commit without the keys of the epochs between. Another device of the author's account that took the commit uploads the tree now, a little later, if the server has none by then (8.3): also when other commits came in between, and when the author is only offline. Where no such device comes online within the 10 minutes, or the account has no other device in the group, the added device still joins by an external commit, without those keys.
 - **Devices.** `check_commit` and `check_leaves` treat a device the log names revoked as no device of the group: every
   commit after the entry removes it, no add or external commit brings it back, and a welcome into a group that keeps
   it doesn't check out. Key packages of such devices are dropped. A device named there posts no key package and asks

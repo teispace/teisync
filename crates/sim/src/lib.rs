@@ -1495,8 +1495,9 @@ impl Sim {
 
     /// The MLS control plane, as the SDK's background task runs it (`Keys::mls`): devices post their key packages,
     /// fetch the ratchet trees they wait for (and join, or post an external commit), upload the trees of the epochs
-    /// they committed, and post the commits that add waiting devices, warm the tree or publish a revocation; the
-    /// admin's device switches the MLS space; any device starts an epoch a revocation or a leave left owed.
+    /// they committed (and those of their account's other devices the server lacks when their turn comes), and post the
+    /// commits that add waiting devices, warm the tree or publish a revocation; the admin's device switches the MLS
+    /// space; any device starts an epoch a revocation or a leave left owed.
     fn mls_control(&mut self) -> R<()> {
         let Some(space) = self.mls else { return Ok(()) };
         if self.server.is_none() {
@@ -1520,25 +1521,7 @@ impl Sim {
                     d.ring.mls_key_package_posted(&mut d.store, s).map_err(err("posted"))?;
                 }
             }
-            for (s, epoch) in self.devs[i].ring.mls_uploads() {
-                let server = self.server.as_ref().ok_or("no server")?;
-                let d = &self.devs[i];
-                let Some(tree) = d.ring.mls_tree_bytes(&d.store, s, epoch).map_err(err("tree bytes"))? else {
-                    continue;
-                };
-                let r = self.rt.block_on(server.post_mls_tree(self.tenant, account, s, epoch, tree));
-                // Taken, or refused for good (no longer the epoch's committer, say): either way it's done.
-                let done = match &r {
-                    Ok(()) => true,
-                    Err(e) => {
-                        !matches!(e.kind(), teisync_foundation::ErrorKind::Retry | teisync_foundation::ErrorKind::Io)
-                    }
-                };
-                if done {
-                    let d = &mut self.devs[i];
-                    d.ring.mls_tree_uploaded(&mut d.store, s, epoch).map_err(err("uploaded"))?;
-                }
-            }
+            self.mls_owed_trees(i, account)?;
             for (s, epoch) in self.devs[i].ring.mls_trees_wanted() {
                 let server = self.server.as_ref().ok_or("no server")?;
                 let Ok(tree) = self.rt.block_on(server.mls_tree(self.tenant, account, s, epoch)) else { continue };
@@ -1588,6 +1571,44 @@ impl Sim {
                 && let Some(events) = self.devs[i].ring.mls_commit_events(space, now).map_err(err("commit"))?
             {
                 self.report.mls_commits += u64::from(self.post_mls(i, space, &events)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Device `i` uploads the trees it owes the server: of the epochs it committed, and of those another device of its
+    /// account did, if the server has none when this device's turn comes to ask.
+    fn mls_owed_trees(&mut self, i: usize, account: AccountId) -> R<()> {
+        let now = self.now();
+        for (s, epoch) in self.devs[i].ring.mls_trees_to_check(now) {
+            let server = self.server.as_ref().ok_or("no server")?;
+            let there = match self.rt.block_on(server.mls_tree(self.tenant, account, s, epoch)) {
+                Ok(tree) => tree.is_some(),
+                Err(e)
+                    if matches!(e.kind(), teisync_foundation::ErrorKind::Retry | teisync_foundation::ErrorKind::Io) =>
+                {
+                    continue;
+                }
+                Err(_) => true,
+            };
+            let d = &mut self.devs[i];
+            d.ring.mls_tree_checked(&mut d.store, s, epoch, there).map_err(err("tree checked"))?;
+        }
+        for (s, epoch) in self.devs[i].ring.mls_uploads() {
+            let server = self.server.as_ref().ok_or("no server")?;
+            let d = &self.devs[i];
+            let Some(tree) = d.ring.mls_tree_bytes(&d.store, s, epoch).map_err(err("tree bytes"))? else {
+                continue;
+            };
+            let r = self.rt.block_on(server.post_mls_tree(self.tenant, account, s, epoch, tree));
+            // Taken, or refused for good (no longer the epoch's committer, say): either way it's done.
+            let done = match &r {
+                Ok(()) => true,
+                Err(e) => !matches!(e.kind(), teisync_foundation::ErrorKind::Retry | teisync_foundation::ErrorKind::Io),
+            };
+            if done {
+                let d = &mut self.devs[i];
+                d.ring.mls_tree_uploaded(&mut d.store, s, epoch).map_err(err("uploaded"))?;
             }
         }
         Ok(())

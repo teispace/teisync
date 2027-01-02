@@ -1630,6 +1630,8 @@ impl StoreKeyring {
             })
             .unwrap_or_default();
         for &space in spaces.iter().chain(&left) {
+            #[cfg(feature = "mls")]
+            self.mls_rewound(store, space)?;
             store.keyring_rewind(space, Seq::ZERO, None)?;
         }
         self.write(|s| {
@@ -1831,6 +1833,8 @@ impl StoreKeyring {
         let mut kept = self.read(|s| s.set_aside.clone()).unwrap_or_default();
         kept.extend(sealed.into_iter().map(|(e, b)| (space, [&e.to_be_bytes()[..], &b].concat())));
         store.set_keyring_secret(SET_ASIDE, &parked_bytes(&kept))?;
+        #[cfg(feature = "mls")]
+        self.mls_rewound(store, space)?;
         store.keyring_rewind(space, Seq::ZERO, Some(fork))?;
         for e in &branch.entries()[from..] {
             let bytes = KeyPayload::Member(e.clone()).to_bytes().map_err(|_| corrupt_log())?;
