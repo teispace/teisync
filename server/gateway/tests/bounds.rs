@@ -2,7 +2,7 @@
 //! the server's memory, and live subscriptions per connection are capped.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use teisync_auth::{KeySource, StaticKey, TenantAuthenticator, TenantConfig, acco
 use teisync_bus::MemoryBus;
 use teisync_client::{About, Action, Event, Incoming, Outgoing, SnapshotPos, SyncEngine};
 use teisync_foundation::{
-    BucketPos, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq,
+    AccountId, BucketPos, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq,
     SystemClock, TenantId,
 };
 use teisync_gateway::{Bounds, Gateway, router};
@@ -1453,7 +1453,22 @@ async fn an_ask_cut_short_twice_goes_on_after_its_pages() {
         let create = |m| Op::Create { coll: CollectionId(1), rec: RecordId::new_v7(1000 * n + m), fields: vec![] };
         f.gw.server.write_as_server(f.tenant, space, (0..3).map(create).collect()).await.unwrap();
     }
-    let (mut ws, mut codec) = raw(&f).await;
+    // The server may have sent every page before this takes the memory again: then once more, from another device.
+    for _ in 0..20 {
+        let (got, cuts) = ask_cut_short(&f, account).await;
+        let once: BTreeSet<_> = got.iter().collect();
+        assert_eq!((got.len(), once.len() as u64), (once.len(), 3 * SPACES), "after {cuts} cuts");
+        if cuts == 2 {
+            return;
+        }
+    }
+    panic!("no ask was cut short twice");
+}
+
+/// The rows an ask of everything gets from a new device, whose account has no memory left for a while at the first ones,
+/// and again at the first ones after the pause that makes; and how many such pauses there were.
+async fn ask_cut_short(f: &Fixture, account: AccountId) -> (Vec<RecordId>, u32) {
+    let (mut ws, mut codec) = raw(f).await;
     assert!(matches!(next(&mut ws, &mut codec).await, Some(Incoming::Welcome { .. })));
     let ask = Outgoing::Subscribe {
         id: 1,
@@ -1464,22 +1479,24 @@ async fn an_ask_cut_short_twice_goes_on_after_its_pages() {
         positions: Vec::new(),
     };
     send(&mut ws, &mut codec, ask).await;
-    let (mut got, mut cuts, mut last) = (Vec::new(), 0, std::time::Instant::now());
+    let (mut got, mut cuts, mut gone, mut last) = (Vec::new(), 0, false, std::time::Instant::now());
     loop {
         let m = next(&mut ws, &mut codec).await.unwrap();
-        // Rows again after the pause of a cut, or the first ones: memory goes.
-        let paused = last.elapsed() > Duration::from_millis(700);
+        // The server paused since the memory was gone (pages it had sent before come first): a cut.
+        let paused = gone && last.elapsed() > Duration::from_millis(500);
+        gone &= !paused;
+        cuts += u32::from(paused);
         last = std::time::Instant::now();
         match m {
             Incoming::Rows { records, reset, .. } => {
                 assert!(!reset);
                 got.extend(records.iter().map(|r| r.id));
                 if cuts < 2 && (got.len() == 1 || paused) {
-                    cuts += 1;
                     let taken = f.gw.server.reads().reserve(ReadBy::Account(f.tenant, account), u64::MAX).await;
                     if let Ok(taken) = taken {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         drop(taken);
+                        gone = true;
                     }
                     last = std::time::Instant::now();
                 }
@@ -1488,11 +1505,7 @@ async fn an_ask_cut_short_twice_goes_on_after_its_pages() {
             m => assert!(!matches!(m, Incoming::Error { .. } | Incoming::StreamError { .. }), "{m:?}"),
         }
     }
-    assert_eq!(cuts, 2);
-    let came = got.len();
-    got.sort_unstable();
-    got.dedup();
-    assert_eq!((came, got.len() as u64), (got.len(), 3 * SPACES));
+    (got, cuts)
 }
 
 /// A first ask the server can't answer for now is answered a little later, on the same connection, and so is one that
