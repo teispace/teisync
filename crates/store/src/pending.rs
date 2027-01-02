@@ -58,6 +58,12 @@ impl Store {
         Ok(self.outbox()?.len())
     }
 
+    /// Whether writes of `space` wait for the server. One discarded since doesn't count: the empty change that keeps its
+    /// turn ([`Store::discard_pending`]) holds nothing of it.
+    pub fn writes_wait(&self, space: SpaceId) -> Result<bool, StoreError> {
+        Ok(self.pending_within(space, usize::MAX, usize::MAX)?.iter().any(|cs| !is_discarded(cs)))
+    }
+
     /// Discards pending changes and undoes them here: what they touched goes back to the confirmed state plus the
     /// changes still pending. Each keeps its turn in the upload order as an empty change, so the ones after it
     /// still go. Ids that aren't pending (already synced, refused, discarded, or unknown) are skipped, so take them

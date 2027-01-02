@@ -1164,7 +1164,8 @@ impl SyncEngine {
                 self.open_run(space, &writers, changes.into_iter())
             };
             run.held.clear();
-            if !run.opened.is_empty() {
+            // (Plain ones: the space was private here for a while.)
+            if !run.opened.is_empty() || !run.plain.is_empty() {
                 self.take_run(store, space, &run)?;
             }
         }

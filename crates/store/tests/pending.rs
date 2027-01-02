@@ -95,6 +95,7 @@ fn discard_undoes_the_change_and_keeps_the_rest() {
     let (fresh, created) = s.write(space, |w| w.create("task", [("name", "New".into())])).unwrap();
     let ((), pref) = s.write(space, |w| w.kv_put("prefs", b"units", "km", None)).unwrap();
     assert_eq!(s.pending_count().unwrap(), 4);
+    assert!(s.writes_wait(space).unwrap() && !s.writes_wait(SpaceId::new_v7(2)).unwrap());
 
     let tags = s.discard_pending(&[rename.unwrap(), created.unwrap(), pref.unwrap(), ChangeId::new_random()]).unwrap();
     assert!(!tags.is_empty());
@@ -110,6 +111,12 @@ fn discard_undoes_the_change_and_keeps_the_rest() {
     let outbox = s.pending(space, 10).unwrap();
     assert_eq!(outbox.iter().map(|c| c.device_seq.0).collect::<Vec<_>>(), vec![2, 3, 4, 5]);
     assert!(outbox.iter().filter(|c| c.change_id != count.unwrap()).all(|c| c.ops.is_empty() && c.mutation.is_none()));
+
+    assert!(s.writes_wait(space).unwrap(), "the one left");
+    let mut other = device();
+    let ((), only) = other.write(space, |w| w.kv_put("prefs", b"units", "km", None)).unwrap();
+    other.discard_pending(&[only.unwrap()]).unwrap();
+    assert!(!other.writes_wait(space).unwrap() && !other.pending(space, 1).unwrap().is_empty());
 
     // Discarding again, or what already synced, does nothing.
     assert!(s.discard_pending(&[rename.unwrap()]).unwrap().is_empty());
