@@ -1562,6 +1562,12 @@ impl Keys {
                         break;
                     }
                 }
+                // A change that met this post as a conflict goes on from here: the copies of these events on the sync
+                // connection are skipped, so they don't tell it. Not when they didn't all apply (see above, or the account
+                // moved to another root key): a change built now could lack the newest key.
+                if self.ring.key_cursor(space) == Some(Seq(last)) {
+                    self.received.send_modify(|n| *n = n.wrapping_add(1));
+                }
                 changed
             } else {
                 // Another event came first: these arrive through the sync connection. Until they're applied a
@@ -3188,6 +3194,128 @@ mod tests {
         // A space with nothing held and nothing to move is done at once.
         let r = keys.rekey_space(SpaceId::new_v7(2), &[], tokio::time::Instant::now()).await;
         assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// A change meets a post of this device's own background work, whose answer comes before or after the conflict.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_change_that_met_this_devices_own_post_is_built_again_once_that_applied() {
+        use tokio::io::AsyncWriteExt;
+        async fn answer(s: &mut tokio::net::TcpStream, status: &str, body: &str) {
+            let head =
+                format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            s.write_all(head.as_bytes()).await.unwrap();
+        }
+        for conflict_first in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (keys, _) = offline_keys();
+            let mut keys = Arc::into_inner(keys).unwrap();
+            keys.url = format!("http://{}", listener.local_addr().unwrap());
+            registered(&keys).await;
+            let space = SpaceId::new_v7(1);
+            take(&keys.ring, &mut keys.store.lock().unwrap(), space, &keys.ring.create_events(space, 1).unwrap());
+            let cards = [(); 2]
+                .map(|()| teisync_crypto::delivery::AccountCard::new(&AccountKeys::generate().unwrap()).unwrap());
+            let own = keys.ring.add_events(space, &cards[0], 2).unwrap();
+            let at = keys.ring.key_cursor(space).unwrap().0;
+            let seqs = |from: u64, n: usize| json!({ "seqs": (from + 1..=from + n as u64).collect::<Vec<_>>() });
+            let (sent, goes) = tokio::sync::oneshot::channel();
+            let server = async {
+                let (mut first, _) = listener.accept().await.unwrap();
+                request_body(&mut first).await;
+                sent.send(()).unwrap();
+                let (mut second, _) = listener.accept().await.unwrap();
+                request_body(&mut second).await;
+                if conflict_first {
+                    answer(&mut second, "409 Conflict", "{}").await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                answer(&mut first, "200 OK", &seqs(at, own.len()).to_string()).await;
+                while keys.ring.key_cursor(space) == Some(Seq(at)) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if !conflict_first {
+                    answer(&mut second, "409 Conflict", "{}").await;
+                }
+                let (mut third, _) = listener.accept().await.unwrap();
+                let body: serde_json::Value = serde_json::from_str(&request_body(&mut third).await).unwrap();
+                let n = body["events"].as_array().unwrap().len();
+                answer(&mut third, "200 OK", &seqs(at + own.len() as u64, n).to_string()).await;
+            };
+            let change = async {
+                goes.await.unwrap();
+                keys.change(space, || Ok(keys.ring.add_events(space, &cards[1], 2)?)).await
+            };
+            let all = async {
+                tokio::select! {
+                    (posted, changed) = async { tokio::join!(keys.post(space, own.clone()), change) } => (posted, changed),
+                    () = async { server.await; std::future::pending().await } => unreachable!(),
+                }
+            };
+            let (posted, changed) = all.await;
+            assert!(posted.is_ok() && changed.is_ok(), "conflict first: {conflict_first}, {posted:?}, {changed:?}");
+            let members = keys.ring.members(space);
+            assert!(cards.iter().all(|c| members.iter().any(|(who, _)| *who == c.identity())), "{members:?}");
+        }
+    }
+
+    /// A change goes on after a post of this device's only when its events applied here: not when the device took a restored
+    /// server's log with it, which it reads from the start first, nor once the account moved to another root key.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_post_of_this_device_counts_as_received_once_it_applied() {
+        let space = SpaceId::new_v7(1);
+        for case in ["applies", "takes a log", "moved"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let account = Arc::new(AccountKeys::generate().unwrap());
+            let (keys, _) = offline_keys_of(account.clone());
+            let mut keys = Arc::into_inner(keys).unwrap();
+            keys.url = format!("http://{}", listener.local_addr().unwrap());
+            registered(&keys).await;
+            let cards = [(); 2]
+                .map(|()| teisync_crypto::delivery::AccountCard::new(&AccountKeys::generate().unwrap()).unwrap());
+            let mut log = keys.ring.create_events(space, 1).unwrap();
+            take(&keys.ring, &mut keys.store.lock().unwrap(), space, &log);
+            let add = keys.ring.add_events(space, &cards[0], 2).unwrap();
+            take(&keys.ring, &mut keys.store.lock().unwrap(), space, &add);
+            log.extend(add);
+            if case == "takes a log" {
+                // The restored server lacks the removal this device saw, and has an entry of another device instead.
+                let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+                let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+                let other = StoreKeyring::open(&mut store, account.clone()).unwrap();
+                take(&other, &mut store, space, &log);
+                log.extend(other.add_events(space, &cards[1], 2).unwrap());
+                let remove = keys.ring.remove_events(space, cards[0].identity()).unwrap();
+                let mut store = keys.store.lock().unwrap();
+                take(&keys.ring, &mut store, space, &remove);
+                keys.ring.restore(&mut store).unwrap();
+                take(&keys.ring, &mut store, space, &log);
+                keys.ring.caught_up(&mut store, space).unwrap();
+                assert_eq!(keys.ring.removal_requests(), [(space, cards[0].identity())]);
+            }
+            let own = match case {
+                "takes a log" => keys.ring.remove_events(space, cards[0].identity()).unwrap(),
+                _ => keys.ring.add_events(space, &cards[1], 2).unwrap(),
+            };
+            if case == "moved" {
+                let new = AccountKeys::generate().unwrap();
+                let link = IdentityLink::new(keys.ring.account(), &new, 1).unwrap();
+                keys.ring.adopt_identity(&mut keys.store.lock().unwrap(), &new, &link).unwrap();
+            }
+            let logs = Arc::new(Mutex::new(KeyLogs::default()));
+            logs.lock().unwrap().logs.insert(space, log.clone());
+            key_server(listener, logs);
+            let received = keys.received.subscribe();
+            keys.post(space, own.clone()).await.unwrap();
+            let at = match case {
+                "applies" => log.len() + own.len(),
+                "takes a log" => 0,
+                _ => log.len(),
+            };
+            assert_eq!(keys.ring.key_cursor(space), Some(Seq(at as u64)), "{case}");
+            assert_eq!(received.has_changed().unwrap(), case == "applies", "{case}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
