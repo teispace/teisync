@@ -1561,6 +1561,9 @@ impl Keys {
                         break;
                     }
                 }
+                // A change that met this post as a conflict goes on from here: the copies of these events on the sync
+                // connection are skipped, so they don't tell it.
+                self.received.send_modify(|n| *n = n.wrapping_add(1));
                 changed
             } else {
                 // Another event came first: these arrive through the sync connection. Until they're applied a
@@ -3187,6 +3190,69 @@ mod tests {
         // A space with nothing held and nothing to move is done at once.
         let r = keys.rekey_space(SpaceId::new_v7(2), &[], tokio::time::Instant::now()).await;
         assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// A change meets a post of this device's own background work, whose answer comes before or after the conflict.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_change_that_met_this_devices_own_post_is_built_again_once_that_applied() {
+        use tokio::io::AsyncWriteExt;
+        async fn answer(s: &mut tokio::net::TcpStream, status: &str, body: &str) {
+            let head =
+                format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            s.write_all(head.as_bytes()).await.unwrap();
+        }
+        for conflict_first in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (keys, _) = offline_keys();
+            let mut keys = Arc::into_inner(keys).unwrap();
+            keys.url = format!("http://{}", listener.local_addr().unwrap());
+            registered(&keys).await;
+            let space = SpaceId::new_v7(1);
+            take(&keys.ring, &mut keys.store.lock().unwrap(), space, &keys.ring.create_events(space, 1).unwrap());
+            let cards = [(); 2]
+                .map(|()| teisync_crypto::delivery::AccountCard::new(&AccountKeys::generate().unwrap()).unwrap());
+            let own = keys.ring.add_events(space, &cards[0], 2).unwrap();
+            let at = keys.ring.key_cursor(space).unwrap().0;
+            let seqs = |from: u64, n: usize| json!({ "seqs": (from + 1..=from + n as u64).collect::<Vec<_>>() });
+            let (sent, goes) = tokio::sync::oneshot::channel();
+            let server = async {
+                let (mut first, _) = listener.accept().await.unwrap();
+                request_body(&mut first).await;
+                sent.send(()).unwrap();
+                let (mut second, _) = listener.accept().await.unwrap();
+                request_body(&mut second).await;
+                if conflict_first {
+                    answer(&mut second, "409 Conflict", "{}").await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                answer(&mut first, "200 OK", &seqs(at, own.len()).to_string()).await;
+                while keys.ring.key_cursor(space) == Some(Seq(at)) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                if !conflict_first {
+                    answer(&mut second, "409 Conflict", "{}").await;
+                }
+                let (mut third, _) = listener.accept().await.unwrap();
+                let body: serde_json::Value = serde_json::from_str(&request_body(&mut third).await).unwrap();
+                let n = body["events"].as_array().unwrap().len();
+                answer(&mut third, "200 OK", &seqs(at + own.len() as u64, n).to_string()).await;
+            };
+            let change = async {
+                goes.await.unwrap();
+                keys.change(space, || Ok(keys.ring.add_events(space, &cards[1], 2)?)).await
+            };
+            let all = async {
+                tokio::select! {
+                    (posted, changed) = async { tokio::join!(keys.post(space, own.clone()), change) } => (posted, changed),
+                    () = async { server.await; std::future::pending().await } => unreachable!(),
+                }
+            };
+            let (posted, changed) = all.await;
+            assert!(posted.is_ok() && changed.is_ok(), "conflict first: {conflict_first}, {posted:?}, {changed:?}");
+            let members = keys.ring.members(space);
+            assert!(cards.iter().all(|c| members.iter().any(|(who, _)| *who == c.identity())), "{members:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
