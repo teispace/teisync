@@ -1622,7 +1622,11 @@ impl StoreKeyring {
         epoch: u32,
         tree: Option<&[u8]>,
     ) -> Result<Option<Vec<Vec<u8>>>, KeysError> {
-        self.mls_change(store, space, |store| self.mls_join(store, space, epoch, tree))
+        let post = self.mls_change(store, space, |store| self.mls_join(store, space, epoch, tree))?;
+        // A join brings epoch keys: those of spaces under this one that waited for them open now. When that can't be
+        // stored they open at the next key event or handshake; the join stands either way.
+        let _ = self.open_children(store);
+        Ok(post)
     }
 
     fn mls_join(
@@ -3526,6 +3530,44 @@ mod tests {
                 assert_in_step(&mut w, &mut a1, &mut b1, n, &what);
             }
         }
+    }
+
+    /// A join by a welcome brings the group's keys, and the keys of a space under it that waited for them open too.
+    #[test]
+    fn a_join_opens_the_spaces_under_the_group() {
+        for full in [false, true] {
+            opens_the_spaces_under_the_group(full);
+        }
+    }
+
+    /// `full`: the store can't take what waited. The device is in the group all the same, and the next handshake opens it.
+    fn opens_the_spaces_under_the_group(full: bool) {
+        let (mut w, mut a1, mut b1, disk) = with_store_on_disk(&Arc::new(AccountKeys::generate().unwrap()));
+        let bike = SpaceId::new_v7(10);
+        let mut log = a1.ring.create_events(bike, 1).unwrap();
+        let take = |d: &mut Dev, log: &[Vec<u8>]| {
+            let at = d.ring.key_cursor(bike).unwrap().0;
+            for (seq, e) in (1..).zip(log).skip(at as usize) {
+                d.ring.receive(&mut d.store, bike, Seq(seq), e).unwrap();
+            }
+        };
+        take(&mut a1, &log);
+        log.extend(a1.ring.attach_events(bike, w.space).unwrap());
+        take(&mut a1, &log);
+        take(&mut b1, &log);
+        assert!(key(&b1, bike, 0).is_none(), "it waits for the group's key");
+        if full {
+            disk.fail("INSERT ON _ts_meta WHEN NEW.k = 'key:parked-children'");
+        }
+        assert!(w.fetch(&mut [&mut b1]).is_empty(), "no external commit needed");
+        if full {
+            disk.heal();
+            assert!(key(&b1, w.space, 1).is_some() && key(&b1, bike, 0).is_none());
+            Keyring::granted(&b1.ring, &mut b1.store, &[]).unwrap();
+        }
+        assert!(key(&b1, bike, 0).is_some() && key(&b1, bike, 0) == key(&a1, bike, 0));
+        let n = a1.ring.log(w.space).unwrap().epoch();
+        assert_in_step(&mut w, &mut a1, &mut b1, n, "the group goes on");
     }
 
     /// A device out of the group whose key package is used up or expired, with no group info to join from: the newest
