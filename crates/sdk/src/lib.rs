@@ -1640,7 +1640,8 @@ impl Client {
     /// A space's mode is fixed: this never migrates a readable space. It fails (invalid) when the last handshake
     /// listed the space as readable or server mode. A space opened before the device knew is plain again at the
     /// handshake that tells ([`PrivateState::NotPrivateOnServer`]), unless writes made while it was private here
-    /// wait: those never go up plain. To move data into end-to-end encryption, create a private space and copy the
+    /// wait: those never go up plain. One that was private here before (this device created it, or has its key log) stays
+    /// private whatever it is listed as. To move data into end-to-end encryption, create a private space and copy the
     /// records across.
     #[cfg(feature = "private")]
     pub fn open_private_space(&self, space: SpaceId) -> Result<(), Error> {

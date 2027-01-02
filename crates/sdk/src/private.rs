@@ -1674,24 +1674,26 @@ impl Keys {
         self.ensure_registered().await?;
         let _one = self.rekeying.lock().await;
         self.ready_to_start().await?;
-        if !self.post_space(space, kind).await? {
+        // Kept before the server hears of the space, so that whatever it sends for it meets a space this device created.
+        // (If the app ends before the request goes out, nothing is ever posted: a start waits for the space to be listed.)
+        self.keep_start(space, true)?;
+        let mut made = self.post_space(space, kind).await;
+        let asked_again = matches!(made, Ok(false));
+        if asked_again {
             // No answer: it may be there. Asked again, the server takes this for a retry.
-            self.keep_start(space, true)?;
-            match self.post_space(space, kind).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(Error::Network("the server didn't say whether it created the space".into()));
+            made = self.post_space(space, kind).await;
+        }
+        match made {
+            Ok(true) => {}
+            Ok(false) => return Err(Error::Network("the server didn't say whether it created the space".into())),
+            Err(e) => {
+                // Refused, or never sent: there is no space to start. (Unless the first request may have made it.)
+                if !asked_again || !may_pass_later(&e) {
+                    self.ring.undo_start(&mut self.store.lock().unwrap_or_else(PoisonError::into_inner), space)?;
                 }
-                Err(e) => {
-                    // Refused for good: there is no space to start.
-                    if !may_pass_later(&e) {
-                        self.ring.drop_start(&mut self.store.lock().unwrap_or_else(PoisonError::into_inner), space)?;
-                    }
-                    return Err(e);
-                }
+                return Err(e);
             }
         }
-        self.keep_start(space, true)?;
         match self.post_start(space).await {
             Err(e) if may_pass_later(&e) => {
                 self.changed.notify_one();
@@ -1821,8 +1823,9 @@ impl Keys {
 
     /// Starts the key log of a space that is on the server already.
     pub(crate) async fn start_space(&self, space: SpaceId) -> Result<(), Error> {
-        self.ensure_registered().await?;
+        // First of all: nothing written there goes up plain from now on, whatever the server answers.
         self.keep_start(space, false)?;
+        self.ensure_registered().await?;
         let _one = self.rekeying.lock().await;
         self.ready_to_start().await?;
         self.post_start(space).await

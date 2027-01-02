@@ -216,8 +216,68 @@ async fn a_space_the_server_refused_leaves_no_start() {
         let space = SpaceId::new_v7(1);
         keys.create_space(space, "notes").await.unwrap_err();
         assert_eq!(!keys.ring.pending_starts().is_empty(), kept, "{answer}");
-        assert!(keys.ring.is_private(space), "{answer}");
+        assert_eq!(keys.ring.is_private(space), kept, "{answer}");
     }
+}
+
+/// Another account's log for a new space, with a key for this account, comes on the sync connection before the server
+/// answers the create: the device takes none of it, whatever the server answers then.
+#[tokio::test]
+async fn a_new_space_takes_no_other_accounts_log_while_it_is_created() {
+    let (unavailable, lost) = (Some("503 Service Unavailable"), None);
+    for (create, start) in [(None, unavailable), (None, lost), (Some(lost), unavailable), (Some(unavailable), lost)] {
+        let (keys, _) = offline_keys();
+        let mut keys = Arc::into_inner(keys).unwrap();
+        let (other, _) = offline_keys();
+        let space = SpaceId::new_v7(1);
+        let mut log = other.ring.create_events(space, 1).unwrap();
+        for (seq, e) in (1..).zip(&log) {
+            other.ring.receive(&mut other.store.lock().unwrap(), space, Seq(seq), e).unwrap();
+        }
+        log.extend(other.ring.add_events(space, &keys.ring.card().unwrap(), 2).unwrap());
+        let (ring, store, mut asked) = (keys.ring.clone(), keys.store.clone(), false);
+        start_server(&mut keys, None, move |_, line| {
+            if line.contains("/keys ") {
+                return Some(start);
+            }
+            if !line.starts_with("POST /v1/spaces ") || std::mem::replace(&mut asked, true) {
+                return None;
+            }
+            for (seq, e) in (1..).zip(&log) {
+                ring.receive(&mut store.lock().unwrap(), space, Seq(seq), e).unwrap();
+            }
+            create
+        })
+        .await;
+        keys.create_space(space, "notes").await.unwrap();
+        assert!(keys.ring.is_private(space) && keys.ring.log(space).is_none(), "{create:?} {start:?}");
+        assert!(!keys.ring.holds_any_key(space), "{create:?} {start:?}");
+        assert_eq!(keys.ring.pending_starts(), [(space, false)], "{create:?} {start:?}");
+    }
+}
+
+/// The app ended between keeping the start of a new space and asking for the space: nothing is posted for it, as the
+/// server lists no such space.
+#[tokio::test]
+async fn a_start_of_a_space_that_isnt_listed_posts_nothing() {
+    let (keys, _) = offline_keys();
+    let mut keys = Arc::into_inner(keys).unwrap();
+    let state = start_server(&mut keys, None, |_, _| None).await;
+    keys.keep_start(SpaceId::new_v7(1), true).unwrap();
+    keys.resume_starts().await.unwrap();
+    assert_eq!(state.lock().unwrap().lines, Vec::<String>::new());
+}
+
+/// A space the app starts is private here before the server is asked for anything.
+#[tokio::test]
+async fn a_space_the_app_starts_is_private_before_the_server_answers() {
+    let (keys, _) = offline_keys();
+    let mut keys = Arc::into_inner(keys).unwrap();
+    start_server(&mut keys, None, |_, _| Some(Some("503 Service Unavailable"))).await;
+    *keys.registered.lock().await = false;
+    let space = SpaceId::new_v7(1);
+    keys.start_space(space).await.unwrap_err();
+    assert!(keys.ring.is_private(space) && keys.ring.start_pending(space));
 }
 
 /// A server that doesn't answer ends the pass: the next start isn't tried on it, and an app's create isn't held up.
