@@ -70,8 +70,9 @@ impl Client {
     }
 
     /// Drops pending changes and undoes them on this device, at the person's request (sign-out: "discard").
-    /// Ids no longer pending are skipped. A change already on its way may still reach the server: call
-    /// [`Client::stop`] first to be sure. [`Client::changes`] reports what changed.
+    /// Ids no longer pending are skipped, so take them from the newest [`Client::pending_summary`]: a write that went
+    /// again after a refusal has a new id. A change already on its way may still reach the server: call
+    /// [`Client::stop`] first, then read the list, to be sure. [`Client::changes`] reports what changed.
     pub fn discard_pending(&self, changes: &[ChangeId]) -> Result<(), Error> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner).discard_pending(changes)?;
         Ok(())

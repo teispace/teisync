@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use teisync_foundation::{
-    ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, HlcClock, RecordId, Seq, SpaceId, SpaceMode, Stamp,
+    ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, Hlc, HlcClock, RecordId, Seq, SpaceId, SpaceMode, Stamp,
 };
-use teisync_merge::{ChangeSet, Counted, KvEntry, MAX_CHANGE_OPS, Op, Record};
+use teisync_merge::{ChangeSet, Counted, KvEntry, MAX_CHANGE_OPS, MutationCall, Op, Record};
 use teisync_schema::{CollectionKind, Schema, sqlite};
 
 use crate::codec::{dec, enc, to_column};
+use crate::leaving::Leaving;
 use crate::split::{PART_BYTES, Room, split};
 use crate::sql::Cached;
 use crate::tags::ChangeTags;
@@ -41,6 +42,20 @@ pub struct Quarantined {
 /// still reads offline after the feed moves on.
 pub const WINDOW_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
+/// What [`Store::write_in`] wrote.
+pub(crate) struct Written {
+    /// The change for the server, if any of it goes there.
+    pub(crate) change: Option<ChangeId>,
+    pub(crate) tags: ChangeTags,
+}
+
+fn push_part(w: &mut Writer<'_>, call: Option<&MutationCall>, ops: Vec<Op>) -> Result<(), StoreError> {
+    if let Some(call) = call {
+        w.mutation(&call.name, call.version, call.args.clone());
+    }
+    ops.into_iter().try_for_each(|op| w.push_op(op))
+}
+
 /// One account's local database.
 pub struct Store {
     pub(crate) conn: Connection,
@@ -53,7 +68,10 @@ pub struct Store {
     /// Signs creates in `signed` collections (design §7.8), when the client gave it this device's keys.
     pub(crate) signer: Option<Arc<dyn crate::RecordSigner>>,
     /// Writes that would go to the server are refused ([`Store::close_outbox`]).
-    outbox_closed: bool,
+    pub(crate) outbox_closed: bool,
+    /// Spaces the account is leaving or left, whose writes that would go to the server are refused
+    /// ([`Store::close_space`]).
+    pub(crate) leaving: BTreeMap<SpaceId, Leaving>,
 }
 
 impl std::fmt::Debug for Store {
@@ -69,9 +87,9 @@ impl Store {
     }
 
     /// Opens (or creates) the database at `path`, encrypted at rest under `key` (design §7.5). The key is applied
-    /// before anything reads or writes the file, so a new file is encrypted from its first page. The codec comes from the SQLite
-    /// the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher v4 mode); without one the open fails with
-    /// [`StoreError::NoCipher`] rather than write in the clear. A wrong key, or a plaintext file, fails with
+    /// before anything reads or writes the file, so a new file is encrypted from its first page. The codec comes from
+    /// the SQLite the app links (SQLCipher, or SQLite3 Multiple Ciphers in SQLCipher v4 mode); without one the open
+    /// fails with [`StoreError::NoCipher`] rather than write in the clear. A wrong key, or a plaintext file, fails with
     /// [`StoreError::WrongKey`]: moving a plaintext store into an encrypted one is the app's step, before this.
     pub fn open_keyed(
         path: impl AsRef<Path>,
@@ -108,6 +126,7 @@ impl Store {
             None => HlcClock::new(),
         };
         crate::history::prune(&conn, &schema, wall.now_ms())?;
+        let leaving = crate::leaving::still_closed(&conn)?;
         let mut store = Self {
             conn,
             schema,
@@ -118,6 +137,7 @@ impl Store {
             window_ttl_ms: WINDOW_TTL_MS,
             signer: None,
             outbox_closed: false,
+            leaving,
         };
         store.follow_visibility()?;
         Ok(store)
@@ -295,22 +315,83 @@ impl Store {
         self.outbox_closed = closed;
     }
 
+    /// Whether the server's log of `space` is known to be past what this device has read of it: past the head the last
+    /// handshake listed ([`Store::noted_heads`]), or past a change of this device the server took. `false` for a space
+    /// that syncs by rules, whose log no device reads.
+    pub fn is_behind(&self, space: SpaceId) -> Result<bool, StoreError> {
+        let head = self.conn.row("SELECT head FROM _ts_head WHERE space = ?1", [space.as_bytes()], |r| r.get(0));
+        let head = Seq(u64::try_from(head.optional()?.unwrap_or(0_i64)).unwrap_or(0));
+        let head = head.max(crate::asof::reached(&self.conn, space)?);
+        Ok(head > self.applied_seq(space)? && !self.syncs_by_rules(space)?)
+    }
+
     /// Runs one local transaction in `space`. Every op `f` makes is applied and appended to the outbox in one commit,
     /// except local-only data (a local space, a `sync = false` collection), which is applied and never uploaded.
     /// Returns `f`'s result and the change id (`None` when nothing goes to the server). A write of more than
     /// [`MAX_CHANGE_OPS`] ops for the server, which would refuse it, fails with [`StoreError::TooLarge`] and changes
-    /// nothing.
+    /// nothing. A change refused because it points at a record of a later change goes again under a new id: match by
+    /// record, or read [`Store::pending_summary`] and [`Store::couldnt_sync`] afresh before acting on ids.
     pub fn write<R>(
         &mut self,
         space: SpaceId,
         f: impl FnOnce(&mut Writer<'_>) -> Result<R, StoreError>,
     ) -> Result<(R, Option<ChangeId>), StoreError> {
+        self.write_at(space, None, f)
+    }
+
+    /// [`Store::write`] with the change's stamp given: that of an earlier write it takes the place of, so whatever was
+    /// written after that one still wins (design §4.2). A server takes any stamp that isn't ahead of its time (§3).
+    fn write_at<R>(
+        &mut self,
+        space: SpaceId,
+        at: Option<Hlc>,
+        f: impl FnOnce(&mut Writer<'_>) -> Result<R, StoreError>,
+    ) -> Result<(R, Option<ChangeId>), StoreError> {
+        let mut clock = self.clock.clone();
+        let wrote = self.write_committed(&mut clock, space, at, f);
+        // A reading given to a write that failed isn't given again.
+        self.clock = clock;
+        let (out, written) = wrote?;
+        let Some(Written { change, tags }) = written else { return Ok((out, None)) };
+        self.notify(&tags);
+        Ok((out, change))
+    }
+
+    /// [`Store::write_in`] in a transaction of its own.
+    fn write_committed<R>(
+        &self,
+        clock: &mut HlcClock,
+        space: SpaceId,
+        at: Option<Hlc>,
+        f: impl FnOnce(&mut Writer<'_>) -> Result<R, StoreError>,
+    ) -> Result<(R, Option<Written>), StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let (out, written) = self.write_in(&tx, clock, space, at, f)?;
+        if written.is_some() {
+            tx.commit()?;
+        }
+        Ok((out, written))
+    }
+
+    /// [`Store::write_at`] in the open transaction `tx`, with the stamps of `clock`. Whoever commits it keeps the clock
+    /// and tells the listeners. `None` when `f` wrote nothing.
+    fn write_in<R>(
+        &self,
+        tx: &Connection,
+        clock: &mut HlcClock,
+        space: SpaceId,
+        at: Option<Hlc>,
+        f: impl FnOnce(&mut Writer<'_>) -> Result<R, StoreError>,
+    ) -> Result<(R, Option<Written>), StoreError> {
         let wall = self.wall.now_ms();
-        let hlc = self.clock.now(wall);
+        // This device's next stamp comes after `at` too, so no two writes of it share one by chance.
+        if let Some(at) = at {
+            let _ = clock.observe(at, wall);
+        }
+        let hlc = at.unwrap_or_else(|| clock.now(wall));
         let stamp = Stamp::new(hlc, self.device);
         let change = ChangeId::new_random();
-        let tx = self.conn.transaction()?;
-        let mut w = Writer::new(&tx, &self.schema, space, stamp, change, wall, self.signer.as_deref());
+        let mut w = Writer::new(tx, &self.schema, space, stamp, change, wall, self.signer.as_deref());
         let out = f(&mut w)?;
         let (mut ops, mut mutation, mut tags, before) = w.finish()?;
         if ops.is_empty() && mutation.is_none() {
@@ -323,21 +404,20 @@ impl Store {
                 "series chunks are written alone: one series per write, no other ops".into(),
             ));
         }
-        before.record(&tx, &self.schema, space, change, stamp, wall)?;
+        before.record(tx, &self.schema, space, change, stamp, wall)?;
+        crate::brought::note(tx, &self.schema, space, change, mutation.as_ref(), &ops, true)?;
         // Local-only data is applied above and never enters the outbox: a local space keeps everything, a
         // `sync = false` collection its ops, and a `local = true` field its values (kept aside for rebuilds).
-        local::save_local_fields(&tx, &self.schema, space, &ops)?;
-        if local::is_local_space(&tx, space)? {
+        local::save_local_fields(tx, &self.schema, space, &ops)?;
+        if local::is_local_space(tx, space)? {
             ops.clear();
             mutation = None;
         } else {
             ops = ops.into_iter().filter_map(|op| local::synced(&self.schema, op)).collect();
         }
         if ops.is_empty() && mutation.is_none() {
-            save_clock(&tx, &self.clock)?;
-            tx.commit()?;
-            self.notify(&tags);
-            return Ok((out, None));
+            save_clock(tx, clock)?;
+            return Ok((out, Some(Written { change: None, tags })));
         }
         // The server drops a write to a kv collection that keeps only its latest entries once a newer one for the
         // key arrives, so such a write carries that one key and nothing else (design §5).
@@ -352,7 +432,7 @@ impl Store {
         // The server can't read a private space, so it couldn't keep a restricted collection's records from members
         // who may not see them (design §6.3.2).
         if let Some(c) = ops.iter().filter_map(|op| self.schema.by_id(op.collection())).find(|c| c.restricted())
-            && grant_mode(&tx, space)? == Some(SpaceMode::Private)
+            && grant_mode(tx, space)? == Some(SpaceMode::Private)
         {
             return Err(StoreError::Invalid(format!(
                 "collection {} has visibility, which a private space can't enforce",
@@ -363,6 +443,9 @@ impl Store {
             return Err(StoreError::Invalid(
                 "this device is leaving its account: writes that would sync are refused".into(),
             ));
+        }
+        if self.leaving.get(&space).is_some_and(|how| how.closed()) {
+            return Err(StoreError::Invalid("this account is leaving the space: writes there are refused".into()));
         }
         tx.exec("INSERT INTO _ts_space (space) VALUES (?1) ON CONFLICT DO NOTHING", [space.as_bytes()])?;
         let (device_seq, applied): (i64, i64) = tx.row(
@@ -392,38 +475,59 @@ impl Store {
             "INSERT INTO _ts_outbox (change_id, space, body) VALUES (?1, ?2, ?3)",
             params![change.as_bytes(), space.as_bytes(), enc(&cs)?],
         )?;
-        save_clock(&tx, &self.clock)?;
-        tx.commit()?;
+        save_clock(tx, clock)?;
         tags.outbox = true;
-        self.notify(&tags);
-        Ok((out, Some(change)))
+        Ok((out, Some(Written { change: Some(change), tags })))
     }
 
     /// Writes `ops` into `space` in the name of `mutation`, in as many changes as it takes ([`crate::split`]) with at
     /// most `records` records and [`PART_BYTES`] each. Writes nothing when they can't be cut into changes a server
     /// takes; a record too large for a change goes in one of its own, for the server to judge. Each change is a
-    /// transaction of its own: when one fails, those before it stay written.
+    /// transaction of its own: when one fails, those before it stay written. `at`: their stamp, when it isn't now.
     pub(crate) fn write_ops(
         &mut self,
         space: SpaceId,
-        mutation: &str,
-        args: &teisync_foundation::Value,
+        (mutation, args): (&str, &teisync_foundation::Value),
         mut ops: Vec<Op>,
         records: usize,
+        at: Option<Hlc>,
     ) -> Result<(), StoreError> {
         crate::write::complete_groups(&self.conn, &self.schema, space, &mut ops)?;
+        let call = MutationCall { name: mutation.into(), version: 1, args: args.clone() };
+        for ops in self.parts(space, ops, records, PART_BYTES)? {
+            self.write_at(space, at, |w| push_part(w, Some(&call), ops))?;
+        }
+        Ok(())
+    }
+
+    /// One change as [`Store::write_ops`] writes them, in the open transaction `tx` ([`Store::write_in`]).
+    pub(crate) fn write_part(
+        &self,
+        tx: &Connection,
+        clock: &mut HlcClock,
+        space: SpaceId,
+        call: Option<&MutationCall>,
+        ops: Vec<Op>,
+        at: Option<Hlc>,
+    ) -> Result<Option<Written>, StoreError> {
+        let ((), written) = self.write_in(tx, clock, space, at, |w| push_part(w, call, ops))?;
+        Ok(written)
+    }
+
+    /// `ops` cut into changes of at most `records` records and `bytes` bytes for `space`.
+    pub(crate) fn parts(
+        &self,
+        space: SpaceId,
+        ops: Vec<Op>,
+        records: usize,
+        bytes: usize,
+    ) -> Result<Vec<Vec<Op>>, StoreError> {
         // The server can't read a private space, so it checks no refs there.
         let strict = grant_mode(&self.conn, space)? != Some(SpaceMode::Private);
         let redirect = |(coll, rec): (CollectionId, RecordId)| {
             Ok(load_visible(&self.conn, &self.schema, space, coll, rec)?.and_then(|r| r.redirect))
         };
-        for ops in split(&self.schema, ops, Room { records, bytes: PART_BYTES, strict: strict.then_some(&redirect) })? {
-            self.write(space, |w| {
-                w.mutation(mutation, 1, args.clone());
-                ops.into_iter().try_for_each(|op| w.push_op(op))
-            })?;
-        }
-        Ok(())
+        split(&self.schema, ops, Room { records, bytes, strict: strict.then_some(&redirect) })
     }
 
     /// Applies changes the server delivered for `space`, in seq order. Our own changes move from the outbox to the
@@ -625,9 +729,15 @@ impl Store {
         self.apply_changes(space, &[(seq, cs)], &[], false).map(|_| ())
     }
 
-    /// The server refused one of our changes for good: it moves to "Couldn't sync" and its effects are undone.
+    /// The server refused one of our changes for good: it moves to "Couldn't sync" and its effects are undone. A part
+    /// of a move or an import that was too large goes again in smaller ones instead ([`Store::copy_records`],
+    /// [`Store::import_local`]), as far as records can be parted; so does any change whose strict refs point at records
+    /// of a change that waits behind it, as a part that went again does, and whatever the app wrote under that one's
+    /// records. They keep their stamps. All of it happens or, when the database fails, none: the change is still
+    /// pending then, and the server refuses it again.
     pub fn reject(&mut self, change: ChangeId, code: &str, message: &str) -> Result<ChangeTags, StoreError> {
-        let tx = self.conn.transaction()?;
+        let mut clock = self.clock.clone();
+        let mut tx = self.conn.unchecked_transaction()?;
         let Some((cs, mut tags)) = unpend(&tx, &self.schema, change, false)? else {
             let mut tags =
                 crate::restore::repush_refused(&tx, &self.schema, change, (code, message), self.wall.now_ms())?;
@@ -636,22 +746,45 @@ impl Store {
             self.notify(&tags);
             return Ok(tags);
         };
+        // The refusal took the change's turn in the device sequence. A server restored from before it forgets
+        // that, so an empty copy is kept like an accepted change and goes again after a restore, taking the turn
+        // once more: without it the restored server would wait for that turn for ever (design §6.5).
+        crate::restore::keep_acked(&tx, cs.space_id, &emptied(&cs), self.wall.now_ms())?;
         // A discarded change the server refused had nothing in it to show.
-        if !is_discarded(&cs) {
+        if !is_discarded(&cs) && !self.goes_again(&mut tx, &mut clock, &cs, code, &mut tags)? {
             tx.exec(
                 "INSERT OR REPLACE INTO _ts_couldnt_sync (change_id, space, code, message, body) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![change.as_bytes(), cs.space_id.as_bytes(), code, message, enc(&cs)?],
             )?;
         }
-        // The refusal took the change's turn in the device sequence. A server restored from before it forgets
-        // that, so an empty copy is kept like an accepted change and goes again after a restore, taking the turn
-        // once more: without it the restored server would wait for that turn for ever (design §6.5).
-        crate::restore::keep_acked(&tx, cs.space_id, &emptied(&cs), self.wall.now_ms())?;
         tx.commit()?;
+        self.clock = clock;
         tags.outbox = true;
         self.notify(&tags);
         Ok(tags)
+    }
+
+    /// [`Store::write_again`], undone by itself where what it writes isn't taken: `cs` counts as refused then. Only a
+    /// failure of the database is one of the whole refusal.
+    fn goes_again(
+        &self,
+        tx: &mut Transaction<'_>,
+        clock: &mut HlcClock,
+        cs: &ChangeSet,
+        code: &str,
+        tags: &mut ChangeTags,
+    ) -> Result<bool, StoreError> {
+        let step = tx.savepoint()?;
+        match self.write_again(&step, clock, cs, code) {
+            Ok(Some(more)) => {
+                step.commit()?;
+                tags.merge(more);
+                Ok(true)
+            }
+            Err(e @ StoreError::Db(_)) => Err(e),
+            Ok(None) | Err(_) => Ok(false),
+        }
     }
 
     /// The server accepted one of our changes at `seq` but replaced its ops with its own (a re-run mutation).
@@ -752,7 +885,7 @@ impl Store {
         Ok((pending, u64::try_from(refused).unwrap_or(0)))
     }
 
-    /// Changes the server refused: (change, code, message).
+    /// Changes the server refused: (change, code, message). One that went again before has a new id ([`Store::write`]).
     pub fn couldnt_sync(&self) -> Result<Vec<(ChangeSet, String, String)>, StoreError> {
         let mut st = self.conn.prepare_cached("SELECT body, code, message FROM _ts_couldnt_sync")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?)))?;
@@ -880,6 +1013,7 @@ pub(crate) fn unpend(
     series::unwrite(conn, space, &cs.ops, &mut tags)?;
     // It never happened, so it leaves the records' history too.
     crate::history::forget_change(conn, change)?;
+    crate::brought::undo(conn, &cs)?;
     Ok(Some((cs, tags)))
 }
 
@@ -937,6 +1071,13 @@ pub(crate) fn advance_seq(conn: &Connection, space: SpaceId, seq: Seq) -> Result
         params![space.as_bytes(), seq.0 as i64],
     )?;
     Ok(())
+}
+
+/// Whether `change` is in the confirmed state (as far as [`crate::applied`] keeps count).
+pub(crate) fn is_applied(conn: &Connection, change: ChangeId) -> Result<bool, StoreError> {
+    let seen =
+        conn.row("SELECT 1 FROM _ts_applied WHERE change_id = ?1", [change.as_bytes()], |_| Ok(true)).optional()?;
+    Ok(seen.unwrap_or(false))
 }
 
 /// Applies the change the log has at `seq`. The caller rebuilds the records of the ops it adds to `redo`.
@@ -1018,6 +1159,9 @@ pub(crate) fn apply_one(
         }
     }
     let stamp = Stamp::new(cs.hlc, cs.device_id);
+    if !ours {
+        crate::brought::note_theirs(conn, schema, space, cs.change_id, cs.mutation.as_ref(), &cs.ops)?;
+    }
     let (mut base, mut visible) = (CountedIn::new(), CountedIn::new());
     // History follows the confirmed state, in the server's order: what a pending change of ours hides or a refused
     // one shows never gets in. Our own change's entry, written with it, is redone from it.

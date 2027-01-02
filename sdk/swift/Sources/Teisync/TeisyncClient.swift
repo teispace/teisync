@@ -663,7 +663,8 @@ public final class TeisyncClient: @unchecked Sendable {
     }
 
     /// Writes `ops` in one local transaction, with an optional `mutation` intent (for servers that re-run it); the
-    /// change syncs in the background.
+    /// change syncs in the background. A change refused because it points at a record of a later change goes again
+    /// under a new id: match by record, or read `pending()` and `couldntSync()` afresh before acting on ids.
     @discardableResult
     public func write(space: Data, _ ops: [WriteOp], mutation: MutationCall? = nil) async throws -> WriteReply {
         var req = Teisync_Client_V1_WriteRequest()
@@ -760,7 +761,8 @@ public final class TeisyncClient: @unchecked Sendable {
     /// Undoes a change from `history(space:collection:id:)` with a new change that syncs like any write: fields back
     /// to their earlier values, a create to Trash, a delete restored. A field that changed again since stays as it is
     /// and is listed in `skipped`, so an undo never overwrites a later edit; undoing the undo redoes the change.
-    /// Throws `.notFound` when the change isn't in any history on this device.
+    /// Throws `.notFound` when the change isn't in any history on this device. Take the id from
+    /// `history(space:collection:id:)`: a write that went again after a refusal has a new one.
     public func undo(changeID: Data) async throws -> Undone {
         var req = Teisync_Client_V1_UndoRequest()
         req.changeID = changeID
@@ -1860,8 +1862,19 @@ public final class TeisyncClient: @unchecked Sendable {
     /// records per change. Records others created stay, and so do key-value entries and series chunks; only records
     /// this device holds move. The copies in `to` go first and the server takes them (it waits up to `timeout`
     /// seconds in all; sync must be on) before `from` lets go; a refused copy (`refused`) stops it there. It leaves
-    /// `from` when it is private and nothing was refused. Files of moved records stay held by `from` alone. A readable or server space's membership is the
-    /// app's backend's, so there it stops after the moves. Call it again when `pending` is above 0 or leaving failed:
+    /// `from` when it is private and nothing was refused. What the app writes in `from` meanwhile comes along; from the
+    /// last check on, writes in a private `from` throw `.invalid` until the account is out. When the server's answer to
+    /// the leave doesn't come in time, `pending` is above 0 and `from` stays closed until the server's next list of
+    /// spaces.
+    ///
+    /// What anyone changes on a copy in `to` meanwhile stays, and a copy put in Trash there stays there, unless its
+    /// record was written in `from` since. Three things don't come along: a field another device set in `from` before
+    /// the record was copied, heard of only after (the copy's value wins); what is counted, or added to or taken from a
+    /// set, on a record after it left `from`; and what another device of the account wrote in `from` and this one hasn't
+    /// heard of when it leaves, which stays behind or is refused on that device.
+    ///
+    /// Files of moved records stay held by `from` alone. A readable or server space's membership is the app's
+    /// backend's, so there it stops after the moves. Call it again when `pending` is above 0 or leaving failed:
     /// it moves nothing twice. Throws `.invalid` before the account is known (the first connection, or `accountRoot`
     /// for a private space) or when `from` and `to` are the same.
     public func leaveWith(from: Data, to: Data, timeout: TimeInterval = 30) async throws -> LeaveWithReply {
@@ -2350,7 +2363,8 @@ public final class TeisyncClient: @unchecked Sendable {
 
     /// This device's `first_wins` writes that lost to an earlier one in the server's order, oldest first, so the app
     /// can tell the person ("that name was taken"). `changes()` names the changes in `lostClaims` as it happens; this
-    /// list keeps them until `dismissLostClaims(_:)`. A write still pending shows as written, tentatively. Local.
+    /// list keeps them until `dismissLostClaims(_:)`. A write still pending shows as written, tentatively. A write that
+    /// went again after a refusal has a new id. Local.
     public func lostClaims() async throws -> [LostClaim] {
         let reply: Teisync_Client_V1_LostClaimsReply =
             try await call(.lostClaims, Teisync_Client_V1_LostClaimsRequest())
@@ -2406,7 +2420,8 @@ public final class TeisyncClient: @unchecked Sendable {
 
     /// Drops pending changes (`LocalChange.changeID` from `pending()`) and undoes them on this device, at the person's
     /// request: what they touched goes back to what the server confirmed plus the changes still pending. Ids no longer
-    /// pending are skipped. A change already on its way may still reach the server: `stop()` first to be sure. Local.
+    /// pending are skipped, so take them from the newest list: a write that went again after a refusal has a new id. A
+    /// change already on its way may still reach the server: `stop()` first, then read `pending()`, to be sure. Local.
     public func discardPending(_ changes: [Data]) async throws {
         var req = Teisync_Client_V1_DiscardPendingRequest()
         req.changes = changes

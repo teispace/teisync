@@ -2946,7 +2946,9 @@ public nonisolated struct Teisync_Client_V1_WriteReply: Sendable {
   /// there already).
   public var created: [Data] = []
 
-  /// The change id (16 bytes); empty when the write changed nothing.
+  /// The change id (16 bytes); empty when the write changed nothing. A change refused because it points at a record of
+  /// a later change goes again under a new id: match by record, or read METHOD_PENDING and METHOD_COULDNT_SYNC afresh
+  /// before acting on ids.
   public var changeID: Data = Data()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -5618,7 +5620,15 @@ public nonisolated struct Teisync_Client_V1_DeclineReply: Sendable {
 /// in changes of at most 200 records. Records others created stay, and so do key-value entries and series chunks;
 /// only records this device holds move. The copies in `to` go first and the server takes them (it waits up to
 /// `timeout_ms` in all; sync must be on) before the tombstones in `from` do; a refused copy stops it there. In a
-/// private space it then leaves, unless the server refused a change of the move.
+/// private space it then leaves, unless the server refused a change of the move. Nothing is written before the device
+/// is connected and has caught up. The app may go on writing in `from`: what it writes comes along, and from the last
+/// check on, writes in a private `from` fail with INVALID until the account is out. When the server's answer to the
+/// leave doesn't come in time, `pending` is above 0 and `from` stays closed until the server's next list of spaces.
+/// What anyone changes on a copy in `to` meanwhile stays, and a copy put in Trash there stays there, unless its record
+/// was written in `from` since. Three things don't come along: a field another device set in `from` before the record
+/// was copied, heard of only after (the copy's value wins); what is counted, or added to or taken from a set, on a
+/// record after it left `from`; and what another device of the account wrote in `from` and this one hasn't heard of
+/// when it leaves, which stays behind or is refused on that device.
 /// A readable or server space's membership is the app's backend's, so there it stops after the moves. Files attached
 /// to moved records stay held by `from` alone. Call it again when `pending` is above 0 or leaving failed:
 /// it moves nothing twice. Fails with INVALID when the account isn't known yet (before the first connection, or a
@@ -5758,7 +5768,8 @@ public nonisolated struct Teisync_Client_V1_LeaveWithReply: Sendable {
   /// The records this call marked as moved in `from`.
   public var moved: UInt64 = 0
 
-  /// Changes of the two spaces the server didn't have yet when it stopped waiting.
+  /// What was left when it stopped: changes of the two spaces the server didn't have yet or this device hadn't read, or
+  /// the records still to move when it never got connected or the app kept writing in `from`. Above 0, call again.
   public var pending: UInt64 = 0
 
   /// Whether it left the space.
@@ -6139,7 +6150,7 @@ public nonisolated struct Teisync_Client_V1_LocalChange: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// Its change id (16 bytes).
+  /// Its change id (16 bytes): not the one its write returned if it was refused and went again (WriteReply.change_id).
   public var changeID: Data = Data()
 
   /// The space (16 bytes).
@@ -6337,7 +6348,8 @@ public nonisolated struct Teisync_Client_V1_LostClaim: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// The change that made it (16 bytes): the id its write returned.
+  /// The change that made it (16 bytes): the id its write returned, or a new one if it was refused and went again
+  /// (WriteReply.change_id).
   public var changeID: Data = Data()
 
   /// The space (16 bytes).
@@ -6493,7 +6505,8 @@ public nonisolated struct Teisync_Client_V1_DiscardPendingRequest: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+  /// The changes (16 bytes each; LocalChange.change_id from the newest METHOD_PENDING: a write that went again after a
+  /// refusal has a new id).
   public var changes: [Data] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -9538,7 +9551,7 @@ public nonisolated struct Teisync_Client_V1_UndoRequest: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// The change (16 bytes), from HistoryEntry.change_id.
+  /// The change (16 bytes), from HistoryEntry.change_id: a write that went again after a refusal has a new id.
   public var changeID: Data = Data()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()

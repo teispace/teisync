@@ -26,7 +26,7 @@ until 1.0. Only the **[frozen]** decisions get full care up front.
 | Live | A change on one online device visible on another in < 1 s p95 |
 | Private when asked | Any space can be end-to-end encrypted; the server then stores and orders ciphertext only |
 | Cheap and battery-kind | An idle device sends only a heartbeat on an open socket; pushes coalesced; no polling; zstd |
-| Small and fast | Client library under 4 MB compressed per platform (Android and iOS: 4.5 MB); 100 MB database opens in < 150 ms |
+| Small and fast | Client library under 4 MB compressed per platform (Android and iOS: 5 MB); 100 MB database opens in < 150 ms |
 | Compatible | Current protocol and the two before it; old clients never erase fields they don't know |
 | Configurable | Modes, merge kinds, load, files, keys, recovery, databases, auth: configuration, not forks |
 | Everywhere | iOS, iPadOS, macOS, Android, Windows, Linux, browser, Node/Deno/Bun; watches through their phone |
@@ -2272,15 +2272,52 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
   - Devices show them on rows (C ABI `Row.created_by`, `Row.updated_by`: 16 bytes for an account, 32 for an
     identity) and in export lines; the read API and the server's exports show account ids.
   - **Leaving with one's records** (`Client::leave_with`, C ABI 330). A device operation, not a wire op:
-    - It moves the live records of `from` whose `created_by` is this account to `to`, at most 200 records per
-      change. Each becomes a create with the same id and its values as merged (other members' edits included), and a
-      `Move` tombstone in `from` names `to` (§4.6).
+    - It moves the live records of `from` whose `created_by` is this account to `to`, about 200 records at a time
+      and in changes that fit the server's limits (§8.4). Each becomes a create with the same id and its values as
+      merged (other members' edits included), and a `Move` tombstone in `from` names `to` (§4.6).
+    - A record goes with those its strict refs lead to (through redirects too, §4.3) or after them, so refs between
+      moved records come along; only a ref that leads to no live record in `to` is left out (§4.2).
     - Records others created stay, and so do kv entries and series chunks. Only records the device holds move.
-    - A record `to` already has gets only the values it lacks and comes out of Trash, so a call cut short finishes
-      on the next one without writing anything twice.
+    - A record `to` already has gets only the values it lacks, so a call cut short finishes on the next one without
+      writing anything twice. A register tells by its stamp which side wrote last. For counters and sets the devices
+      of the account keep what the move's changes brought to each record, and only what `from` counted, added or took
+      away beyond that goes over: what anyone does to the copy stays. A copy that was put in Trash stays there and
+      its record leaves `from` all the same, unless the record was written in `from` later; a record that once moved
+      from `to` to `from`, by way of other spaces or not, comes out of Trash with what it has in `from`. An element
+      `from` has never heard of stays, as another device may have copied it before its change in `from` went out; a
+      count has no such mark, so one that arrives in the copy first is taken back off it. A copy nothing is kept about
+      (an older build made it, a snapshot brought it, or the record came back to `to` and another device copied it
+      there) is brought up to date as older builds did, in every round: its counts become those of `from`, also where
+      someone counted on the copy, and it gets the elements it lacks, but none is taken out. The rest holds for a call
+      an older build began, too: it wrote null for a strict ref to a record of a later change, and the next call writes
+      the ref, unless someone cleared the field in `to` since.
+    - Nothing is written before the device is connected and has read both logs up to the head the handshake listed:
+      a copy made without what the account's other devices moved and wrote would win over it. What a copy already in
+      `to` lacks goes with the stamp it has in `from`, so a later edit in `to` that this device hasn't heard of yet
+      still wins.
     - The copies go first, and the server takes them, before the tombstones; a refused copy (the leaver may not
-      write `to`) stops it with the records still in `from`. It then leaves `from` when it is private and nothing
-      was refused. A readable space's membership belongs to the app's backend.
+      write `to`, or one record is too large for a change) stops it with the records still in `from`. A refusal stops
+      later calls only while its records are missing in `to`.
+    - The app may go on writing in `from`. A record gets its tombstone only while copying it again would add nothing,
+      both looked at under one lock, so what was edited since is copied again and what is new comes along, in up to 20
+      rounds; what was written to a record after it left is brought over too (fields and map keys, not counters and
+      sets). An app that keeps writing faster than that stops the call with work left (`pending`).
+    - It then leaves `from` when it is private and nothing was refused. The check that nothing of the account's own is
+      left there also closes the space to writes on this device until it is out. What another device of the account
+      writes there and this one hasn't heard of by then stays behind, or is refused and shown on that device. A field
+      set in `from` before the record was copied that arrives after loses to the copy, whose write is the later one
+      (counts and set elements do go over). A readable space's membership belongs to the app's backend.
+    - Once the server is asked to take the account out, `from` stays closed on this device until the outcome is known:
+      the answer, or, when none comes (a timeout, a cancelled call, a broken connection, a restart), the server's next
+      list of the account's spaces, for which the device connects anew. A request that never went out (no connection
+      could be made) or was refused opens it at once. Of two calls at once one asks, and the other waits for it.
+    - A change that is refused because it points a strict ref at a record of a change still waiting goes again behind
+      that one: a part of a move or an import, what the app wrote under its records, and what it wrote under those.
+      Where two parts point at each other, or one at a later one, they are cut into changes anew, together and in the
+      order of their refs. Nothing goes again more than 16 times: it is listed under "Couldn't sync" then. The refused
+      change is undone and what goes in its place written in one transaction, so a move never finds half of it. What
+      goes again has a new change id, as the server has answered the old one. So an app that keeps the id a write
+      returned matches by record, or reads the pending changes and "Couldn't sync" afresh before it acts on ids.
     - Files attached to moved records stay held by `from` alone: once out of it, the leaver can't download them until
       `to` holds them, which nothing does yet.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for
@@ -2870,6 +2907,8 @@ export class TeisyncEvents {
   | `_ts_applied` | ids of changes already applied, with their seq and the number of the server's log each was last met in. Pruned once an hour (#385): a row goes when the space's applied seq is at or past it (the log never brings it again) and its change has no counter in it (applying it again after a server restore changes nothing; a counter keeps only its latest changes' ids), unless it is one of the device's own kept to go again after a restore, or in quarantine |
   | `_ts_lost_claim` | this device's `first_wins` writes that lost to an earlier one in the server's order (§4.2): change, record, field, the claimed value and the winner's, until the app dismisses them |
   | `_ts_couldnt_sync` | changes the server refused, with the reason |
+  | `_ts_again` | how often what a waiting part of a move or an import holds went again after a refusal |
+  | `_ts_brought` | per record that moved here and per change, what the move brought to its counters and sets (§14.1): the next round sends only what the source did beyond it. Goes with its space |
   | `_ts_left` | spaces the account lost access to, whose data the device dropped |
   | `_ts_blob` | file transfer state |
   | `_ts_blob_release` | file releases waiting to be sent |
@@ -2912,11 +2951,15 @@ export class TeisyncEvents {
     - kv entries merge by stamp.
     - Series chunks the target lacks are appended in order, one change each.
     The writes are ordinary changes named `space.import` v1, at most 100 records and 1 MiB each (more only for one
-    record, or records whose strict refs point at each other). A record, or a circle of such refs, that is too large
-    in bytes goes as it is, and the server refuses it alone, listed in "Couldn't sync": its records stay in the local
-    space and the target keeps what it had (`move_records`, which marks its records moved without waiting for the
-    server, leaves those new to the target live in neither space). The result lists likely duplicates: target records
-    with the same synced values under another id. A batch move is an import followed by `delete_local_space`.
+    record, or records whose strict refs point at each other). The handshake doesn't say how large a change the server
+    takes. So when it refuses a part of an import or a move as `too_large`, the device writes the part again in
+    changes half as large, down to one record, and after them those a strict ref made wait (`missing_ref`). They keep
+    the refused change's stamp, so they do what it would have done, and what was written since on any device wins as
+    ever (§4.2). A record, or a circle of such refs, that is too large by itself is listed in "Couldn't sync": its
+    records stay in the local space and the target keeps what it had (`move_records`, which marks its records moved
+    without waiting for the server, leaves those new to the target live in neither space). The result lists likely
+    duplicates: target records with the same synced values under another id. A batch move is an import followed by
+    `delete_local_space`, once the import has synced: a record the server refused is then only in "Couldn't sync".
   - Local records never enter the confirmed base, so snapshots and window or rule eviction never drop them.
 - **History, undo and Trash** (#172; C ABI 380 to 382) are device features, so they work offline and in private
   spaces, where the server can't help:

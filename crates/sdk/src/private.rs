@@ -1211,9 +1211,20 @@ impl Keys {
         space: SpaceId,
         build: impl Fn() -> Result<Vec<Vec<u8>>, Error>,
     ) -> Result<(), Error> {
+        self.change_asking(space, build, &AtomicBool::new(false)).await
+    }
+
+    /// [`Keys::change`] that says in `asked` whether the server may have taken the change, whatever this returns, and
+    /// also when the call is dropped: not before it goes out, when no connection was made, or once it was refused.
+    pub(crate) async fn change_asking(
+        &self,
+        space: SpaceId,
+        build: impl Fn() -> Result<Vec<Vec<u8>>, Error>,
+        asked: &AtomicBool,
+    ) -> Result<(), Error> {
         self.caught_up(|| async {
             self.settled(space).await;
-            self.post(space, build()?).await
+            self.post_asking(space, build()?, asked).await
         })
         .await
     }
@@ -1399,6 +1410,11 @@ impl Keys {
     /// Posts key events to `space` and applies them here at once when nothing came between (the server relays
     /// them back too; the copy is skipped).
     pub(crate) async fn post(&self, space: SpaceId, events: Vec<Vec<u8>>) -> Result<(), Error> {
+        self.post_asking(space, events, &AtomicBool::new(false)).await
+    }
+
+    /// [`Keys::post`], with `asked` as [`Keys::change_asking`] has it.
+    async fn post_asking(&self, space: SpaceId, events: Vec<Vec<u8>>, asked: &AtomicBool) -> Result<(), Error> {
         self.ensure_registered().await?;
         // Whether the server took this device's last MLS commit isn't known: it has to answer before another goes, so
         // tries don't pile up (and push that one out) while it doesn't. If it took the last one, it refuses this one.
@@ -1428,13 +1444,17 @@ impl Keys {
                 });
             }
         }
+        asked.store(true, Ordering::Relaxed);
         let sent = self.http.post(url).bearer_auth(self.token()).json(&body).send().await;
-        #[cfg(feature = "mls")]
         let unsent = sent.as_ref().is_err_and(|e| e.is_connect() || e.is_builder());
         let answer = json(sent).await;
-        // Refused, or never sent: the server has no commit of them. (After a timeout or a 5xx it may.)
+        // Refused, or never sent: the server has none of them. (After a timeout or a 5xx it may.)
+        let not_taken = unsent || matches!(&answer, Err(Error::Server { status: 400..=407 | 409..=499, .. }));
+        if not_taken {
+            asked.store(false, Ordering::Relaxed);
+        }
         #[cfg(feature = "mls")]
-        if unsent || matches!(&answer, Err(Error::Server { status: 400..=407 | 409..=499, .. })) {
+        if not_taken {
             let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             let conflict = matches!(&answer, Err(Error::Server { status: 409, .. }));
             self.ring.mls_refused(&mut store, space, &events, conflict)?;

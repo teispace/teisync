@@ -61,7 +61,9 @@ struct RecordWrites {
 impl Store {
     /// Imports the local space `from` into the synced space `into`, merging by record id and stamp (see the module
     /// docs), and reports likely duplicates. Idempotent: run it again after a crash or to check, and nothing new is
-    /// written. A batch move is this followed by [`Store::delete_local_space`]. Fails with [`StoreError::Invalid`]
+    /// written. A batch move is this followed by [`Store::delete_local_space`], once the changes have synced: a record
+    /// the server refuses (too large for a change, say) is listed in [`Store::couldnt_sync`], and `from` still has it.
+    /// Fails with [`StoreError::Invalid`]
     /// unless `from` is a local space and `into` isn't.
     pub fn import_local(&mut self, from: SpaceId, into: SpaceId) -> Result<Imported, StoreError> {
         if !is_local_space(&self.conn, from)? || is_local_space(&self.conn, into)? {
@@ -102,7 +104,7 @@ impl Store {
         }
         out.records = writes.len();
         let ops = writes.into_iter().flat_map(|r| r.ops).collect();
-        self.write_ops(into, IMPORT_MUTATION, &Value::Null, ops, IMPORT_BATCH)?;
+        self.write_ops(into, (IMPORT_MUTATION, &Value::Null), ops, IMPORT_BATCH, None)?;
         Ok(out)
     }
 
@@ -161,7 +163,7 @@ impl Store {
         // A collection that keeps only its latest entries takes one key per write.
         let per_write = if c.latest() { 1 } else { IMPORT_BATCH };
         for batch in ops.chunks(per_write) {
-            self.write_ops(into, IMPORT_MUTATION, &Value::Null, batch.to_vec(), IMPORT_BATCH)?;
+            self.write_ops(into, (IMPORT_MUTATION, &Value::Null), batch.to_vec(), IMPORT_BATCH, None)?;
         }
         Ok(())
     }
@@ -295,6 +297,16 @@ pub(crate) fn merge_ops(c: &Collection, mine: &Record, theirs: Option<&Record>) 
         }
     }
     ops.extend(redirect);
+    // The target holds edits of a record whose create the server refused: they alone would leave it without an author.
+    // It is created now, with the fields they don't have.
+    if theirs.created.is_none() {
+        let (sets, rest): (Vec<Op>, Vec<Op>) = ops.into_iter().partition(|op| matches!(op, Op::Set { .. }));
+        let fields = sets.into_iter().filter_map(|op| match op {
+            Op::Set { tag, value, .. } => Some((tag, value)),
+            _ => None,
+        });
+        ops = std::iter::once(Op::Create { coll, rec, fields: fields.collect() }).chain(rest).collect();
+    }
     ops
 }
 
@@ -368,6 +380,7 @@ mod tests {
         let at = |ms| Stamp::new(Hlc::new(ms, 0), DeviceId::from_bytes([1; 16]));
         let record = |ms, v: i64| {
             let mut r = Record::new(c.id, RecordId::from_bytes([2; 16]));
+            r.created = Some(at(1));
             for tag in [FieldTag(1), FieldTag(2)] {
                 r.fields
                     .insert(tag, FieldState::Map(BTreeMap::from([("ana".to_owned(), (at(ms), Some(Value::I64(v))))])));

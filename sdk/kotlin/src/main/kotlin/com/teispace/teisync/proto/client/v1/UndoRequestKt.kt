@@ -39,7 +39,7 @@ public object UndoRequestKt {
 
     /**
      * ```
-     * The change (16 bytes), from HistoryEntry.change_id.
+     * The change (16 bytes), from HistoryEntry.change_id: a write that went again after a refusal has a new id.
      * ```
      *
      * `bytes change_id = 1;`
@@ -53,7 +53,7 @@ public object UndoRequestKt {
       }
     /**
      * ```
-     * The change (16 bytes), from HistoryEntry.change_id.
+     * The change (16 bytes), from HistoryEntry.change_id: a write that went again after a refusal has a new id.
      * ```
      *
      * `bytes change_id = 1;`

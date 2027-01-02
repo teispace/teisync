@@ -29,7 +29,7 @@ public  final class LocalChange extends
   private com.google.protobuf.ByteString changeId_;
   /**
    * <pre>
-   * Its change id (16 bytes).
+   * Its change id (16 bytes): not the one its write returned if it was refused and went again (WriteReply.change_id).
    * </pre>
    *
    * <code>bytes change_id = 1;</code>
@@ -41,7 +41,7 @@ public  final class LocalChange extends
   }
   /**
    * <pre>
-   * Its change id (16 bytes).
+   * Its change id (16 bytes): not the one its write returned if it was refused and went again (WriteReply.change_id).
    * </pre>
    *
    * <code>bytes change_id = 1;</code>
@@ -54,7 +54,7 @@ public  final class LocalChange extends
   }
   /**
    * <pre>
-   * Its change id (16 bytes).
+   * Its change id (16 bytes): not the one its write returned if it was refused and went again (WriteReply.change_id).
    * </pre>
    *
    * <code>bytes change_id = 1;</code>
@@ -625,7 +625,7 @@ public  final class LocalChange extends
 
     /**
      * <pre>
-     * Its change id (16 bytes).
+     * Its change id (16 bytes): not the one its write returned if it was refused and went again (WriteReply.change_id).
      * </pre>
      *
      * <code>bytes change_id = 1;</code>
@@ -637,7 +637,7 @@ public  final class LocalChange extends
     }
     /**
      * <pre>
-     * Its change id (16 bytes).
+     * Its change id (16 bytes): not the one its write returned if it was refused and went again (WriteReply.change_id).
      * </pre>
      *
      * <code>bytes change_id = 1;</code>
@@ -651,7 +651,7 @@ public  final class LocalChange extends
     }
     /**
      * <pre>
-     * Its change id (16 bytes).
+     * Its change id (16 bytes): not the one its write returned if it was refused and went again (WriteReply.change_id).
      * </pre>
      *
      * <code>bytes change_id = 1;</code>
