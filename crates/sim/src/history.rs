@@ -117,6 +117,24 @@ impl History {
         Ok(())
     }
 
+    /// Whether changes `a` and `b` write the same in the same space, with the same stamp.
+    pub(crate) fn same_write(&self, a: ChangeId, b: ChangeId) -> bool {
+        let of = |c| self.changes.get(&c).map(|(dev, cs)| (dev, cs.space_id, cs.hlc, &cs.ops));
+        of(a).is_some() && of(a) == of(b)
+    }
+
+    /// Whether `change` only takes elements out of sets that the changes `added` put there.
+    pub(crate) fn only_takes_out(&self, change: ChangeId, added: &[ChangeId]) -> bool {
+        self.changes.get(&change).is_some_and(|(_, cs)| {
+            cs.ops.iter().all(|op| match op {
+                Op::SetRemove { observed, .. } | Op::MapSetRemove { observed, .. } => {
+                    !observed.is_empty() && observed.iter().all(|c| added.contains(c))
+                }
+                _ => false,
+            })
+        })
+    }
+
     /// The server refused device `dev`'s change `change` for good (a strict ref at no live record): the device undoes
     /// its effects, so what it read of the records the change wrote may go back. Their reads start over.
     pub(crate) fn refused(&mut self, dev: usize, change: ChangeId) {
