@@ -2449,9 +2449,9 @@ impl StoreKeyring {
         Ok(self.wrap_to_all(&log, &key)?.into_iter().map(|w| (space, w)).collect())
     }
 
-    /// Keeps a wrap to this account or a member device's certificate as it came, to post it back to a restored
-    /// server that lost it: the newest [`MAX_RECEIVED`] of them.
-    fn keep_received(&self, store: &mut Store, space: SpaceId, payload: &[u8]) -> Result<(), StoreError> {
+    /// What this device keeps to post back to a restored server that lost it, with `payload` added: a wrap to this
+    /// account or a member device's certificate, as it came. The newest [`MAX_RECEIVED`] of them; `None` when it is there.
+    fn with_received(&self, space: SpaceId, payload: &[u8]) -> Option<Vec<(SpaceId, Vec<u8>)>> {
         // One per epoch (an epoch has one key), so the list stays about as long as the space's devices and epochs.
         let epoch_of = |b: &[u8]| match KeyPayload::from_bytes(b) {
             Ok(KeyPayload::Epoch(w)) => Some(w.epoch()),
@@ -2459,16 +2459,14 @@ impl StoreKeyring {
         };
         let mut all = self.read(|s| s.received.clone()).unwrap_or_default();
         if all.iter().any(|(sp, w)| *sp == space && w == payload) {
-            return Ok(());
+            return None;
         }
         if let Some(e) = epoch_of(payload) {
             all.retain(|(sp, w)| *sp != space || epoch_of(w) != Some(e));
         }
         all.push((space, payload.to_vec()));
         all.drain(..all.len().saturating_sub(MAX_RECEIVED));
-        store.set_keyring_secret(RECEIVED, &parked_bytes(&all))?;
-        self.write(|s| s.received = all);
-        Ok(())
+        Some(all)
     }
 
     /// The key `current` seals with, before the pin.
@@ -3354,6 +3352,10 @@ impl Keyring for StoreKeyring {
         if self.retired.load(Ordering::Relaxed) {
             return Ok(false);
         }
+        // Everything the event leaves here except MLS state is stored with the cursor that passes it, and held only then:
+        // after a failed write it is as if the event never came, and it comes again.
+        let mut u = KeyringUpdate { cursor: Some(seq), ..KeyringUpdate::default() };
+        let mut claimed = None;
         let applied = if payload.is_empty() {
             None
         } else if let Some(n) = ResetNotice::from_bytes(payload) {
@@ -3378,8 +3380,8 @@ impl Keyring for StoreKeyring {
                 let mut ids = self.read(|s| s.claim_ids.clone()).unwrap_or_default();
                 ids.push((space, claim.id.to_vec()));
                 ids.drain(..ids.len().saturating_sub(MAX_CLAIM_IDS));
-                store.set_keyring_secret(CLAIM_IDS, &parked_bytes(&ids))?;
-                self.write(|s| s.claim_ids = ids);
+                u.secrets.push((CLAIM_IDS, parked_bytes(&ids)));
+                claimed = Some(ids);
             }
             let room = self.read(|s| s.claims.len() < MAX_CLAIMS).unwrap_or(false);
             let at = self.read(|s| s.logs.get(&space).map(Log::len)).flatten().unwrap_or(0);
@@ -3416,7 +3418,8 @@ impl Keyring for StoreKeyring {
         if let Some(Applied::Member(_, _, log)) = &applied {
             self.mls_settle(store, space, log)?;
         }
-        let mut u = KeyringUpdate { cursor: Some(seq), ..KeyringUpdate::default() };
+        let received = if given { self.with_received(space, payload) } else { None };
+        u.secrets.extend(received.as_ref().map(|all| (RECEIVED, parked_bytes(all))));
         match &applied {
             Some(Applied::Member(i, bytes, _)) => {
                 u.private = true;
@@ -3430,43 +3433,41 @@ impl Keyring for StoreKeyring {
             Some(Applied::Claim(b)) => {
                 let mut claims = self.read(|s| s.claims.clone()).unwrap_or_default();
                 claims.push((space, b.clone()));
-                store.set_keyring_secret(CLAIMS, &parked_bytes(&claims))?;
+                u.secrets.push((CLAIMS, parked_bytes(&claims)));
             }
             Some(Applied::Reset(b)) => {
                 let mut resets = self.read(|s| s.resets.clone()).unwrap_or_default();
                 resets.push((space, b.clone()));
-                store.set_keyring_secret(RESETS, &parked_bytes(&resets))?;
+                u.secrets.push((RESETS, parked_bytes(&resets)));
             }
             Some(Applied::Removal(b)) => {
                 let mut removals = self.read(|s| s.removals.clone()).unwrap_or_default();
                 removals.retain(|(sp, _)| *sp != space);
                 removals.push((space, b.clone()));
-                store.set_keyring_secret(REMOVALS, &parked_bytes(&removals))?;
+                u.secrets.push((REMOVALS, parked_bytes(&removals)));
             }
             Some(Applied::Parked(p)) => {
                 let mut parked = self.read(|s| s.parked.clone()).unwrap_or_default();
                 wait_once(&mut parked, space, p.to_bytes().map_err(|_| StoreError::Corrupt("key event".into()))?);
-                store.set_keyring_secret(PARKED, &parked_bytes(&parked))?;
+                u.secrets.push((PARKED, parked_bytes(&parked)));
             }
             Some(Applied::Policy(p)) => {
                 let mut all = self.read(|s| s.policies.clone()).unwrap_or_default();
                 all.entry(space).or_default().take(p);
-                store.set_keyring_secret(POLICIES, &crate::policy::to_bytes(&all))?;
+                u.secrets.push((POLICIES, crate::policy::to_bytes(&all)));
             }
             Some(Applied::Child(p)) => {
                 let mut children = self.read(|s| s.children.clone()).unwrap_or_default();
                 wait_once(&mut children, space, p.clone());
                 children.drain(..children.len().saturating_sub(MAX_CHILDREN));
-                store.set_keyring_secret(CHILDREN, &parked_bytes(&children))?;
-                self.write(|s| s.children = children);
+                u.secrets.push((CHILDREN, parked_bytes(&children)));
             }
             None => {}
         }
-        // Stored with the cursor: the entry it comes from isn't read again, also after a restart.
         let stepped = step.map(|step| self.stepped(space, step));
         if let Some(st) = &stepped {
             let (resync, due) = self.read(|s| (s.resync.clone(), s.wraps_due.clone())).unwrap_or_default();
-            u.secrets = st.secrets(space, resync, due);
+            u.secrets.extend(st.secrets(space, resync, due));
         }
         store.keyring_update(space, &u)?;
         let own = matches!(KeyPayload::from_bytes(payload), Ok(KeyPayload::Device(c))
@@ -3510,9 +3511,15 @@ impl Keyring for StoreKeyring {
                     s.removals.push((space, b));
                 }
                 Some(Applied::Policy(p)) => s.policies.entry(space).or_default().take(&p),
-                // Kept above.
-                Some(Applied::Child(_)) | None => {}
+                Some(Applied::Child(p)) => {
+                    wait_once(&mut s.children, space, p);
+                    let over = s.children.len().saturating_sub(MAX_CHILDREN);
+                    s.children.drain(..over);
+                }
+                None => {}
             }
+            s.claim_ids = claimed.unwrap_or_else(|| std::mem::take(&mut s.claim_ids));
+            s.received = received.unwrap_or_else(|| std::mem::take(&mut s.received));
             if let Some(st) = &stepped {
                 st.hold(space, s);
             }
@@ -3526,9 +3533,6 @@ impl Keyring for StoreKeyring {
         if matches!(&stepped, Some(Stepped::On(r)) if r.fork.is_some()) {
             // The engine reads the log again when the space is back to reading (`resyncing`).
             changed |= self.adopt_if_safe(store, space)?;
-        }
-        if given {
-            self.keep_received(store, space, payload)?;
         }
         // The key or the log of a parent: what waited for it may open now.
         if opens && self.read(|s| !s.children.is_empty()).unwrap_or(false) {
