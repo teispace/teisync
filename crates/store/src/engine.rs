@@ -246,6 +246,7 @@ const ENGINE_COLUMNS: &[(&str, &str, &str)] = &[
     // change itself never did. While it is at most 1, a server that has the change already has the change itself; past
     // that it may be the copy. NULL: any other change.
     ("_ts_outbox", "turn", "INTEGER"),
+    ("_ts_repush", "turn", "INTEGER"),
 ];
 
 /// Indexes on [`ENGINE_COLUMNS`], made once those are there.

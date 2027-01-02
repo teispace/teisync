@@ -2,15 +2,16 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use teisync_client::{Incoming, Keyring, Outgoing, StoreKeyring};
 use teisync_crypto::delivery::{AccountCard, KeyPayload, SignedWrap};
 use teisync_crypto::keys::{AccountKeys, DeviceKeys, EpochKey};
 use teisync_crypto::membership::{Action, Log};
-use teisync_foundation::{AccountId, DeviceId, ErrorKind, Seq, SpaceId, SystemClock, TenantId};
+use teisync_foundation::{AccountId, Clock, DeviceId, ErrorKind, Seq, SpaceId, SystemClock, TenantId};
 use teisync_schema::Schema;
 use teisync_server_core::{CoreError, KeyPosted, ROLE_ADMIN, ROLE_WRITER, Server};
-use teisync_storage::{MemberState, SyncStore};
+use teisync_storage::{Member, MemberState, NewSpace, ParentUpdate, SpaceMode, SpaceUpdate, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
 use teisync_store::Store;
 
@@ -674,6 +675,104 @@ async fn members_relay_entries_others_signed_and_their_own_wraps() {
     assert_eq!(refused(server.post_keys(tenant, carol.account, space, vec![cert(&dan)]).await), ErrorKind::Forbidden);
     // Again, at the same place: the index moved on.
     assert_eq!(refused(server.post_keys(tenant, carol.account, space, entries).await), ErrorKind::Conflict);
+    drop(server);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.clone().into_os_string();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+struct Wall(Arc<AtomicU64>);
+impl Clock for Wall {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// After a restore the server may have lost an account's addition to a space: for 14 days it answers a key pull of an
+/// account it doesn't know there with `not_found`. One it knows to be out hears `forbidden`, as everyone does later.
+#[tokio::test]
+async fn a_key_pull_after_a_restore_tells_an_unknown_account_from_a_removed_one() {
+    const DAY: u64 = 86_400_000;
+    let path = std::env::temp_dir().join(format!("teisync-keys-{}.db", uuid::Uuid::new_v4()));
+    let store = SqliteStore::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let now = Arc::new(AtomicU64::new(100 * DAY));
+    let server = Server::new(Arc::new(store), None, Arc::new(Wall(now.clone())));
+    let tenant = TenantId::new_random();
+    let alice = register(&server, tenant, AccountKeys::generate().unwrap()).await;
+    let bob = register(&server, tenant, AccountKeys::generate().unwrap()).await;
+    let carol = register(&server, tenant, AccountKeys::generate().unwrap()).await;
+    let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+    let mut store_a = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+    let ring = StoreKeyring::open(&mut store_a, alice.keys.clone()).unwrap();
+    let space = SpaceId::new_v7(1);
+    assert!(server.create_private_space(tenant, alice.account, space, "notes").await.unwrap());
+    let mut seq = 0;
+    for step in 0..3 {
+        let events = match step {
+            0 => ring.create_events(space, 1),
+            1 => ring.add_events(space, &AccountCard::new(&bob.keys).unwrap(), ROLE_WRITER),
+            _ => ring.remove_events(space, bob.keys.identity_public()),
+        };
+        let events = events.unwrap();
+        server.post_keys(tenant, alice.account, space, events.clone()).await.unwrap();
+        for e in &events {
+            seq += 1;
+            ring.receive(&mut store_a, space, Seq(seq), e).unwrap();
+        }
+    }
+    let hello = |device| Outgoing::Hello { device, schema: 0, cursors: vec![], account: None };
+    let (sb, _) = server.hello(tenant, bob.account, &hello(DeviceId::new_random())).await.unwrap();
+    let (sc, _) = server.hello(tenant, carol.account, &hello(DeviceId::new_random())).await.unwrap();
+    // A family with two bikes: Bob is out of it, Carol is invited. A club that is deleted, and a boat that leaves it.
+    let [family, bike, club, boat, van] = [10, 11, 12, 13, 14].map(SpaceId::new_v7);
+    let member = |who: &Who, state| Member { account: who.account, role: ROLE_WRITER, state };
+    for (id, parent, members) in [
+        (family, None, vec![member(&bob, MemberState::Removed), member(&carol, MemberState::Invited)]),
+        (bike, Some(family), vec![]),
+        (club, None, vec![member(&bob, MemberState::Active)]),
+        (boat, Some(club), vec![]),
+        (van, Some(club), vec![]),
+    ] {
+        let new = NewSpace {
+            id,
+            kind: "notes".into(),
+            mode: SpaceMode::Private,
+            parent,
+            created_ms: 0,
+            members,
+            account: None,
+            capped: false,
+        };
+        server.store().create_space(tenant, new).await.unwrap();
+    }
+    let detach = SpaceUpdate { parent: ParentUpdate::Detach, ..SpaceUpdate::default() };
+    server.store().update_space(tenant, van, detach).await.unwrap();
+    server.store().space_delete(tenant, club, vec![]).await.unwrap();
+    // Bob was removed, Carol isn't known in the space; a space the server doesn't have says no more than one it has.
+    let answers = async || {
+        [
+            refused(server.pull_keys(&sb, space, Seq::ZERO).await),
+            refused(server.pull_keys(&sc, space, Seq::ZERO).await),
+            refused(server.pull_keys(&sc, SpaceId::new_v7(9), Seq::ZERO).await),
+        ]
+    };
+    let (out, unknown) = (ErrorKind::Forbidden, ErrorKind::NotFound);
+    assert_eq!(answers().await, [out, out, out], "never restored");
+    server.store().new_epoch(i64::try_from(100 * DAY).unwrap()).await.unwrap();
+    assert_eq!(answers().await, [out, unknown, unknown]);
+    // The server knows who lost a child with its parent, a space that was deleted (its children too), and a child that
+    // left its parent; an invitation to the parent may have been accepted since the backup.
+    for (space, bobs) in [(bike, out), (club, out), (boat, out), (van, out), (SpaceId::new_v7(9), unknown)] {
+        assert_eq!(refused(server.pull_keys(&sb, space, Seq::ZERO).await), bobs, "{space}");
+        assert_eq!(refused(server.pull_keys(&sc, space, Seq::ZERO).await), unknown, "{space}");
+    }
+    now.store(114 * DAY, Ordering::Relaxed);
+    assert_eq!(answers().await, [out, unknown, unknown], "14 days");
+    now.store(114 * DAY + 1, Ordering::Relaxed);
+    assert_eq!(answers().await, [out, out, out]);
     drop(server);
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.clone().into_os_string();

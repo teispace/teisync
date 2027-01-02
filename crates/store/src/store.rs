@@ -674,6 +674,14 @@ impl Store {
             return Ok(());
         }
         let tx = self.conn.transaction()?;
+        if let Some((space, cs)) = crate::restore::queued(&tx, change)?
+            && is_discarded(&cs)
+        {
+            crate::restore::keep_acked(&tx, space, &cs, self.wall.now_ms())?;
+            if crate::left::had_itself(&tx, change)? {
+                crate::left::synced_after_all(&tx, change, space)?;
+            }
+        }
         let tags = crate::restore::repush_held(&tx, &self.schema, change, seq)?;
         tx.commit()?;
         self.notify(&tags);
@@ -730,7 +738,8 @@ impl Store {
         let mut clock = self.clock.clone();
         let mut tx = self.conn.unchecked_transaction()?;
         let Some((cs, mut tags)) = unpend(&tx, &self.schema, change, false)? else {
-            let mut tags = crate::restore::repush_refused(&tx, &self.schema, change, code, message)?;
+            let mut tags =
+                crate::restore::repush_refused(&tx, &self.schema, change, (code, message), self.wall.now_ms())?;
             tags.outbox = true;
             tx.commit()?;
             self.notify(&tags);
