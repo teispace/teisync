@@ -108,7 +108,10 @@ async fn a_familys_private_bikes_follow_it() {
     assert!(shop.spaces().unwrap().iter().all(|g| g.space == bikes[0]), "and nothing else of the family");
     assert!(bob.attach_space(bikes[0], family).await.is_err() && bob.detach_space(bikes[0]).await.is_err());
     assert!(bob.leave(bikes[0]).await.is_err(), "he is in it through the family");
-    assert!(alice.delete_private_space(family).await.is_err(), "the family still has bikes");
+    let started = std::time::Instant::now();
+    let refused = alice.delete_private_space(family).await.unwrap_err();
+    assert!(refused.to_string().contains("has children"), "the family still has bikes: {refused}");
+    assert!(started.elapsed() < Duration::from_secs(5), "and she hears so at once");
 
     // Carol is taken out of the family: the bikes follow to keys she never gets, on their own.
     alice.remove_account(family, account(2)).await.unwrap();

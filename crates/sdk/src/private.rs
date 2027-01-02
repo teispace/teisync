@@ -1247,7 +1247,9 @@ impl Keys {
             match attempt().await {
                 Err(e @ Error::Server { status: 409, .. }) if tries < CATCH_UP_TRIES => {
                     tries += 1;
-                    if !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(()))) {
+                    if has_children(&e)
+                        || !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(())))
+                    {
                         return Err(e);
                     }
                 }
@@ -1592,7 +1594,7 @@ impl Keys {
     }
 
     /// Deletes a private space on the server with this account's signed `Delete` entry.
-    /// Catches up and tries again when the log moved on first (see [`Keys::caught_up`]).
+    /// Catches up and tries again when the log moved on first (see [`Keys::caught_up`]), not while the space has children.
     pub(crate) async fn delete_space(&self, space: SpaceId) -> Result<(), Error> {
         self.ensure_registered().await?;
         let url = format!("{}/v1/spaces/{space}/delete", self.url);
@@ -1932,6 +1934,12 @@ fn may_pass_later(e: &Error) -> bool {
 }
 
 /// The wait after `failures` failed passes in a row: [`RETRY`], doubling up to [`RETRY_MAX`].
+/// Whether the server refuses to delete a space because others are attached to it. That is a conflict (409) as the log
+/// moving on is, but nothing to wait for. Only the server's words tell the two apart.
+fn has_children(e: &Error) -> bool {
+    matches!(e, Error::Server { status: 409, message, .. } if message.starts_with("the space has children"))
+}
+
 /// Whether a key post went through (`false`: refused for good, 400, 403 or 413, or the log moved on, 409: the next
 /// pass builds it again). Anything else (401, 408, 429, 5xx, the network) is an error, so the pass retries it as it is.
 #[cfg(feature = "mls")]
@@ -3354,6 +3362,26 @@ mod tests {
             .await;
         assert!(matches!(r, Err(Error::Server { status: 409, .. })));
         assert_eq!(tries.load(Ordering::Relaxed), u64::from(CATCH_UP_TRIES));
+    }
+
+    /// A space with others attached isn't deleted, and the app hears so at once. When the log moved on instead, the delete
+    /// waits for it as before.
+    #[tokio::test(start_paused = true)]
+    async fn a_space_with_children_says_so_at_once_when_deleted() {
+        let (keys, _) = offline_keys();
+        let refusal = |message: &str| {
+            let message = message.to_owned();
+            Error::Server { status: 409, message, kind: None, retry_after_ms: None }
+        };
+        for (message, waits) in [
+            ("the space has children: detach or delete them first", false),
+            ("the membership log moved on: sync its keys and try again", true),
+        ] {
+            let start = tokio::time::Instant::now();
+            let r: Result<(), Error> = keys.caught_up(|| async { Err(refusal(message)) }).await;
+            assert!(r.unwrap_err().to_string().contains(message));
+            assert_eq!(start.elapsed(), if waits { CATCH_UP } else { Duration::ZERO }, "{message}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

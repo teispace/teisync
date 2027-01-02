@@ -1290,6 +1290,7 @@ impl<S: SyncStore> Server<S> {
         }
         // Its children's members read them through it: that ends on each child's own log.
         if !self.store.space_children(tenant, space).await?.is_empty() {
+            // (The SDK tells this conflict from a log that moved on by how it begins.)
             return Err(refused(ErrorKind::Conflict, "the space has children: detach or delete them first"));
         }
         let card = self.store.account_card(tenant, account).await?.ok_or_else(|| {
