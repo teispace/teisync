@@ -1630,9 +1630,7 @@ impl StoreKeyring {
         let (resync, recert, due) = self
             .read(|s| (crate::resync::to_bytes(&s.resync), spaces_bytes(&s.recert), parked_bytes(&s.wraps_due)))
             .unwrap_or_default();
-        store.set_keyring_secret(RESYNC, &resync)?;
-        store.set_keyring_secret(RECERT, &recert)?;
-        store.set_keyring_secret(WRAPS_DUE, &due)
+        store.keyring_reseal(&[], &[(RESYNC, Some(resync)), (RECERT, Some(recert)), (WRAPS_DUE, Some(due))])
     }
 
     /// After a server restore (design §6.5, [`crate::resync`]): every private space the account is in reads its key
@@ -1736,11 +1734,7 @@ impl StoreKeyring {
             // rotator's device wraps its key to every member again, so none whose wrap was lost goes without it.
             let mut due = self.due_back(space);
             due.extend(self.wrap_current(space).unwrap_or_default());
-            self.write(|s| {
-                s.resync.remove(&space);
-                s.wraps_due.extend(due);
-            });
-            self.save_resync(store)?;
+            self.step(store, space, &Stepped::Done(due))?;
             return Ok(CaughtUp::Changed);
         }
         if r.fork.is_some() {
@@ -1751,10 +1745,7 @@ impl StoreKeyring {
             r.lacked_from = k as u64;
             r.server_epoch = Log::replay(space, entries[..k].iter().cloned()).map_err(|_| corrupt_log())?.epoch();
         }
-        self.write(|s| {
-            s.resync.insert(space, r);
-        });
-        self.save_resync(store)?;
+        self.step(store, space, &Stepped::On(r))?;
         if self.adopt_if_safe(store, space)? {
             return Ok(CaughtUp::Reread);
         }
@@ -1823,6 +1814,15 @@ impl StoreKeyring {
                 Stepped::Done(due)
             }
         }
+    }
+
+    /// Stores what a step leaves of `space`, in one transaction, then holds it: a write that fails leaves the space as it
+    /// was, so the step is taken again.
+    fn step(&self, store: &mut Store, space: SpaceId, stepped: &Stepped) -> Result<(), StoreError> {
+        let secrets = self.read(|s| stepped.secrets(space, s.resync.clone(), s.wraps_due.clone())).unwrap_or_default();
+        store.keyring_update(space, &KeyringUpdate { secrets, ..KeyringUpdate::default() })?;
+        self.write(|s| stepped.hold(space, s));
+        Ok(())
     }
 
     /// A forked space whose server branch is now safe to take: it has every account this device saw removed (or
@@ -2919,6 +2919,19 @@ impl Stepped {
             }
         }
     }
+
+    /// The same in `s`, once it is stored.
+    fn hold(&self, space: SpaceId, s: &mut State) {
+        match self {
+            Self::On(r) => {
+                s.resync.insert(space, r.clone());
+            }
+            Self::Done(due) => {
+                s.resync.remove(&space);
+                s.wraps_due.extend(due.iter().cloned());
+            }
+        }
+    }
 }
 
 pub(crate) enum Applied {
@@ -3309,15 +3322,8 @@ impl Keyring for StoreKeyring {
                 // Kept above.
                 Some(Applied::Child(_)) | None => {}
             }
-            match &stepped {
-                None => {}
-                Some(Stepped::On(r)) => {
-                    s.resync.insert(space, r.clone());
-                }
-                Some(Stepped::Done(due)) => {
-                    s.resync.remove(&space);
-                    s.wraps_due.extend(due.iter().cloned());
-                }
+            if let Some(st) = &stepped {
+                st.hold(space, s);
             }
         });
         // Back in step, or relaying: the next batch may be due.

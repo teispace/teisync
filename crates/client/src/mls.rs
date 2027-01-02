@@ -4036,6 +4036,44 @@ mod tests {
         }
     }
 
+    /// Bob's device read a restored server's log to its head, and the store fails as it notes that the space is in step:
+    /// the keys it was given still go back to the server, also when the app restarts in between.
+    #[test]
+    fn a_failed_write_at_the_end_of_a_restored_servers_log_forgets_no_key() {
+        for restarts in [false, true] {
+            for name in ["restore-resync", "restore-wraps"] {
+                let what = format!("{name}, restarts: {restarts}");
+                let bob = Arc::new(AccountKeys::generate().unwrap());
+                let (mut w, _, mut b1, disk) = with_store_on_disk(&bob);
+                let space = w.space;
+                w.fetch(&mut [&mut b1]);
+                let account = teisync_foundation::AccountId::from_bytes([1; 16]);
+                b1.store.set_grants(account, &[listed(space)]).unwrap();
+                b1.ring.restore(&mut b1.store).unwrap();
+                w.catch_up(&mut b1);
+                assert_eq!(b1.ring.wrap_spaces(), []);
+                disk.fail(&format!("INSERT ON _ts_meta WHEN NEW.k = 'key:{name}'"));
+                assert!(b1.ring.caught_up(&mut b1.store, space).is_err(), "{what}");
+                disk.heal();
+                if restarts {
+                    drop(b1);
+                    b1 = disk.open(&bob);
+                }
+                assert_eq!(b1.ring.resyncing(), [space], "{what}: not in step yet");
+                b1.ring.caught_up(&mut b1.store, space).unwrap();
+                for reopened in [false, true] {
+                    if reopened {
+                        drop(b1);
+                        b1 = disk.open(&bob);
+                    }
+                    assert!(!b1.ring.resyncs(space), "{what}");
+                    assert_eq!(b1.ring.wrap_spaces(), [space], "{what}: its keys go back");
+                    assert_eq!(b1.ring.recert_spaces(), [space], "{what}: and its certificate");
+                }
+            }
+        }
+    }
+
     /// A phone whose log forks from a restored server's takes the server's in the middle of a pull's answer, and reads it
     /// from the start on the same connection. As it does when the events come one by one.
     #[test]
