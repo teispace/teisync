@@ -440,6 +440,9 @@ impl StoreKeyring {
         };
         #[cfg(feature = "mls")]
         ring.mls_load(store)?;
+        // The app may have ended after a key was stored and before what waits for it was opened. If that can't be stored
+        // now either, the next handshake tries again.
+        let _ = ring.open_waiting(store);
         Ok(ring)
     }
 
@@ -734,11 +737,10 @@ impl StoreKeyring {
         self.device_id
     }
 
-    fn save_boxes(&self, store: &mut Store, boxes: &[BoxKeys]) -> Result<(), KeysError> {
-        let seeds: Vec<u8> = boxes.iter().flat_map(|b| *b.seed().expose()).collect();
-        let sealed = seal_at_rest(self.account.vault(), "account-boxes", &[], &seeds)?;
-        store.set_keyring_secret(BOXES, &sealed)?;
-        Ok(())
+    /// `boxes` sealed under the vault key, for the store.
+    fn seal_boxes(&self, boxes: &[BoxKeys]) -> Result<Vec<u8>, KeysError> {
+        let seeds: Zeroizing<Vec<u8>> = Zeroizing::new(boxes.iter().flat_map(|b| *b.seed().expose()).collect());
+        Ok(seal_at_rest(self.account.vault(), "account-boxes", &[], &seeds)?)
     }
 
     /// Makes the account's next box key, keeps it here, and returns the [`AccountBox`] that hands every
@@ -751,8 +753,8 @@ impl StoreKeyring {
         self.mls_keep_devices(store, &devices.iter().map(|(d, _)| *d).collect::<Vec<_>>())?;
         let mut boxes = self.boxes();
         boxes.push(BoxKeys::generate()?);
-        self.save_boxes(store, &boxes)?;
-        self.write(|s| s.boxes.clone_from(&boxes));
+        store.set_keyring_secret(BOXES, &self.seal_boxes(&boxes)?)?;
+        self.write(|s| s.boxes = boxes);
         self.account_box(devices)?.ok_or(KeysError::Membership("no box key"))
     }
 
@@ -796,41 +798,45 @@ impl StoreKeyring {
             return Ok(false);
         }
         let boxes = ab.open(&self.account, self.device_id, &self.device, require_hybrid)?;
-        self.save_boxes(store, &boxes)?;
-        self.write(|s| s.boxes.clone_from(&boxes));
-        let parked = self.read(|s| s.parked.clone()).unwrap_or_default();
-        let mut waiting = Vec::new();
-        let mut opened = Vec::new();
-        for (space, payload) in parked {
-            let key = match KeyPayload::from_bytes(&payload) {
-                Ok(KeyPayload::Epoch(w)) => {
-                    let Some(b) = boxes.iter().find(|b| b.public() == w.recipient()) else {
-                        waiting.push((space, payload));
-                        continue;
-                    };
-                    w.open_box(b).ok()
+        let opened = self.open_with(store, &boxes, vec![(BOXES, self.seal_boxes(&boxes)?)])?;
+        self.write(|s| s.boxes = boxes);
+        Ok(opened)
+    }
+
+    /// Opens the keys that wait for one this device has already: wraps to one of its box keys, and the keys of spaces with a
+    /// parent whose key is here. Nothing waits like that unless a write failed, or the app ended, before they were opened.
+    fn open_waiting(&self, store: &mut Store) -> Result<bool, KeysError> {
+        self.open_with(store, &self.boxes(), Vec::new())
+    }
+
+    /// Opens the wraps that waited for one of `boxes`, and the keys of spaces with a parent that waited for what opens.
+    /// Stores it all with `secrets` (the box keys, when they just came) in one transaction, so a stop can't leave wraps
+    /// waiting for a key that is here. Returns whether any key opened.
+    fn open_with(
+        &self,
+        store: &mut Store,
+        boxes: &[BoxKeys],
+        mut secrets: Vec<(&'static str, Vec<u8>)>,
+    ) -> Result<bool, KeysError> {
+        let (waiting, opened) = self
+            .read(|s| {
+                let (mut waiting, mut opened) = (Vec::new(), BTreeMap::new());
+                for (space, payload) in &s.parked {
+                    let Ok(KeyPayload::Epoch(w)) = KeyPayload::from_bytes(payload) else { continue };
+                    match boxes.iter().chain(&s.previous_boxes).find(|b| b.public() == w.recipient()) {
+                        None => waiting.push((*space, payload.clone())),
+                        Some(b) => opened.extend(w.open_box(b).ok().map(|k| ((k.space, k.epoch), k))),
+                    }
                 }
-                _ => None,
-            };
-            if let Some(k) = key {
-                let sealed =
-                    seal_at_rest(self.account.vault(), "epoch-key", &epoch_ctx(space, k.epoch), k.secret().expose())?;
-                store.keyring_update(
-                    space,
-                    &KeyringUpdate { epoch: Some((k.epoch, sealed)), ..KeyringUpdate::default() },
-                )?;
-                opened.push(k);
-            }
+                ((waiting.len() < s.parked.len()).then_some(waiting), opened)
+            })
+            .unwrap_or_default();
+        secrets.extend(waiting.as_ref().map(|w| (PARKED, parked_bytes(w))));
+        let changed = self.take_opened(store, secrets, opened)?;
+        if let Some(waiting) = waiting {
+            self.write(|s| s.parked = waiting);
         }
-        store.set_keyring_secret(PARKED, &parked_bytes(&waiting))?;
-        let changed = !opened.is_empty();
-        self.write(|s| {
-            s.parked = waiting;
-            for k in opened {
-                s.epochs.insert((k.space, k.epoch), k);
-            }
-        });
-        Ok(self.open_children(store)? || changed)
+        Ok(changed)
     }
 
     /// The events that move this account to its current box keys in `space`, or `None` when the space's log has
@@ -2639,7 +2645,7 @@ impl StoreKeyring {
                 // admin who sealed it may have stepped down.
                 let admin =
                     st.logs.get(&space).and_then(|l| l.member(&w.author())).is_some_and(|m| m.role == ROLE_ADMIN);
-                match self.open_child(st, space, &w, admin) {
+                match self.open_child(st, &BTreeMap::new(), space, &w, admin) {
                     Child::Opens(key) => Some(Applied::Epoch(self.seal_epoch(&key)?, key)),
                     Child::Waits => {
                         let mut b = vec![u8::from(admin)];
@@ -2811,13 +2817,22 @@ impl StoreKeyring {
     }
 
     /// Checks a key sealed under the parent's and opens it. `admin`: its author was an admin of the space when it came.
-    fn open_child(&self, s: &State, space: SpaceId, w: &ChildWrap, admin: bool) -> Child {
+    /// `opened`: keys that just opened and aren't held yet.
+    fn open_child(
+        &self,
+        s: &State,
+        opened: &BTreeMap<(SpaceId, u32), EpochKey>,
+        space: SpaceId,
+        w: &ChildWrap,
+        admin: bool,
+    ) -> Child {
         let Some(log) = s.logs.get(&space) else { return Child::Refused };
         let ((parent, at), epoch) = (w.parent(), w.epoch());
         if w.space() != space
             || w.verify().is_err()
             || !log.was_under(epoch, parent, at)
             || s.epochs.contains_key(&(space, epoch))
+            || opened.contains_key(&(space, epoch))
         {
             return Child::Refused;
         }
@@ -2832,41 +2847,59 @@ impl StoreKeyring {
                 return Child::Waits;
             }
         }
-        match s.epochs.get(&(parent, at)) {
+        match opened.get(&(parent, at)).or_else(|| s.epochs.get(&(parent, at))) {
             None => Child::Waits,
             Some(key) => w.open(key).map_or(Child::Refused, Child::Opens),
         }
     }
 
     /// Opens the waiting keys of spaces with a parent whose parent's key is here now. Returns whether any did.
-    fn open_children(&self, store: &mut Store) -> Result<bool, StoreError> {
-        let waiting = self.read(|s| s.children.clone()).unwrap_or_default();
-        let (mut left, mut opened) = (Vec::new(), Vec::new());
-        for (space, payload) in waiting.iter().cloned() {
-            let Some((&admin, bytes)) = payload.split_first() else { continue };
-            let Ok(KeyPayload::Child(w)) = KeyPayload::from_bytes(bytes) else { continue };
-            match self.read(|s| self.open_child(s, space, &w, admin == 1)) {
-                Some(Child::Opens(key)) => opened.push(key),
-                Some(Child::Waits) | None => left.push((space, payload)),
-                Some(Child::Refused) => {}
-            }
-        }
-        if left.len() == waiting.len() {
+    pub(crate) fn open_children(&self, store: &mut Store) -> Result<bool, StoreError> {
+        self.take_opened(store, Vec::new(), BTreeMap::new())
+    }
+
+    /// Takes the keys in `opened`, and those of spaces with a parent that waited for the parent's key and open now, and
+    /// stores them with `secrets` in one transaction. Returns whether there was any key.
+    fn take_opened(
+        &self,
+        store: &mut Store,
+        mut secrets: Vec<(&'static str, Vec<u8>)>,
+        mut opened: BTreeMap<(SpaceId, u32), EpochKey>,
+    ) -> Result<bool, StoreError> {
+        // Moved to another root key, which the store is sealed under: what waits opens when the client reopens.
+        if self.retired.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        for key in &opened {
-            let sealed = self.seal_epoch(key).ok_or_else(|| StoreError::Corrupt("epoch key".into()))?;
-            let update = KeyringUpdate { private: true, epoch: Some((key.epoch, sealed)), ..KeyringUpdate::default() };
-            store.keyring_update(key.space, &update)?;
+        let left = self
+            .read(|s| {
+                let mut left = Vec::new();
+                for (space, payload) in &s.children {
+                    let Some((&admin, bytes)) = payload.split_first() else { continue };
+                    let Ok(KeyPayload::Child(w)) = KeyPayload::from_bytes(bytes) else { continue };
+                    match self.open_child(s, &opened, *space, &w, admin == 1) {
+                        Child::Opens(key) => drop(opened.insert((key.space, key.epoch), key)),
+                        Child::Waits => left.push((*space, payload.clone())),
+                        Child::Refused => {}
+                    }
+                }
+                (left.len() < s.children.len()).then_some(left)
+            })
+            .flatten();
+        secrets.extend(left.as_ref().map(|l| (CHILDREN, parked_bytes(l))));
+        if opened.is_empty() && secrets.is_empty() {
+            return Ok(false);
         }
-        store.set_keyring_secret(CHILDREN, &parked_bytes(&left))?;
+        let seal = |k: &EpochKey| {
+            let sealed = self.seal_epoch(k).ok_or_else(|| StoreError::Corrupt("epoch key".into()))?;
+            Ok((k.space, k.epoch, sealed))
+        };
+        let epochs = opened.values().map(seal).collect::<Result<Vec<_>, StoreError>>()?;
+        store.keyring_take(&epochs, &secrets)?;
         let changed = !opened.is_empty();
         self.write(|s| {
-            s.children = left;
-            for key in opened {
-                s.private.insert(key.space);
-                s.epochs.insert((key.space, key.epoch), key);
-            }
+            s.children = left.unwrap_or_else(|| std::mem::take(&mut s.children));
+            s.private.extend(opened.keys().map(|(space, _)| *space));
+            s.epochs.extend(opened);
         });
         Ok(changed)
     }
@@ -3144,6 +3177,11 @@ impl Keyring for StoreKeyring {
         for space in self.forked() {
             self.adopt_if_safe(store, space)?;
         }
+        // The same for a key that came when what waited for it couldn't be stored: opened now.
+        self.open_waiting(store).map_err(|e| match e {
+            KeysError::Store(e) => e,
+            _ => StoreError::Corrupt("waiting keys".into()),
+        })?;
         let opened = self.read(|s| s.starts.clone()).unwrap_or_default();
         for g in grants.iter().filter(|g| g.mode != SpaceMode::Private && opened.contains(&g.space)) {
             let space = g.space;

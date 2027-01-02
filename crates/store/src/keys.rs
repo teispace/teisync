@@ -314,6 +314,31 @@ impl Store {
         set_meta(&self.conn, &format!("key:{name}"), sealed)
     }
 
+    /// Stores sealed epoch keys (by space and epoch) and keyring secrets by name in one transaction, for keys that arrive
+    /// together with what they open. A key makes its space private.
+    pub fn keyring_take(
+        &mut self,
+        epochs: &[(SpaceId, u32, Vec<u8>)],
+        secrets: &[(&str, Vec<u8>)],
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        for (space, epoch, sealed) in epochs {
+            tx.exec(
+                "INSERT INTO _ts_key_space (space, private) VALUES (?1, 1) ON CONFLICT (space) DO UPDATE SET private = 1",
+                [space.as_bytes()],
+            )?;
+            tx.exec(
+                "INSERT OR REPLACE INTO _ts_key_epoch (space, epoch, sealed) VALUES (?1, ?2, ?3)",
+                params![space.as_bytes(), i64::from(*epoch), sealed],
+            )?;
+        }
+        for (name, sealed) in secrets {
+            set_meta(&tx, &format!("key:{name}"), sealed)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Replaces sealed secrets in one transaction: every epoch key in `epochs` (by space and epoch), and each named
     /// keyring secret in `secrets` (`None` deletes it). For moving the keyring to another vault key (the account
     /// changed its root key) without a crash leaving it half moved.
