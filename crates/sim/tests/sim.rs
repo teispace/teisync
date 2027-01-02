@@ -187,6 +187,17 @@ fn lost_commit_seeds_of_443() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Seeds where a device added to the MLS space's group waited for good for its epoch's tree (#186): the one that made
+/// the commit was revoked before it uploaded the tree. Another device of its account does that now.
+#[test]
+fn missing_tree_seeds_of_186() {
+    let failures: Vec<String> = std::thread::scope(|s| {
+        let runs = [50_178, 50_535, 2_508_061].map(|seed| s.spawn(move || teisync_sim::run_seed(seed)));
+        runs.into_iter().filter_map(|r| r.join().unwrap().err()).map(|f| f.to_string()).collect()
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Devices out of step with the MLS space's group join it again by external commits (#186). In each of these seeds one
 /// took an older group info for the newest epoch's before, which put the other devices out of step.
 #[test]

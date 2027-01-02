@@ -63,8 +63,14 @@ done
 #   App Store encrypts an app's code, so there the raw size is what is downloaded.
 # - lld's -O2 also merges a string into another that ends with it (read-only string sections only) and lays strings
 #   out so they compress better: about 8 KB.
+# - lld places functions that look alike next to each other (`--bp-compression-sort=function`): about 207 KB, 191 KB on
+#   x86_64. Only their order changes. Deflate finds repeats at most 32 KB back; for a compressor that looks further
+#   back the order makes little difference (brotli: 8 KB).
+# - Relocations in Android's packed format (`--pack-dyn-relocs=android`): about 22 KB, and 211 KB less raw. The loader
+#   reads it from API 23 on; `relr`, the format after it, needs API 28.
+# The last two are measured with NDK r30 (lld 21). An lld that lacks one stops with "unknown argument".
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384 -C llvm-args=-enable-machine-outliner=never \
--C link-arg=-Wl,-O2"
+-C link-arg=-Wl,-O2 -C link-arg=-Wl,--bp-compression-sort=function -C link-arg=-Wl,--pack-dyn-relocs=android"
 # cargo-ndk passes TARGET_CFLAGS on to the NDK's clang for the Android targets (not to build scripts).
 # The mobile C flags (sdk/mobile-cflags.sh) go with them.
 . "$repo/sdk/mobile-cflags.sh"

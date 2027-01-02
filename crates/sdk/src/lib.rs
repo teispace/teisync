@@ -1856,9 +1856,11 @@ impl Client {
     /// - every private space it is in starts a new key epoch, wrapped to box keys the revoked device doesn't hold.
     ///
     /// The devices that remain keep every older key, so history stays readable. Needs the network; when part of it
-    /// fails, the error is returned and the background task finishes the rest. The revoked device keeps the
-    /// account root key, so it must also lose its sign-in (end its sessions at the identity provider): one that
-    /// can still sign in as the account could register itself again.
+    /// fails, the error is returned and the background task finishes the rest. With [`ErrorKind::Conflict`] the device
+    /// is removed already, and only a space that can't take its new epoch yet is left (its key log moved on first, or
+    /// isn't in step with a restored server's): that follows by itself, so the call needn't be repeated. The revoked
+    /// device keeps the account root key, so it must also lose its sign-in (end its sessions at the identity provider):
+    /// one that can still sign in as the account could register itself again.
     #[cfg(feature = "private")]
     pub async fn revoke_device(&self, device: DeviceId) -> Result<(), Error> {
         self.keys()?.revoke(device).await

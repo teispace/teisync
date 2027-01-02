@@ -8,7 +8,8 @@ package com.teispace.teisync.proto.client.v1;
 /**
  * <pre>
  * Revokes one of this account's devices (a lost phone) and moves the account's keys on, so it can't read anything
- * written from now on. History stays readable on the devices that remain.
+ * written from now on. History stays readable on the devices that remain. On CONFLICT the device is removed already, and
+ * only a private space that can't take its new key yet is left: that follows by itself, so the call needn't be repeated.
  * </pre>
  *
  * Protobuf type {@code teisync.client.v1.RevokeDeviceRequest}
@@ -147,7 +148,8 @@ public  final class RevokeDeviceRequest extends
   /**
    * <pre>
    * Revokes one of this account's devices (a lost phone) and moves the account's keys on, so it can't read anything
-   * written from now on. History stays readable on the devices that remain.
+   * written from now on. History stays readable on the devices that remain. On CONFLICT the device is removed already, and
+   * only a private space that can't take its new key yet is left: that follows by itself, so the call needn't be repeated.
    * </pre>
    *
    * Protobuf type {@code teisync.client.v1.RevokeDeviceRequest}

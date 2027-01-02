@@ -1210,8 +1210,21 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
 
       Any admin's device removes again, or gives the role back, on the branch (with a new epoch when the role loses
       a right); then devices take the branch as their log and read it again for its keys. The keys of the epochs the
-      device's own branch started after the fork are set aside (kept sealed at rest, never sealed with), so the
-      branch's keys of those numbers count.
+      device's own branch started after the fork, and of epoch 0 when the logs differ from the first entry, are set
+      aside (kept sealed at rest, never sealed with), so the branch's keys of those numbers count. In an MLS space, a
+      group that took a commit of a lost epoch is then out of step, and the device joins again.
+
+      An epoch due in a space that can't take one from the device yet (it hasn't read the server's log to its head, that
+      log forks from its own, the account waits to be let back in, or it would take a commit to the space's MLS group)
+      is started once the space is back in step. So is the move to the account's new box key there. Neither holds up the
+      account's other spaces. How far the device is with the server's log is stored with the event that says so, so a
+      restart loses no entry.
+
+      Two devices of an account can start the same epoch, or the same space, when a restore loses the first start. The
+      entries that start one (the first entry, `Rotate`, `Follow`) are therefore signed with a fresh random nonce, so
+      the second start is another entry and shows as a fork. The signature format and its check don't change. A second
+      wrap never replaces a key a device holds, also not after a restore: a revoked device keeps the account's signing
+      key and could make one.
     - A server that fakes a restore and serves an older log gains nothing: devices keep sealing nothing until it has
       the removals they saw, with a new epoch. **The cost is availability:** a space stays locked (seals nothing, so
       its writes wait on the device) until it heals: until the server has the device's log again, or a branch it may

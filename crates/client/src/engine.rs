@@ -498,6 +498,11 @@ impl SyncEngine {
         let Some(have) = self.keyring.key_cursor(space) else { return Ok(()) };
         if seq > have {
             if prev > have {
+                // The end of a pull's answer that began before the device took a restored server's log, which it reads
+                // from the start: that pull is over, and the next one goes out.
+                if payload.is_empty() && self.keyring.resyncing().contains(&space) {
+                    self.key_pulls.remove(&space);
+                }
                 self.pull_keys(space, have, seq, out);
                 return Ok(());
             }
