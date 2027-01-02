@@ -283,6 +283,13 @@ pub(crate) struct Keys {
     /// Check the account's device list for removed devices that still hold the account box (at start and after
     /// every reconnect: an admin may have removed one meanwhile).
     check_devices: AtomicBool,
+    /// The account's active devices as last listed, and whether each has an ML-KEM key.
+    active: Mutex<Option<HashSet<(DeviceId, bool)>>>,
+    /// Look for devices of the account that have no grant of its box ([`Keys::top_up`]): the connection came back, or the
+    /// list has a new one.
+    look_for_new: AtomicBool,
+    /// Whether the client was connected when the background task's last pass began.
+    live: AtomicBool,
 }
 
 impl Drop for Keys {
@@ -338,6 +345,9 @@ impl Keys {
             start_refused: Mutex::new(HashSet::new()),
             policy_refused: Mutex::new(HashSet::new()),
             check_devices: AtomicBool::new(true),
+            active: Mutex::new(None),
+            look_for_new: AtomicBool::new(false),
+            live: AtomicBool::new(false),
         })
     }
 
@@ -473,13 +483,14 @@ impl Keys {
         Ok(self.listed().await?.into_iter().map(|(d, _)| d).collect())
     }
 
-    /// [`Keys::devices`] with their certificates.
+    /// [`Keys::devices`] with their certificates. Has the background task look whether one that is new since the last time
+    /// needs the account's box key ([`Keys::top_up`]).
     async fn listed(&self) -> Result<Vec<(AccountDevice, DeviceCert)>, Error> {
         let out =
             json(self.http.get(format!("{}/v1/devices", self.url)).bearer_auth(self.token()).send().await).await?;
         let me = self.ring.account().identity_public();
         let list = out.get("devices").and_then(|d| d.as_array()).cloned().unwrap_or_default();
-        Ok(list
+        let listed: Vec<(AccountDevice, DeviceCert)> = list
             .iter()
             .filter_map(|d| {
                 let cert = DeviceCert::from_bytes(&unhex(d.get("cert")?.as_str()?)?).ok()?;
@@ -495,7 +506,15 @@ impl Keys {
                     (listed, cert)
                 })
             })
-            .collect())
+            .collect();
+        let active = listed.iter().filter(|(d, _)| d.revoked_ms.is_none());
+        let active: HashSet<_> = active.map(|(d, _)| (d.device, d.to.pq.is_some())).collect();
+        let before = self.active.lock().unwrap_or_else(PoisonError::into_inner).replace(active.clone());
+        if before.is_some_and(|b| !active.is_subset(&b)) {
+            self.look_for_new.store(true, Ordering::Relaxed);
+            self.changed.notify_one();
+        }
+        Ok(listed)
     }
 
     /// Removes `device` on the server, then moves the account's keys on (see [`Keys::rekey`]).
@@ -877,6 +896,29 @@ impl Keys {
         Ok(true)
     }
 
+    /// [`Keys::top_up`], when the keyring asks for it or there may be a new device. For the latter only while connected,
+    /// and not once the server was restored: then the app's next start looks.
+    async fn top_up_due(&self) -> Result<(), Error> {
+        let asked = self.ring.take_top_up();
+        let look = self.live.load(Ordering::Relaxed)
+            && self.look_for_new.swap(false, Ordering::Relaxed)
+            && self.ring.box_generation() > 0
+            && !self.ring.was_restored();
+        if !asked && !look {
+            return Ok(());
+        }
+        let done = self.top_up().await;
+        if done.is_err() {
+            if asked {
+                self.ring.want_top_up();
+            }
+            if look {
+                self.look_for_new.store(true, Ordering::Relaxed);
+            }
+        }
+        done
+    }
+
     /// Grants the account box to active devices of the account that have no grant yet (they joined after the box
     /// key moved, with a recovery code say), or only a classic one while they list an ML-KEM key now (they
     /// upgraded, and refuse classic grants from then on).
@@ -906,6 +948,7 @@ impl Keys {
                 let Some(k) = keys.upgrade() else { return };
                 if k.on.load(Ordering::Relaxed) {
                     k.passes.fetch_add(1, Ordering::Relaxed);
+                    k.live.store(*status.borrow() == SyncStatus::Live, Ordering::Relaxed);
                     let started = std::time::Instant::now();
                     #[cfg(feature = "mls")]
                     k.mls_looked.store(k.clock.now_ms(), Ordering::Relaxed);
@@ -940,6 +983,7 @@ impl Keys {
                             k.start_refused.lock().unwrap_or_else(PoisonError::into_inner).clear();
                             k.policy_refused.lock().unwrap_or_else(PoisonError::into_inner).clear();
                             k.check_devices.store(true, Ordering::Relaxed);
+                            k.look_for_new.store(true, Ordering::Relaxed);
                         }
                     }
                 }
@@ -1018,12 +1062,7 @@ impl Keys {
                 }
             }
         }
-        if self.ring.take_top_up()
-            && let Err(e) = self.top_up().await
-        {
-            self.ring.want_top_up();
-            return Err(e);
-        }
+        self.top_up_due().await?;
         self.resync_posts().await?;
         go_on(&mut first, self.epochs().await)?;
         // Someone claimed an invite code of a space this account administers: invite their card as the code
@@ -1628,15 +1667,45 @@ impl Keys {
     }
 
     /// Creates a private space on the server (or finds the one this account created with that id) and starts its key log.
-    /// Nothing is created when that couldn't start now ([`Keys::ready_to_start`]).
+    /// Nothing is created when that couldn't start now ([`Keys::ready_to_start`]). Once the space is there, a start that
+    /// may go through later is left to the background task, and this is done: what is written to the space waits here.
     pub(crate) async fn create_space(&self, space: SpaceId, kind: &str) -> Result<(), Error> {
         self.ensure_registered().await?;
         let _one = self.rekeying.lock().await;
         self.ready_to_start().await?;
+        if !self.post_space(space, kind).await? {
+            // No answer: it may be there. Asked again, the server takes this for a retry.
+            self.keep_start(space)?;
+            if !self.post_space(space, kind).await? {
+                return Err(Error::Network("the server didn't say whether it created the space".into()));
+            }
+        }
+        self.keep_start(space)?;
+        match self.post_start(space).await {
+            Err(e) if may_pass_later(&e) => {
+                self.changed.notify_one();
+                Ok(())
+            }
+            r => r,
+        }
+    }
+
+    /// Asks the server for a new private space. `false` when it may have made it and didn't say.
+    async fn post_space(&self, space: SpaceId, kind: &str) -> Result<bool, Error> {
         let body = json!({ "id": space.to_string(), "kind": kind });
-        json(self.http.post(format!("{}/v1/spaces", self.url)).bearer_auth(self.token()).json(&body).send().await)
-            .await?;
-        self.post_start(space).await
+        let sent = self.http.post(format!("{}/v1/spaces", self.url)).bearer_auth(self.token()).json(&body).send().await;
+        let unsent = sent.as_ref().is_err_and(|e| e.is_connect() || e.is_builder());
+        match json(sent).await {
+            Ok(_) => Ok(true),
+            Err(Error::Network(_) | Error::Server { status: 408 | 500.., .. }) if !unsent => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Opens `space` as private here, with a pending start until its key log is here ([`Keys::resume_starts`]).
+    fn keep_start(&self, space: SpaceId) -> Result<(), Error> {
+        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(self.ring.open_private(&mut store, space)?)
     }
 
     /// Opens `space` as private here (see [`Client::open_private_space`](crate::Client::open_private_space)) and
@@ -1661,12 +1730,13 @@ impl Keys {
     /// connection) or another refusal (the space changed on the server since) isn't posted again until the next
     /// connection. A failure in one space doesn't hold up the others; the first comes back, so the pass is retried.
     async fn resume_starts(&self) -> Result<(), Error> {
-        let pending = self.ring.pending_starts();
-        if pending.is_empty() {
+        if self.ring.pending_starts().is_empty() {
             return Ok(());
         }
-        let grants = self.store.lock().unwrap_or_else(PoisonError::into_inner).grants()?;
         let _one = self.rekeying.lock().await;
+        // (Read with the lock held: a start the app waits for may have been finished meanwhile.)
+        let pending = self.ring.pending_starts();
+        let grants = self.store.lock().unwrap_or_else(PoisonError::into_inner).grants()?;
         let (mut first, mut ready) = (None, false);
         for (space, started) in pending {
             if started {
@@ -1682,17 +1752,18 @@ impl Keys {
             if !admin || refused || self.ring.holding(space) {
                 continue;
             }
-            if !ready {
-                self.ready_to_start().await?;
-                ready = true;
-            }
-            let posted = match self.ring.create_events(space, self.clock.now_ms()) {
-                Ok(events) => self.post(space, events).await,
-                Err(e) => Err(Error::Keys(e)),
+            let checked = if ready { Ok(()) } else { self.ready_to_start().await };
+            let started = match checked {
+                Ok(()) => {
+                    ready = true;
+                    self.post_start(space).await
+                }
+                Err(e) if may_pass_later(&e) => return Err(e),
+                Err(e) => Err(e),
             };
-            match posted {
+            match started {
                 Ok(()) => {}
-                Err(Error::Server { status: 400..=499, .. }) => {
+                Err(e @ Error::Server { .. }) if !may_pass_later(&e) => {
                     self.start_refused.lock().unwrap_or_else(PoisonError::into_inner).insert(space);
                 }
                 Err(e) => {
@@ -1703,33 +1774,36 @@ impl Keys {
         first.map_or(Ok(()), Err)
     }
 
-    /// Brings this device and the server to the same box key of the account before a space starts, with `rekeying` held by
-    /// the caller: the space's first key is wrapped to it, and the server takes the one in the account's card only.
-    /// Another device may have moved it on, which no space's log tells an account that is in none. Fails while this
-    /// device has no grant for it: another device of the account gives one.
+    /// Takes the account's newest box key from the server before a space starts, with `rekeying` held by the caller: the
+    /// space's first key is wrapped to it, and the server takes the one in the account's card only. Another device may
+    /// have moved it on, which no space's log tells an account that is in none. Publishes nothing:
+    /// - [`Error::NoAccountKey`] while this device has no grant for it (another device of the account gives one), or made
+    ///   it and the background task hasn't published it yet;
+    /// - what the server answers to such a start when it doesn't have the key this device holds, or was restored since
+    ///   this keyring was opened.
     async fn ready_to_start(&self) -> Result<(), Error> {
-        let mut server = self.fetch_box().await?;
-        let pending = self.ring.box_pending();
-        if pending || server.as_ref().map_or(0, AccountBox::generation) < self.ring.box_generation() {
-            // Made here and not published yet, or a restored server lost it: then the others get their grants again as
-            // they show up (`top_up`).
-            let to = if pending { self.active_boxes().await? } else { Vec::new() };
-            if let Some(ab) = self.ring.account_box(&to)? {
-                self.publish_or_adopt(&ab).await?;
-                server = self.fetch_box().await?;
-            }
+        let server = self.fetch_box().await?;
+        if self.ring.box_pending() {
+            return Err(Error::NoAccountKey);
+        }
+        let unpublished = || Error::Server {
+            status: 403,
+            message: "an ML-KEM key the account didn't publish".into(),
+            kind: None,
+            retry_after_ms: None,
+        };
+        if server.as_ref().map_or(0, AccountBox::generation) < self.ring.box_generation() {
+            return Err(unpublished());
         }
         let Some(server) = server else { return Ok(()) };
         if server.boxk() != self.ring.box_public() {
             self.sync_box().await?;
         }
         if server.boxk() != self.ring.box_public() {
-            return Err(Error::Server {
-                status: 409,
-                message: "this device waits for the account's key from another of its devices: try again later".into(),
-                kind: Some(ErrorKind::Retry),
-                retry_after_ms: None,
-            });
+            return Err(Error::NoAccountKey);
+        }
+        if self.ring.box_generation() > 0 && self.ring.was_restored() {
+            return Err(unpublished());
         }
         Ok(())
     }
@@ -1737,19 +1811,40 @@ impl Keys {
     /// Starts the key log of a space that is on the server already.
     pub(crate) async fn start_space(&self, space: SpaceId) -> Result<(), Error> {
         self.ensure_registered().await?;
+        self.keep_start(space)?;
         let _one = self.rekeying.lock().await;
         self.ready_to_start().await?;
         self.post_start(space).await
     }
 
-    /// Marks the space private here and posts its first key events.
+    /// Posts the first key events of a space with a pending start ([`Keys::keep_start`]), after [`Keys::ready_to_start`]
+    /// and with `rekeying` still held. When another device moved the account to another box key meanwhile, once more with
+    /// that one.
     async fn post_start(&self, space: SpaceId) -> Result<(), Error> {
-        {
-            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-            self.ring.mark_private(&mut store, space).map_err(Error::Keys)?;
+        let mut again = false;
+        loop {
+            let boxk = self.ring.box_public();
+            let events = self.ring.create_events(space, self.clock.now_ms()).map_err(Error::Keys)?;
+            match self.post(space, events).await {
+                Ok(()) => break,
+                Err(e @ Error::Server { status: 403 | 409, .. }) => {
+                    self.ready_to_start().await?;
+                    if self.ring.box_public() == boxk {
+                        return Err(e);
+                    }
+                    if again {
+                        return Err(Error::NoAccountKey);
+                    }
+                    again = true;
+                }
+                Err(e) => return Err(e),
+            }
         }
-        let events = self.ring.create_events(space, self.clock.now_ms()).map_err(Error::Keys)?;
-        self.post(space, events).await
+        // (Else its events are still on their way back, and the background task forgets the start.)
+        if self.ring.log(space).is_some() {
+            self.ring.drop_start(&mut self.store.lock().unwrap_or_else(PoisonError::into_inner), space)?;
+        }
+        Ok(())
     }
 
     /// Seals the account's root key under `code` and stores the envelope as the account's `code` recovery
@@ -1807,6 +1902,12 @@ impl Keys {
         })?;
         AccountCard::from_bytes(&bytes).map_err(keys_err)
     }
+}
+
+/// Whether the same key events may go through later: the server wasn't reached or didn't take them for now, or this device
+/// needs a new token or the account's newest key first.
+fn may_pass_later(e: &Error) -> bool {
+    matches!(e, Error::Network(_) | Error::NoAccountKey | Error::Server { status: 401 | 408 | 429 | 500.., .. })
 }
 
 /// The wait after `failures` failed passes in a row: [`RETRY`], doubling up to [`RETRY_MAX`].
@@ -3245,4 +3346,7 @@ mod tests {
         assert!(answer(204));
         assert_eq!(shown(), Some(ErrorKind::Io), "not the registration's");
     }
+
+    #[cfg(feature = "mls")]
+    mod starts;
 }

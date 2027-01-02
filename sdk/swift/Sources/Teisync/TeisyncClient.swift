@@ -1710,6 +1710,11 @@ public final class TeisyncClient: @unchecked Sendable {
 
     /// Creates an end-to-end encrypted space of the app-defined `kind`, with this account as its only member and
     /// admin, and returns its id. Needs the network.
+    ///
+    /// Throws `.retry` while this device doesn't have the account's newest key (it just signed in with a recovery code,
+    /// say): another of the account's devices hands it over when it is online. Try again after its `retryAfterMs`;
+    /// nothing was created. Writes to a new space wait on this device until its first key exists; when the network fails
+    /// before that, this device goes on by itself later.
     public func createPrivateSpace(kind: String) async throws -> Data {
         var req = Teisync_Client_V1_CreatePrivateSpaceRequest()
         req.kind = kind
@@ -1717,7 +1722,8 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.space
     }
 
-    /// Starts the key log of a private space the app's backend created with this account as an admin member.
+    /// Starts the key log of a private space the app's backend created with this account as an admin member, or that an
+    /// earlier version made and then failed to start: that one can't be deleted before it started.
     public func startPrivateSpace(_ space: Data) async throws {
         var req = Teisync_Client_V1_StartPrivateSpaceRequest()
         req.space = space

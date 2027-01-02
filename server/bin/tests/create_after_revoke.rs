@@ -6,10 +6,13 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use teisync::keys::{AccountKeys, ROLE_WRITER};
 use teisync::{Client, Config, DeviceId, ErrorKind, PrivateState, Schema, SpaceId, SyncStatus, Value, WsTransport};
+use teisync_crypto::delivery::AccountBox;
 use teisync_foundation::TenantId;
 
 const SCHEMA: &str = r#"
@@ -139,35 +142,144 @@ async fn every_device_starts_private_spaces_after_a_revoke() {
     drop((phone, laptop, tablet, old, b));
 }
 
-/// The server was restored to before the revoke, and has no box of the account: a new space starts all the same, for
-/// both devices.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_private_space_starts_after_a_restore_lost_the_account_box() {
-    // On SQLite even in the MySQL and Postgres jobs: the restore copies the database file.
-    let sqlite = common::Options { sqlite: true, ..common::Options::default() };
-    let mut server = common::start_with(SCHEMA, &sqlite).await;
-    let alice = common::subject("alice");
-    let keys = Arc::new(AccountKeys::generate().unwrap());
-    let phone = open(&server, "phone", &alice, &keys).await;
-    let laptop = open(&server, "laptop", &alice, &keys).await;
-    registered(&phone, 2).await;
-    drop((phone, laptop));
-    let backup = server.dir.join("backup.db");
-    assert!(server.terminate(Duration::from_secs(10)).await.is_some());
-    common::copy_db(&server.dir.join("data.db"), &backup);
-    server.restart(&sqlite).await;
-    let phone = open(&server, "phone", &alice, &keys).await;
-    // (Of a device that is gone already: the account's box key moves all the same.)
-    phone.revoke_device(DeviceId::new_random()).await.unwrap();
-    drop(phone);
-    assert!(server.terminate(Duration::from_secs(10)).await.is_some());
-    common::restore_db(&server.dir, &backup);
-    server.restart(&sqlite).await;
+/// The devices the account box on the server has a grant for; `None` when it has none.
+async fn granted(server: &common::Running, sub: &str) -> Option<Vec<DeviceId>> {
+    let box_of = reqwest::Client::new().get(format!("http://{}/v1/account/box", server.addr));
+    let r = box_of.bearer_auth(common::token(sub)).send().await.unwrap();
+    if r.status() == 404 {
+        return None;
+    }
+    let out: serde_json::Value = r.json().await.unwrap();
+    let hex = out["box"].as_str().unwrap();
+    let bytes: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+    Some(AccountBox::from_bytes(&bytes).unwrap().devices().collect())
+}
 
-    let phone = open(&server, "phone", &alice, &keys).await;
-    let space = phone.create_private_space("notes").await.unwrap();
-    eventually("the phone holds the key", || phone.has_key(space).unwrap()).await;
+/// A new device of an account in no space gets the account's box key from one that is online: when that one lists the
+/// account's devices, or when its connection comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_device_of_an_account_in_no_space_starts_one() {
+    let server = common::start(SCHEMA).await;
+    for reconnects in [false, true] {
+        let name = if reconnects { "reconnects" } else { "lists" };
+        let alice = common::subject(name);
+        let keys = Arc::new(AccountKeys::generate().unwrap());
+        let phone = open(&server, &format!("{name}-phone"), &alice, &keys).await;
+        registered(&phone, 1).await;
+        // (Of a device that is gone already: the account's box key moves all the same.)
+        phone.revoke_device(DeviceId::new_random()).await.unwrap();
+        let tablet = open(&server, &format!("{name}-tablet"), &alice, &keys).await;
+        registered(&tablet, 2).await;
+        if reconnects {
+            phone.stop();
+            let mut status = phone.status();
+            tokio::time::timeout(Duration::from_secs(10), status.wait_for(|s| *s != SyncStatus::Live))
+                .await
+                .unwrap()
+                .unwrap();
+            phone.start();
+        } else {
+            registered(&phone, 2).await;
+        }
+        for _ in 0..40 {
+            if granted(&server, &alice).await.unwrap().contains(&device(&tablet)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let space = tablet.create_private_space("notes").await.unwrap();
+        reads(&tablet, &phone, space).await;
+        drop((phone, tablet));
+    }
+}
+
+/// A way to `addr` that stops the first key events of a space while `broken`: the server is busy (1), or takes them and
+/// its answer is lost (2).
+async fn way_to(addr: String, broken: Arc<AtomicU8>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let way = listener.local_addr().unwrap().to_string();
+    let forward = move |req: axum::extract::Request| {
+        let (addr, broken) = (addr.clone(), broken.clone());
+        async move {
+            let (head, body) = req.into_parts();
+            let broken = if head.uri.path().ends_with("/keys") { broken.load(Ordering::SeqCst) } else { 0 };
+            if broken == 1 {
+                return (StatusCode::SERVICE_UNAVAILABLE, axum::body::Bytes::new());
+            }
+            let mut r = reqwest::Client::new().request(head.method, format!("http://{addr}{}", head.uri));
+            for name in ["authorization", "content-type"] {
+                if let Some(value) = head.headers.get(name) {
+                    r = r.header(name, value);
+                }
+            }
+            let r = r.body(axum::body::to_bytes(body, usize::MAX).await.unwrap()).send().await.unwrap();
+            let status = if broken == 2 { StatusCode::BAD_GATEWAY } else { r.status() };
+            (status, r.bytes().await.unwrap())
+        }
+    };
+    tokio::spawn(axum::serve(listener, axum::Router::new().fallback(forward)).into_future());
+    way
+}
+
+/// The network fails once a new space is there: the app has the space, what it writes there waits on the device, also over
+/// a restart, and goes up sealed once the space has started. The server never sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_to_a_space_that_hasnt_started_wait_and_go_up_sealed() {
+    // On SQLite even in the MySQL and Postgres jobs: the test reads the database file.
+    let sqlite = common::Options { sqlite: true, ..common::Options::default() };
+    let server = common::start_with(SCHEMA, &sqlite).await;
+    let (alice, keys) = (common::subject("alice"), Arc::new(AccountKeys::generate().unwrap()));
+    let broken = Arc::new(AtomicU8::new(0));
+    let way = way_to(server.addr.clone(), broken.clone()).await;
+    let phone = || async {
+        let c = Client::open(
+            Config::new(Arc::new(Schema::from_toml(SCHEMA).unwrap()))
+                .path(server.dir.join("phone.db"))
+                .token(common::token(&alice))
+                .account(keys.clone())
+                .server(format!("http://{way}")),
+            WsTransport::new(format!("ws://{}/v1/sync", server.addr)),
+        )
+        .unwrap();
+        c.start();
+        let mut status = c.status();
+        let live = status.wait_for(|s| *s == SyncStatus::Live);
+        tokio::time::timeout(Duration::from_secs(10), live).await.unwrap().unwrap();
+        c
+    };
+    let mut a = phone().await;
+    registered(&a, 1).await;
     let laptop = open(&server, "laptop", &alice, &keys).await;
-    reads(&phone, &laptop, space).await;
-    drop((phone, laptop, server));
+    let mut written = Vec::new();
+    for how in [1, 2] {
+        broken.store(how, Ordering::SeqCst);
+        let space = a.create_private_space("notes").await.unwrap();
+        let text = format!("written before the start {how}");
+        let (note, _) = a.write(space, |w| w.create("note", [("body", text.as_str().into())])).unwrap();
+        if how == 1 {
+            for _ in 0..2 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert_eq!(a.private_state(space).unwrap(), PrivateState::Waiting);
+                assert_eq!(a.read(|s| s.pending(space, 10)).unwrap().len(), 1, "it waits here");
+                drop(a);
+                a = phone().await;
+            }
+        }
+        broken.store(0, Ordering::SeqCst);
+        eventually("the space started", || a.private_state(space).unwrap() == PrivateState::Private).await;
+        eventually("the other device reads it", || body(&laptop, space, note) == Some(Value::from(text.as_str())))
+            .await;
+        assert_eq!(a.read(|s| s.pending(space, 10)).unwrap().len(), 0);
+        written.push(text);
+    }
+    assert_eq!(a.read(teisync::Store::couldnt_sync).unwrap().len(), 0, "accepted sealed, not refused as plain");
+    let mut db = Vec::new();
+    for suffix in ["", "-wal"] {
+        db.extend(std::fs::read(server.dir.join(format!("data.db{suffix}"))).unwrap_or_default());
+    }
+    assert_ne!(db.len(), 0, "the server's database file");
+    for text in &written {
+        assert!(!db.windows(text.len()).any(|w| w == text.as_bytes()), "the server never sees {text:?}");
+    }
+    drop((a, laptop, server));
 }

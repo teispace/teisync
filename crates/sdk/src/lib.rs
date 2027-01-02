@@ -254,6 +254,10 @@ pub enum Error {
         /// `429` does: its body's `retry_after_ms`, else its `Retry-After` header).
         retry_after_ms: Option<u64>,
     },
+    /// The account's newest key, which a new private space starts with, isn't ready on this device yet. Another of the
+    /// account's devices hands it over when it is online; one made here is being published.
+    #[error("the account's newest key isn't ready on this device yet: try again later")]
+    NoAccountKey,
     /// The client isn't set up for this: private spaces need [`Config::account`] and [`Config::server`].
     #[error("{0}")]
     NotConfigured(&'static str),
@@ -274,7 +278,7 @@ impl Error {
             Self::Keys(KeysError::NoKey) => ErrorKind::NotFound,
             Self::File(teisync_schema::FileRefusal::TooLarge { .. }) => ErrorKind::TooLarge,
             Self::Keys(_) | Self::NotConfigured(_) | Self::File(_) => ErrorKind::Invalid,
-            Self::Network(_) => ErrorKind::Retry,
+            Self::Network(_) | Self::NoAccountKey => ErrorKind::Retry,
             Self::Server { kind: Some(kind), .. } => *kind,
             Self::Server { status, .. } => match status {
                 401 => ErrorKind::Unauthorized,
@@ -288,11 +292,13 @@ impl Error {
         }
     }
 
-    /// How long the server asked to wait before trying again, when it said: a rate-limited request's refusal names
-    /// it. `None` for every other error, and for a refusal that named no wait.
+    /// How long to wait before trying again, when that is known: what the server asked for (a rate-limited request's
+    /// refusal names it), or a few seconds for [`Error::NoAccountKey`]. `None` for every other error, and for a refusal
+    /// that named no wait.
     pub fn retry_after(&self) -> Option<std::time::Duration> {
         match self {
             Self::Server { retry_after_ms: Some(ms), .. } => Some(std::time::Duration::from_millis(*ms)),
+            Self::NoAccountKey => Some(std::time::Duration::from_secs(5)),
             _ => None,
         }
     }
@@ -1594,8 +1600,12 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Retry`], with nothing created, while this device waits for the account's newest key (it just signed in
-    /// with a recovery code, say): another of the account's devices hands it over when it is online.
+    /// [`Error::NoAccountKey`] ([`ErrorKind::Retry`]), with nothing created, while this device doesn't have the account's
+    /// newest key (it just signed in with a recovery code, say): another of the account's devices hands it over when it is
+    /// online. Any other refusal, with nothing created either, when the server doesn't have the key this device holds.
+    ///
+    /// When only the start fails for now, this returns the id all the same: the space is there, and this device starts it
+    /// by itself when it can. After a network error the space may be there too; then it is listed and started like that.
     #[cfg(feature = "private")]
     pub async fn create_private_space(&self, kind: &str) -> Result<SpaceId, Error> {
         let k = self.keys()?;
@@ -1605,7 +1615,11 @@ impl Client {
     }
 
     /// Starts the key log of a private space the app's backend created (through the admin API) with this
-    /// account as an admin member: makes the first epoch key and makes this account the log's admin.
+    /// account as an admin member: makes the first epoch key and makes this account the log's admin. When it fails the
+    /// start stays pending, as with [`Client::open_private_space`].
+    ///
+    /// Also for a space that [`Client::create_private_space`] of an earlier version made and then failed to start: it is
+    /// listed, never gets to [`PrivateState::Private`] by itself, and can't be deleted before it started.
     #[cfg(feature = "private")]
     pub async fn start_private_space(&self, space: SpaceId) -> Result<(), Error> {
         self.keys()?.start_space(space).await

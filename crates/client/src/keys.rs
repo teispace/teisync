@@ -239,6 +239,8 @@ pub struct StoreKeyring {
     /// This device's registration is on the way, the first or one the server lost: nothing sealed goes up before the
     /// server answers it.
     registering: AtomicBool,
+    /// [`Self::was_restored`].
+    restored: AtomicBool,
     /// When a space's keys move to an MLS group, and how often an MLS space gets a post-quantum rotation (#186).
     group_keys: RwLock<GroupKeysPolicy>,
     /// This device's MLS groups (#186).
@@ -434,6 +436,7 @@ impl StoreKeyring {
             retired: AtomicBool::new(false),
             registers: AtomicBool::new(false),
             registering: AtomicBool::new(false),
+            restored: AtomicBool::new(false),
             group_keys: RwLock::new(GroupKeysPolicy::default()),
             #[cfg(feature = "mls")]
             mls: crate::mls::MlsState::default(),
@@ -742,6 +745,11 @@ impl StoreKeyring {
     /// Asks for another [`Self::take_top_up`] check (the last one failed).
     pub fn want_top_up(&self) {
         self.write(|s| s.top_up = true);
+    }
+
+    /// Whether the server was restored ([`Self::restore`]) since this keyring was opened.
+    pub fn was_restored(&self) -> bool {
+        self.restored.load(Ordering::Relaxed)
     }
 
     /// This device's id.
@@ -1651,6 +1659,7 @@ impl StoreKeyring {
     /// log again from the start, and this device's certificate goes to each again. Nothing this device verified is
     /// dropped; nothing is sealed in those spaces until the server's log extends this device's again.
     pub fn restore(&self, store: &mut Store) -> Result<Vec<SpaceId>, StoreError> {
+        self.restored.store(true, Ordering::Relaxed);
         // Read now: the spaces the account is in, by the last handshake or by the log as this device has it, and those
         // whose log wasn't read up to the entry that names it. One it left keeps its log here and isn't asked for;
         // should the account be let back in, that log too is read from the start, whatever its server lost.

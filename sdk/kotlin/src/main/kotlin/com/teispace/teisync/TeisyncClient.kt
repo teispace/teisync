@@ -2232,11 +2232,19 @@ public class TeisyncClient(
     /**
      * Creates an end-to-end encrypted space of the app-defined [kind], with this account as its only member and
      * admin, and returns its id. Needs the network.
+     *
+     * Throws [ErrorCode.ERROR_CODE_RETRY] while this device doesn't have the account's newest key (it just signed in with a
+     * recovery code, say): another of the account's devices hands it over when it is online. Try again after its
+     * `retryAfterMs`; nothing was created. Writes to a new space wait on this device until its first key exists; when the
+     * network fails before that, this device goes on by itself later.
      */
     public suspend fun createPrivateSpace(kind: String): ByteString =
         CreatePrivateSpaceReply.parseFrom(call(Method.METHOD_CREATE_PRIVATE_SPACE, createPrivateSpaceRequest { this.kind = kind })).space
 
-    /** Starts the key log of a private space the app's backend created with this account as an admin member. */
+    /**
+     * Starts the key log of a private space the app's backend created with this account as an admin member, or that an
+     * earlier version made and then failed to start: that one can't be deleted before it started.
+     */
     public suspend fun startPrivateSpace(space: ByteString) {
         call(Method.METHOD_START_PRIVATE_SPACE, startPrivateSpaceRequest { this.space = space })
     }

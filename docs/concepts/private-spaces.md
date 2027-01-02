@@ -11,6 +11,14 @@ let space = client.create_private_space("notes").await?;
 client.add_account(space, friend, teisync::keys::ROLE_WRITER).await?;
 ```
 
+Creating a space needs the network and the account's newest key. A device that just signed in with a recovery code may
+still wait for it: the call then fails with a retryable error, and works once another of the account's devices was online.
+
+A private space starts with the first events of its key log. One that is listed for the account but never gets to
+`PrivateState::Private` may lack them: an app's backend made it, or an earlier version of the SDK failed while creating
+it. `start_private_space(id)` starts it (or `open_private_space(id)`, in the background); only then can it be deleted
+with `delete_private_space`.
+
 ## Keys
 
 - **The account root key** (32 random bytes, never derived from a password) is the account's: the app keeps it in
