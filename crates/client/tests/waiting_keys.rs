@@ -1,5 +1,6 @@
 //! Keys that wait for another key (wraps to an account box key that isn't here yet, the keys of a space under a parent
-//! whose key isn't) open with it, also when a write fails or the app ends in between.
+//! whose key isn't) open with it, also when a write fails or the app ends in between. What a key event leaves on the
+//! device, except MLS state, is stored together with the cursor.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
@@ -8,7 +9,8 @@ use std::sync::Arc;
 
 use teisync_client::{Keyring, StoreKeyring};
 use teisync_crypto::delivery::{AccountBox, KeyPayload};
-use teisync_crypto::identity::IdentityLink;
+use teisync_crypto::identity::{IdentityLink, ResetNotice};
+use teisync_crypto::invite::{InviteClaim, InviteCode};
 use teisync_crypto::keys::AccountKeys;
 use teisync_crypto::wrap::Recipient;
 use teisync_foundation::{AccountId, DeviceId, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus, SystemClock};
@@ -52,6 +54,23 @@ impl Device {
         for (seq, e) in (1..).zip(log).skip(usize::try_from(at).unwrap()) {
             self.ring.receive(&mut self.store, space, Seq(seq), e).unwrap();
         }
+    }
+
+    /// The same as the engine does it: after a write that fails, whatever the cursor hasn't passed comes again. Returns
+    /// how many failed.
+    fn sync_failing(&mut self, space: SpaceId, log: &[Vec<u8>], write: &str, restarts: bool) -> usize {
+        self.fail(write);
+        let at = self.ring.key_cursor(space).unwrap().0;
+        let failed = (1..)
+            .zip(log)
+            .skip(usize::try_from(at).unwrap())
+            .find(|(seq, e)| self.ring.receive(&mut self.store, space, Seq(*seq), e).is_err());
+        self.heal();
+        if restarts {
+            self.restart();
+        }
+        self.sync(space, log);
+        usize::from(failed.is_some())
     }
 
     fn key(&self, space: SpaceId, epoch: u32) -> Option<[u8; 32]> {
@@ -651,6 +670,91 @@ fn a_keyring_open_since_before_the_account_moved_takes_no_events_after_a_handsha
     device.restart();
     device.sync(FAMILY(), &log);
     assert!(device.key(FAMILY(), 0).is_some());
+}
+
+/// What a claim of an invite code writes: its id, the claim, and how far the log was read.
+const CLAIM_WRITES: [&str; 3] =
+    ["_ts_meta WHEN NEW.k = 'key:claim-ids'", "_ts_meta WHEN NEW.k = 'key:claims'", "_ts_key_space"];
+
+/// Whichever write fails as an invite code's claim comes, the claim is kept when it comes again, and acted on once.
+#[test]
+fn an_invite_claim_is_kept_when_it_comes_again_after_a_failed_write() {
+    for write in CLAIM_WRITES {
+        for restarts in [false, true] {
+            let what = format!("{write}, restarts: {restarts}");
+            let (mut alice, [mut log, _]) = family(&new_account());
+            let bob = Device::new(&new_account());
+            let invite = alice.ring.new_invite(FAMILY(), 2, true).unwrap();
+            let code = InviteCode::parse(&invite.code.display()).unwrap();
+            let card = bob.ring.card().unwrap().to_bytes().unwrap();
+            let mac = code.key().mac(&invite.id, &card);
+            let (id, offer, escrow, epoch) = (invite.id, invite.offer, invite.escrow, invite.epoch);
+            let claim = InviteClaim { id, offer, escrow, epoch, card, mac };
+            log.push(claim.to_bytes().unwrap());
+            assert_eq!(alice.sync_failing(FAMILY(), &log, write, restarts), 1, "{what}");
+            assert_eq!(alice.ring.claims().len(), 1, "{what}");
+            alice.restart();
+            assert_eq!(alice.ring.claims().len(), 1, "{what}, after a restart");
+
+            log.extend(alice.ring.claim_events(FAMILY(), &claim).unwrap().unwrap());
+            alice.sync(FAMILY(), &log);
+            alice.ring.drop_claim(&mut alice.store, FAMILY(), claim.id).unwrap();
+            log.push(claim.to_bytes().unwrap());
+            alice.sync(FAMILY(), &log);
+            assert!(alice.ring.claims().is_empty(), "{what}: put in the log again, it isn't kept");
+        }
+    }
+}
+
+/// Whichever write fails as an epoch's key comes, the device can give the key back to a restored server that lost it.
+#[test]
+fn a_key_goes_back_to_a_restored_server_after_a_failed_write_when_it_came() {
+    for write in ["_ts_meta WHEN NEW.k = 'key:received-wraps'", "_ts_key_epoch", "_ts_key_space"] {
+        for restarts in [false, true] {
+            let what = format!("{write}, restarts: {restarts}");
+            let (mut alice, [mut log, _]) = family(&new_account());
+            let mut bob = Device::new(&new_account());
+            log.extend(alice.ring.add_events(FAMILY(), &bob.ring.card().unwrap(), 2).unwrap());
+            alice.sync(FAMILY(), &log);
+            bob.sync(FAMILY(), &log);
+            // Carol is invited without the history: a new epoch.
+            let mut server = log.clone();
+            let carol = Device::new(&new_account()).ring.card().unwrap();
+            log.extend(alice.ring.invite_events(FAMILY(), &carol, 2, false).unwrap());
+            assert_eq!(bob.sync_failing(FAMILY(), &log, write, restarts), 1, "{what}");
+            assert_eq!(bob.ring.current(FAMILY()).unwrap().epoch, 1, "{what}");
+
+            bob.ring.restore(&mut bob.store).unwrap();
+            bob.sync(FAMILY(), &server);
+            bob.ring.caught_up(&mut bob.store, FAMILY()).unwrap();
+            server.extend(bob.ring.relay_events(FAMILY()).unwrap().unwrap());
+            bob.sync(FAMILY(), &server);
+            let back = bob.ring.wrap_events(FAMILY());
+            let epochs = back.iter().filter_map(|b| match KeyPayload::from_bytes(b) {
+                Ok(KeyPayload::Epoch(w)) => Some(w.epoch()),
+                _ => None,
+            });
+            assert_eq!(epochs.collect::<Vec<_>>(), [0, 1], "{what}");
+        }
+    }
+}
+
+/// The notice that a member started fresh is listed once, also when a write fails as it comes.
+#[test]
+fn a_fresh_start_notice_is_listed_once_after_a_failed_write() {
+    for write in ["_ts_meta WHEN NEW.k = 'key:resets'", "_ts_key_space"] {
+        for restarts in [false, true] {
+            let what = format!("{write}, restarts: {restarts}");
+            let (mut alice, [mut log, _]) = family(&new_account());
+            let card = Device::new(&new_account()).ring.card().unwrap().to_bytes().unwrap();
+            let notice = ResetNotice { old: alice.account.identity_public(), card, created_ms: 1 };
+            log.push(notice.to_bytes().unwrap());
+            assert_eq!(alice.sync_failing(FAMILY(), &log, write, restarts), 1, "{what}");
+            assert_eq!(alice.ring.identity_changes(FAMILY()).len(), 1, "{what}");
+            alice.restart();
+            assert_eq!(alice.ring.identity_changes(FAMILY()).len(), 1, "{what}, after a restart");
+        }
+    }
 }
 
 /// What the server lists as private stays private for good, also when the list comes to such a keyring, or to the one that
