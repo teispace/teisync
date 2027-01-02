@@ -950,6 +950,10 @@ impl Sim {
             let mut changed = false;
             for (seq, e) in posted.seqs.iter().zip(events) {
                 changed |= d.ring.receive(&mut d.store, space, *seq, e).map_err(err("receive keys"))?;
+                // It took a restored server's log, and reads it again from the start: the rest comes with that.
+                if d.ring.key_cursor(space) != Some(*seq) {
+                    break;
+                }
             }
             if changed {
                 self.event(i, Event::KeysChanged)?;
