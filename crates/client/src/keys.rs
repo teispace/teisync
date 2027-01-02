@@ -1657,6 +1657,8 @@ impl StoreKeyring {
             })
             .unwrap_or_default();
         for &space in spaces.iter().chain(&left) {
+            #[cfg(feature = "mls")]
+            self.mls_rewound(store, space)?;
             store.keyring_rewind(space, Seq::ZERO, None)?;
         }
         self.write(|s| {
