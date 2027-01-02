@@ -1216,8 +1216,9 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
 
       An epoch due in a space that can't take one from the device yet (it hasn't read the server's log to its head, that
       log forks from its own, the account waits to be let back in, or it would take a commit to the space's MLS group)
-      is started once the space is back in step. So is the move to the account's new box key there. Neither holds up the account's other spaces. How far the
-      device is with the server's log is stored with the event that says so, so a restart loses no entry.
+      is started once the space is back in step. So is the move to the account's new box key there. Neither holds up the
+      account's other spaces. How far the device is with the server's log is stored with the event that says so, so a
+      restart loses no entry.
 
       Two devices of an account can start the same epoch, or the same space, when a restore loses the first start. The
       entries that start one (the first entry, `Rotate`, `Follow`) are therefore signed with a fresh random nonce, so

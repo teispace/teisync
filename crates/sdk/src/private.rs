@@ -516,6 +516,12 @@ impl Keys {
             let last = self.moved_without.lock().unwrap_or_else(PoisonError::into_inner);
             last.as_ref().is_some_and(|(key, gone)| *key == self.ring.box_public() && gone.contains(&device))
         };
+        // And the server has that box: not none, another device's, or one that was granted to this one again.
+        let moved = moved
+            && self
+                .fetch_box()
+                .await?
+                .is_some_and(|ab| ab.boxk() == self.ring.box_public() && ab.hybrid_for(device).is_none());
         self.rekey_locked(!moved, Some(device)).await
     }
 
@@ -699,8 +705,12 @@ impl Keys {
             self.sync_box().await?;
         }
         let listed = self.listed().await?;
-        let keep: Vec<(DeviceId, Recipient)> =
-            listed.iter().filter(|(d, _)| d.revoked_ms.is_none()).map(|(d, _)| (d.device, d.to.clone())).collect();
+        // Not the device just revoked, even when the list still has it as active.
+        let keep: Vec<(DeviceId, Recipient)> = listed
+            .iter()
+            .filter(|(d, _)| d.revoked_ms.is_none() && Some(d.device) != device)
+            .map(|(d, _)| (d.device, d.to.clone()))
+            .collect();
         let revoked: Vec<DeviceId> =
             listed.iter().filter(|(d, _)| d.revoked_ms.is_some()).map(|(d, _)| d.device).collect();
         let certs: Vec<DeviceCert> = listed.into_iter().map(|(_, c)| c).collect();
@@ -1907,9 +1917,16 @@ mod tests {
         refused: Vec<SpaceId>,
         /// Posts to those.
         tried: usize,
+        /// The account's box.
+        account_box: Option<AccountBox>,
+        /// It fails when a box is sent.
+        box_fails: bool,
+        /// The account's devices, as it lists them.
+        devices: Vec<serde_json::Value>,
     }
 
-    /// A server that takes key events into `logs`, in the order they come, and has nothing else.
+    /// A server that takes key events into `logs`, in the order they come, and keeps the account's box. It knows no
+    /// device that is revoked.
     #[cfg(feature = "mls")]
     fn key_server(listener: tokio::net::TcpListener, logs: Arc<Mutex<KeyLogs>>) {
         use tokio::io::AsyncWriteExt;
@@ -1935,8 +1952,29 @@ mod tests {
                             ("200 OK", json!({ "seqs": (from..=log.len()).collect::<Vec<_>>() }).to_string())
                         }
                     }
-                    [_, _, "account", "box"] if line.starts_with("PUT") => ("200 OK", "{}".to_owned()),
-                    [_, _, "devices"] => ("200 OK", json!({ "devices": [] }).to_string()),
+                    [_, _, "account", "box"] if line.starts_with("PUT") => {
+                        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let ab = AccountBox::from_bytes(&unhex(body["box"].as_str().unwrap()).unwrap()).unwrap();
+                        let mut l = logs.lock().unwrap();
+                        let goes_on = l.account_box.as_ref().is_none_or(|old| {
+                            ab.generation() > old.generation()
+                                || ab.generation() == old.generation() && ab.boxk() == old.boxk()
+                        });
+                        let status = match () {
+                            () if l.box_fails => "503 Service Unavailable",
+                            () if !goes_on => "409 Conflict",
+                            () => {
+                                l.account_box = Some(ab);
+                                "200 OK"
+                            }
+                        };
+                        (status, "{}".to_owned())
+                    }
+                    [_, _, "account", "box"] => match &logs.lock().unwrap().account_box {
+                        Some(ab) => ("200 OK", json!({ "box": hex(&ab.to_bytes().unwrap()) }).to_string()),
+                        None => ("404 Not Found", "{}".to_owned()),
+                    },
+                    [_, _, "devices"] => ("200 OK", json!({ "devices": logs.lock().unwrap().devices }).to_string()),
                     _ => ("404 Not Found", "{}".to_owned()),
                 };
                 let head = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len());
@@ -2107,6 +2145,64 @@ mod tests {
         let (boxes, then) = at();
         assert_eq!(boxes, 2);
         assert!(then.iter().zip(epochs).all(|(a, b)| *a > b), "{then:?}, before: {epochs:?}");
+    }
+
+    /// The app repeats a revoke, and the account's box on the server isn't the one this device made without the revoked
+    /// one: it never got there and another device put its own (with a grant for the revoked device or without), or
+    /// another device, by an older list, granted it to the revoked one. The repeat makes a box key that one doesn't get.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_revoke_repeated_looks_at_the_servers_box() {
+        for how in ["another key", "another key, no grant", "granted again"] {
+            let (keys, logs, _, _) = owing_epochs().await;
+            let root = Arc::new(AccountKeys::from_root(keys.ring.account().root().clone()));
+            let (lost, _) = offline_keys_of(root.clone());
+            let (laptop, _) = offline_keys_of(root);
+            let on = |k: &Keys| {
+                let me = k.ring.cert(1).verify().unwrap().1;
+                (k.ring.device_id(), Recipient { boxk: me.boxk, pq: me.pq })
+            };
+            let all = [on(&lost), on(&laptop), on(&keys)];
+            let gone = lost.ring.device_id();
+            if how == "granted again" {
+                keys.revoke(gone).await.unwrap();
+                logs.lock().unwrap().account_box = keys.ring.account_box(&all).unwrap();
+            } else {
+                logs.lock().unwrap().box_fails = true;
+                assert!(matches!(keys.revoke(gone).await, Err(Error::Server { status: 503, .. })));
+                let to = if how == "another key" { &all[..] } else { &all[1..] };
+                let ab = laptop.ring.rotate_box(&mut laptop.store.lock().unwrap(), to).unwrap();
+                let mut l = logs.lock().unwrap();
+                (l.box_fails, l.account_box) = (false, Some(ab));
+            }
+            let old = logs.lock().unwrap().account_box.clone().unwrap();
+            assert_eq!(old.hybrid_for(gone).is_some(), how != "another key, no grant", "{how}");
+
+            keys.revoke(gone).await.unwrap();
+            let new = logs.lock().unwrap().account_box.clone().unwrap();
+            assert_eq!(new.hybrid_for(gone), None, "{how}");
+            assert_ne!(new.boxk(), old.boxk(), "{how}");
+            assert_eq!(new.boxk(), keys.ring.box_public(), "{how}");
+        }
+    }
+
+    /// The server's list still has the device that was just revoked as active: the new box key isn't for it.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_revoked_device_gets_no_box_key_whatever_the_list_says() {
+        let (keys, logs, _, _) = owing_epochs().await;
+        let root = Arc::new(AccountKeys::from_root(keys.ring.account().root().clone()));
+        let (lost, _) = offline_keys_of(root.clone());
+        let (laptop, _) = offline_keys_of(root);
+        let listed = |k: &Keys| {
+            let cert = hex(&k.ring.cert(1).to_bytes().unwrap());
+            json!({ "device": k.ring.device_id().to_string(), "cert": cert })
+        };
+        logs.lock().unwrap().devices = vec![listed(&lost), listed(&laptop)];
+        keys.revoke(lost.ring.device_id()).await.unwrap();
+        let ab = logs.lock().unwrap().account_box.clone().unwrap();
+        assert!(ab.hybrid_for(laptop.ring.device_id()).is_some(), "the list counts for the others");
+        assert_eq!(ab.hybrid_for(lost.ring.device_id()), None);
     }
 
     /// The server refuses what this device posts to one space, which is in step: the others get their epochs all the
