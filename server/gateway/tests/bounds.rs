@@ -1466,7 +1466,7 @@ async fn an_ask_cut_short_twice_goes_on_after_its_pages() {
 }
 
 /// The rows an ask of everything gets from a new device, whose account has no memory left for a while at the first ones,
-/// and again at the first ones after that pause; and how often that was.
+/// and again at the first ones after the pause that makes; and how many such pauses there were.
 async fn ask_cut_short(f: &Fixture, account: AccountId) -> (Vec<RecordId>, u32) {
     let (mut ws, mut codec) = raw(f).await;
     assert!(matches!(next(&mut ws, &mut codec).await, Some(Incoming::Welcome { .. })));
@@ -1479,22 +1479,24 @@ async fn ask_cut_short(f: &Fixture, account: AccountId) -> (Vec<RecordId>, u32) 
         positions: Vec::new(),
     };
     send(&mut ws, &mut codec, ask).await;
-    let (mut got, mut cuts, mut last) = (Vec::new(), 0, std::time::Instant::now());
+    let (mut got, mut cuts, mut gone, mut last) = (Vec::new(), 0, false, std::time::Instant::now());
     loop {
         let m = next(&mut ws, &mut codec).await.unwrap();
-        // Rows again after the pause of a cut, or the first ones: memory goes.
-        let paused = last.elapsed() > Duration::from_millis(700);
+        // The server paused since the memory was gone (pages it had sent before come first): a cut.
+        let paused = gone && last.elapsed() > Duration::from_millis(500);
+        gone &= !paused;
+        cuts += u32::from(paused);
         last = std::time::Instant::now();
         match m {
             Incoming::Rows { records, reset, .. } => {
                 assert!(!reset);
                 got.extend(records.iter().map(|r| r.id));
                 if cuts < 2 && (got.len() == 1 || paused) {
-                    cuts += 1;
                     let taken = f.gw.server.reads().reserve(ReadBy::Account(f.tenant, account), u64::MAX).await;
                     if let Ok(taken) = taken {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         drop(taken);
+                        gone = true;
                     }
                     last = std::time::Instant::now();
                 }
