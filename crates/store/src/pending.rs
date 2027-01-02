@@ -11,7 +11,8 @@ use crate::{ChangeTags, Store, StoreError};
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct PendingChange {
-    /// The change, to pass to [`Store::discard_pending`].
+    /// The change, to pass to [`Store::discard_pending`]: not the id its write returned if it was refused and went
+    /// again ([`Store::write`]).
     pub change_id: ChangeId,
     /// Its space.
     pub space: SpaceId,
@@ -59,8 +60,9 @@ impl Store {
 
     /// Discards pending changes and undoes them here: what they touched goes back to the confirmed state plus the
     /// changes still pending. Each keeps its turn in the upload order as an empty change, so the ones after it
-    /// still go. Ids that aren't pending (already synced, refused, discarded, or unknown) are skipped. Returns what
-    /// changed, for live queries.
+    /// still go. Ids that aren't pending (already synced, refused, discarded, or unknown) are skipped, so take them
+    /// from the newest list: a write that went again after a refusal has a new id. Returns what changed, for live
+    /// queries.
     ///
     /// A change already on its way to the server may still be accepted there, and then comes back with the
     /// stream: stop syncing before discarding to be sure. Discarding a create while a later pending change still

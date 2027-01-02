@@ -12,7 +12,8 @@ public interface DiscardPendingRequestOrBuilder extends
 
   /**
    * <pre>
-   * The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+   * The changes (16 bytes each; LocalChange.change_id from the newest METHOD_PENDING: a write that went again after a
+   * refusal has a new id).
    * </pre>
    *
    * <code>repeated bytes changes = 1;</code>
@@ -21,7 +22,8 @@ public interface DiscardPendingRequestOrBuilder extends
   java.util.List<com.google.protobuf.ByteString> getChangesList();
   /**
    * <pre>
-   * The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+   * The changes (16 bytes each; LocalChange.change_id from the newest METHOD_PENDING: a write that went again after a
+   * refusal has a new id).
    * </pre>
    *
    * <code>repeated bytes changes = 1;</code>
@@ -30,7 +32,8 @@ public interface DiscardPendingRequestOrBuilder extends
   int getChangesCount();
   /**
    * <pre>
-   * The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+   * The changes (16 bytes each; LocalChange.change_id from the newest METHOD_PENDING: a write that went again after a
+   * refusal has a new id).
    * </pre>
    *
    * <code>repeated bytes changes = 1;</code>
