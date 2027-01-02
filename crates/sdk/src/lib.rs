@@ -599,6 +599,16 @@ fn open_http(
     Ok(Some(http))
 }
 
+/// The commands to the background task.
+fn commands(ring: Option<&teisync_client::StoreKeyring>) -> (mpsc::UnboundedSender<Cmd>, mpsc::UnboundedReceiver<Cmd>) {
+    let (cmds, rx) = mpsc::unbounded_channel();
+    // Keys that had waited opened with the keyring: the changes that waited for them open now, without a server.
+    if ring.is_some_and(teisync_client::StoreKeyring::opened_at_start) {
+        let _ = cmds.send(Cmd::KeysChanged);
+    }
+    (cmds, rx)
+}
+
 impl Client {
     /// Opens the database and starts the background task (stopped until [`Client::start`]).
     // Without files nothing keeps the config; the signature stays the same in every build.
@@ -624,7 +634,7 @@ impl Client {
         let received = Arc::new(watch::channel(0u64).0);
         let ring = signed::open_ring(&mut store, &config)?;
         let store = Arc::new(Mutex::new(store));
-        let (cmds, rx) = mpsc::unbounded_channel();
+        let (cmds, rx) = commands(ring.as_deref());
         let (status_tx, status) = watch::channel(SyncStatus::Stopped);
         let mut engine = teisync_client::SyncEngine::new(seed);
         if let Some(r) = &ring {

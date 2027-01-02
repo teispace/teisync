@@ -4,7 +4,7 @@
 //! The store keeps bytes only. Secrets arrive sealed by the caller (under the account's vault key), so the
 //! database never holds an epoch key or a device seed in the clear, and the account root key is never stored.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use teisync_foundation::{DeviceId, Seq, SpaceId};
 
 use crate::sql::Cached;
@@ -315,13 +315,19 @@ impl Store {
     }
 
     /// Stores sealed epoch keys (by space and epoch) and keyring secrets by name in one transaction, for keys that arrive
-    /// together with what they open. A key makes its space private.
+    /// together with what they open. A key makes its space private. Only while the keyring secret named in `under` is the
+    /// one given there: otherwise the keyring moved to another vault key ([`Self::keyring_reseal`]), nothing is stored and
+    /// this returns `false`.
     pub fn keyring_take(
         &mut self,
         epochs: &[(SpaceId, u32, Vec<u8>)],
         secrets: &[(&str, Vec<u8>)],
-    ) -> Result<(), StoreError> {
-        let tx = self.conn.transaction()?;
+        under: (&str, &[u8]),
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if meta(&tx, &format!("key:{}", under.0))?.as_deref() != Some(under.1) {
+            return Ok(false);
+        }
         for (space, epoch, sealed) in epochs {
             tx.exec(
                 "INSERT INTO _ts_key_space (space, private) VALUES (?1, 1) ON CONFLICT (space) DO UPDATE SET private = 1",
@@ -336,7 +342,7 @@ impl Store {
             set_meta(&tx, &format!("key:{name}"), sealed)?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Replaces sealed secrets in one transaction: every epoch key in `epochs` (by space and epoch), and each named
