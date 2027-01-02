@@ -1672,7 +1672,7 @@ public nonisolated enum Teisync_Client_V1_PrivateState: SwiftProtobuf.Enum, Swif
   /// Not sent.
   case unspecified // = 0
 
-  /// Not private on this device: never opened here, and no key of it arrived.
+  /// Never opened here, and no key of it arrived. Private here only if the server lists it as private.
   case notOpened // = 1
 
   /// Private here without a key yet: waiting for the first connection, the server, or the key log to start. Writes

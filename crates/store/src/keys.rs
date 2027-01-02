@@ -4,7 +4,7 @@
 //! The store keeps bytes only. Secrets arrive sealed by the caller (under the account's vault key), so the
 //! database never holds an epoch key or a device seed in the clear, and the account root key is never stored.
 
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use teisync_foundation::{DeviceId, Seq, SpaceId};
 
 use crate::sql::Cached;
@@ -57,6 +57,15 @@ const HOLD_END: &str = "keyhold;";
 
 fn space_of(b: &[u8]) -> Result<SpaceId, StoreError> {
     SpaceId::from_slice(b).ok_or_else(|| StoreError::Corrupt("space id".into()))
+}
+
+/// Marks `space` private, in a transaction of the caller's.
+pub(crate) fn mark_private(tx: &Connection, space: SpaceId) -> Result<(), StoreError> {
+    tx.exec(
+        "INSERT INTO _ts_key_space (space, private) VALUES (?1, 1) ON CONFLICT (space) DO UPDATE SET private = 1",
+        [space.as_bytes()],
+    )?;
+    Ok(())
 }
 
 impl Store {
@@ -201,6 +210,16 @@ impl Store {
         set_meta(&self.conn, &format!("{HOLD}{space}"), &upto.0.to_le_bytes())
     }
 
+    /// Marks `spaces` private ([`KeyringUpdate::private`]), in one transaction.
+    pub fn keyring_mark_private(&mut self, spaces: &[SpaceId]) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        for space in spaces {
+            mark_private(&tx, *space)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Marks `space` plain again: a space opened private ahead of time that the server keeps readable, with no key
     /// and nothing waiting to go ([`KeyringUpdate::private`] alone never unmarks).
     pub fn keyring_unmark_private(&mut self, space: SpaceId) -> Result<(), StoreError> {
@@ -266,10 +285,7 @@ impl Store {
         let tx = self.conn.transaction()?;
         let s = space.as_bytes();
         if !epochs.is_empty() {
-            tx.exec(
-                "INSERT INTO _ts_key_space (space, private) VALUES (?1, 1) ON CONFLICT (space) DO UPDATE SET private = 1",
-                [s],
-            )?;
+            mark_private(&tx, space)?;
         }
         for (epoch, sealed) in epochs {
             tx.exec(

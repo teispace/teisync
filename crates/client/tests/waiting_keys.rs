@@ -13,7 +13,7 @@ use teisync_crypto::identity::{IdentityLink, ResetNotice};
 use teisync_crypto::invite::{InviteClaim, InviteCode};
 use teisync_crypto::keys::AccountKeys;
 use teisync_crypto::wrap::Recipient;
-use teisync_foundation::{DeviceId, Seq, SpaceId, SystemClock};
+use teisync_foundation::{AccountId, DeviceId, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus, SystemClock};
 use teisync_schema::Schema;
 use teisync_store::Store;
 
@@ -671,6 +671,7 @@ fn a_keyring_open_since_before_the_account_moved_takes_no_events_after_a_handsha
     device.sync(FAMILY(), &log);
     assert!(device.key(FAMILY(), 0).is_some());
 }
+
 /// What a claim of an invite code writes: its id, the claim, and how far the log was read.
 const CLAIM_WRITES: [&str; 3] =
     ["_ts_meta WHEN NEW.k = 'key:claim-ids'", "_ts_meta WHEN NEW.k = 'key:claims'", "_ts_key_space"];
@@ -752,6 +753,55 @@ fn a_fresh_start_notice_is_listed_once_after_a_failed_write() {
             assert_eq!(alice.ring.identity_changes(FAMILY()).len(), 1, "{what}");
             alice.restart();
             assert_eq!(alice.ring.identity_changes(FAMILY()).len(), 1, "{what}, after a restart");
+        }
+    }
+}
+
+/// What the server lists as private stays private for good, also when the list comes to such a keyring, or to the one that
+/// moved the account before the client reopened. What the other started meanwhile is kept.
+#[test]
+fn a_space_listed_as_private_after_the_account_moved_stays_private() {
+    let (opened, listed) = (FAMILY(), BIKE());
+    let [started, late] = [3, 4].map(|i| SpaceId::from_bytes([i; 16]));
+    for other in [true, false] {
+        let mut device = Device::new(&new_account());
+        device.ring.open_private(&mut device.store, opened).unwrap();
+        let (mut store, ring) = open(&device.path, &device.account);
+        let new = new_account();
+        let link = IdentityLink::new(&device.account, &new, 1).unwrap();
+        device.ring.adopt_identity(&mut device.store, &new, &link).unwrap();
+        device.account = new;
+        if other {
+            device.restart();
+            device.ring.start_private(&mut device.store, started, true).unwrap();
+            device.ring.open_private(&mut device.store, late).unwrap();
+        }
+        let list = |store: &mut Store, ring: &StoreKeyring, mode| {
+            let (kind, status) = ("notes", SpaceStatus::Active);
+            let grants = [opened, listed, late].map(|space| SpaceGrant {
+                space,
+                kind: kind.into(),
+                mode,
+                status,
+                role: 1,
+                parent: None,
+            });
+            store.set_grants(AccountId::from_bytes([1; 16]), &grants).unwrap();
+            ring.granted(store, &grants).unwrap();
+            assert!([opened, listed, late].iter().all(|space| ring.is_private(*space)), "{other} {mode:?}");
+        };
+        for mode in [SpaceMode::Private, SpaceMode::Readable] {
+            if other {
+                list(&mut store, &ring, mode);
+            } else {
+                list(&mut device.store, &device.ring, mode);
+            }
+        }
+        for _ in 0..2 {
+            device.restart();
+            list(&mut device.store, &device.ring, SpaceMode::Readable);
+            assert!(device.ring.start_pending(opened) && !device.ring.start_pending(listed));
+            assert!([started, late].iter().all(|space| device.ring.start_pending(*space) == other));
         }
     }
 }

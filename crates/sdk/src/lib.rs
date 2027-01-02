@@ -1180,27 +1180,29 @@ impl Client {
     pub async fn send_ephemeral_http(&self, messages: Vec<EphemeralOut>) -> Result<Vec<Published>, Error> {
         use teisync_client::Keyring;
         let http = self.http.clone().ok_or(Error::NotConfigured("ephemeral messages over HTTP need Config::server"))?;
-        let device = self.store.lock().unwrap_or_else(PoisonError::into_inner).device_id();
+        // (Also without account keys: what a private space gets is sealed, or stays here.)
+        let (device, sealed) = self.read(|s| {
+            let sealed = messages.iter().map(|m| s.only_sealed(m.space)).collect::<Result<Vec<_>, _>>()?;
+            Ok((s.device_id(), sealed))
+        })?;
         let out: Vec<_> = messages
             .into_iter()
-            .map(|m| {
+            .zip(sealed)
+            .map(|(m, sealed)| {
                 let seq = self.seq(m.at_ms);
                 let links = self.live_copies(m.space, &m.channel, (seq, m.at_ms), &m.value);
                 let payload = ephemeral::encode(m.value.clone());
-                let payload = match self.ring.as_deref() {
-                    Some(ring) if ring.is_private(m.space) => match ring.current(m.space) {
-                        Some(key) => {
-                            teisync_crypto::ephemeral::seal_ephemeral_at(&key, &m.channel, device, seq, &payload)
-                                .map_err(|e| {
-                                    Published::new(Delivery::Refused { kind: e.kind(), message: e.to_string() })
-                                })
-                        }
-                        None => Err(Published::new(Delivery::Refused {
-                            kind: ErrorKind::NotFound,
-                            message: "no key for this space on this device yet".into(),
-                        })),
-                    },
-                    _ => Ok(payload),
+                let ring = self.ring.as_deref();
+                let payload = if !sealed && !ring.is_some_and(|r| r.is_private(m.space)) {
+                    Ok(payload)
+                } else if let Some(key) = ring.and_then(|r| r.current(m.space)) {
+                    teisync_crypto::ephemeral::seal_ephemeral_at(&key, &m.channel, device, seq, &payload)
+                        .map_err(|e| Published::new(Delivery::Refused { kind: e.kind(), message: e.to_string() }))
+                } else {
+                    Err(Published::new(Delivery::Refused {
+                        kind: ErrorKind::NotFound,
+                        message: "no key for this space on this device yet".into(),
+                    }))
                 };
                 (m, seq, payload, links)
             })
@@ -1243,16 +1245,16 @@ impl Client {
         api.arm(name, &scheduled::arm_body(space, when, notice, &payload)?).await
     }
 
-    /// Whether a payload for `space` must be sealed: the keyring or the space's grant says it is private. Fails when
+    /// Whether a payload for `space` must be sealed: the keyring or the store says it is private. Fails when
     /// this device knows neither yet, so nothing goes plain by mistake.
     #[cfg(feature = "http")]
     fn space_is_private(&self, space: SpaceId) -> Result<bool, Error> {
         use teisync_client::Keyring as _;
-        if self.ring.as_deref().is_some_and(|r| r.is_private(space)) {
+        if self.ring.as_deref().is_some_and(|r| r.is_private(space)) || self.read(|s| s.only_sealed(space))? {
             return Ok(true);
         }
         match self.spaces()?.into_iter().find(|g| g.space == space) {
-            Some(g) => Ok(g.mode == SpaceMode::Private),
+            Some(_) => Ok(false),
             None => Err(Error::Keys(KeysError::NoKey)),
         }
     }
@@ -1650,9 +1652,9 @@ impl Client {
     /// A space's mode is fixed: this never migrates a readable space. It fails (invalid) when the last handshake
     /// listed the space as readable or server mode. A space opened before the device knew is plain again at the
     /// handshake that tells ([`PrivateState::NotPrivateOnServer`]), unless writes made while it was private here
-    /// wait: those never go up plain. One that was private here before (this device created it, or has its key log) stays
-    /// private whatever it is listed as. To move data into end-to-end encryption, create a private space and copy the
-    /// records across.
+    /// wait: those never go up plain. One that was private here before (this device created it, has its key log, or a
+    /// list had it as private) stays private whatever it is listed as. To move data into end-to-end encryption, create
+    /// a private space and copy the records across.
     #[cfg(feature = "private")]
     pub fn open_private_space(&self, space: SpaceId) -> Result<(), Error> {
         self.keys()?.open_space(space)

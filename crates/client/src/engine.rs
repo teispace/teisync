@@ -371,7 +371,7 @@ impl SyncEngine {
             Event::KeysChanged => self.keys_changed(store, &mut out)?,
             Event::Ephemeral { space, channel, payload, ttl_ms, seq, links } => {
                 if self.conn == Conn::Live {
-                    let payload = if self.keyring.is_private(space) {
+                    let payload = if self.keyring.is_private(space) || store.only_sealed(space)? {
                         // No key yet: nothing to say to members we can't reach.
                         let Some(key) = self.keyring.current(space) else { return Ok(out) };
                         let me = store.device_id();
@@ -1342,6 +1342,9 @@ impl SyncEngine {
             || self.resnapshot.contains(&space)
             || self.key_gate.contains(&space)
             || self.keyring.is_private(space) && !self.keyring.registered()
+            // The keyring knows the spaces a list had as private ([`Keyring::granted`]), but an app without account keys
+            // has none: its writes there wait, as nothing seals them.
+            || !self.keyring.is_private(space) && store.only_sealed(space)?
         {
             return Ok(());
         }

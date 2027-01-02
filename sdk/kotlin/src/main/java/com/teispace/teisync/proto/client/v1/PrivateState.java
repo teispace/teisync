@@ -25,7 +25,7 @@ public enum PrivateState
   PRIVATE_STATE_UNSPECIFIED(0),
   /**
    * <pre>
-   * Not private on this device: never opened here, and no key of it arrived.
+   * Never opened here, and no key of it arrived. Private here only if the server lists it as private.
    * </pre>
    *
    * <code>PRIVATE_STATE_NOT_OPENED = 1;</code>
@@ -95,7 +95,7 @@ public enum PrivateState
   public static final int PRIVATE_STATE_UNSPECIFIED_VALUE = 0;
   /**
    * <pre>
-   * Not private on this device: never opened here, and no key of it arrived.
+   * Never opened here, and no key of it arrived. Private here only if the server lists it as private.
    * </pre>
    *
    * <code>PRIVATE_STATE_NOT_OPENED = 1;</code>

@@ -7,9 +7,10 @@ use teisync_foundation::{AccountId, CollectionId, RecordId, Seq, SpaceGrant, Spa
 use teisync_merge::{ChangeSet, Op};
 use teisync_schema::DEFAULT_WRITE_ROLES;
 
+use crate::keys::mark_private;
 use crate::left::{drop_left, pending_in};
 use crate::sql::Cached;
-use crate::store::{meta, set_meta};
+use crate::store::{grant_mode, meta, set_meta};
 use crate::{ChangeTags, Contents, Store, StoreError};
 
 impl Store {
@@ -117,6 +118,17 @@ impl Store {
     /// The kind the last handshake listed `space` as, if it did.
     pub fn space_kind(&self, space: SpaceId) -> Result<Option<String>, StoreError> {
         Ok(self.conn.row("SELECT kind FROM _ts_grant WHERE space = ?1", [space.as_bytes()], |r| r.get(0)).optional()?)
+    }
+
+    /// Whether the newest list of the account's spaces has `space` as private.
+    pub fn listed_private(&self, space: SpaceId) -> Result<bool, StoreError> {
+        Ok(grant_mode(&self.conn, space)? == Some(SpaceMode::Private))
+    }
+
+    /// Whether nothing of `space` may go up plain: this device keeps it as private, as it does every space a list had
+    /// as private, or the newest list does (one from before such a list was noted).
+    pub fn only_sealed(&self, space: SpaceId) -> Result<bool, StoreError> {
+        Ok(self.space_is_private(space)? || self.listed_private(space)?)
     }
 
     /// Why this account may not push `cs` in a private space (design §14.1 Rules): no server can read it to refuse
@@ -246,6 +258,10 @@ fn replace_grants(
                 g.parent.map(|p| p.as_bytes().to_vec()),
             ])?;
             tx.exec("DELETE FROM _ts_left WHERE space = ?1", [g.space.as_bytes()])?;
+            // With the list itself, and for good: a later one without the space, or with it as readable, changes nothing.
+            if g.mode == SpaceMode::Private {
+                mark_private(tx, g.space)?;
+            }
         }
     }
     // Heads noted for spaces no longer listed would have them pulled again and again.
