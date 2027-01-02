@@ -2910,7 +2910,7 @@ message PrivateStateRequest {
 enum PrivateState {
   // Not sent.
   PRIVATE_STATE_UNSPECIFIED = 0;
-  // Not private on this device: never opened here, and no key of it arrived.
+  // Never opened here, and no key of it arrived. Private here only if the server lists it as private.
   PRIVATE_STATE_NOT_OPENED = 1;
   // Private here without a key yet: waiting for the first connection, the server, or the key log to start. Writes
   // wait on this device.

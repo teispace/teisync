@@ -4,13 +4,22 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-use teisync_client::{About, Action, Event, Incoming, Keyring, Outgoing, StoreKeyring, SyncEngine, WelcomeFeed};
+use teisync_client::{
+    About, Action, Envelope, Event, Incoming, Keyring, Outgoing, PushOutcome, StoreKeyring, SyncEngine, WelcomeFeed,
+};
 use teisync_crypto::keys::AccountKeys;
 use teisync_foundation::{AccountId, ErrorKind, Seq, SpaceGrant, SpaceId, SpaceMode, SpaceStatus, SystemClock};
 use teisync_schema::Schema;
 use teisync_store::Store;
 
 const NONE: Vec<Outgoing> = Vec::new();
+
+const NOTES: &str = r#"
+    version = 1
+    [collections.note]
+    id = 1
+    fields = { body = { tag = 1, type = "text" } }
+"#;
 
 fn sent(actions: &[Action]) -> Vec<Outgoing> {
     actions
@@ -364,4 +373,448 @@ fn a_space_listed_as_readable_is_plain_again_once_its_waiting_writes_are_discard
     assert!(!ring.is_private(space));
     assert_eq!(store.get(space, "note", note).unwrap().unwrap().get("body"), "plain".into());
     assert_eq!(store.quarantined().unwrap(), []);
+}
+
+/// What the app says in an ephemeral message.
+const TEXT: &[u8] = b"here";
+
+fn says(space: SpaceId) -> Event {
+    Event::Ephemeral { space, channel: "location".into(), payload: TEXT.to_vec(), ttl_ms: 1000, seq: 1, links: vec![] }
+}
+
+/// The server's list of this account's spaces: one of `mode`, or none.
+fn lists(space: SpaceId, mode: Option<SpaceMode>, partial: bool) -> Event {
+    let (kind, status) = ("notes".to_owned(), SpaceStatus::Active);
+    let spaces: Vec<_> =
+        mode.map(|mode| SpaceGrant { space, kind, mode, status, role: 2, parent: None }).into_iter().collect();
+    let feed = partial.then(|| {
+        Box::new(WelcomeFeed {
+            cursor: b"cursor".to_vec(),
+            partial: true,
+            left: vec![],
+            digest: None,
+            heads: vec![(Seq::ZERO, Seq::ZERO); spaces.len()],
+        })
+    });
+    let account = AccountId::from_bytes([1; 16]);
+    Event::Received(Incoming::Welcome { server_ms: 0, account, spaces, feed, backend_epoch: [0; 16] })
+}
+
+/// The changes `actions` push, and the payloads of their ephemeral messages.
+fn went(actions: &[Action]) -> (Vec<Envelope>, Vec<Vec<u8>>) {
+    let (mut pushed, mut said) = (vec![], vec![]);
+    for m in sent(actions) {
+        match m {
+            Outgoing::Push { changes, .. } => pushed.extend(changes),
+            Outgoing::Ephemeral { payload, .. } => said.push(payload),
+            _ => {}
+        }
+    }
+    (pushed, said)
+}
+
+/// The key log of `space`, started by another device of `account`, as the server sends it to the device of `ring`.
+fn key_log(account: &Arc<AccountKeys>, ring: &StoreKeyring, space: SpaceId) -> Vec<Event> {
+    let schema = Arc::new(Schema::from_toml(NOTES).unwrap());
+    let mut first = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+    let first = StoreKeyring::open(&mut first, account.clone()).unwrap();
+    let mut events = first.create_events(space, 1).unwrap();
+    events.push(ring.device_event(1).unwrap());
+    let event =
+        |seq, prev, payload| Event::Received(Incoming::KeyEvent { space, seq: Seq(seq), prev: Seq(prev), payload });
+    let last = u64::try_from(events.len()).unwrap();
+    let mut log: Vec<_> = (1..).zip(events).map(|(seq, payload)| event(seq, seq - 1, payload)).collect();
+    log.push(event(last + 1, last, vec![]));
+    log
+}
+
+/// A space the server lists as private is private here from that list on, before its key log is read: what was written
+/// before, offline or not, and what is written now waits and goes up sealed. However the list comes: at the first
+/// connection, at a later one, or on an open connection, whole or only what moved.
+#[test]
+fn a_space_listed_as_private_is_private_before_its_key_log_is_read() {
+    let schema = Arc::new(Schema::from_toml(NOTES).unwrap());
+    for how in ["first", "later", "open", "partial"] {
+        for before in [true, false] {
+            let case = format!("{how}, written before the list: {before}");
+            let account = Arc::new(AccountKeys::generate().unwrap());
+            let mut store = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+            let ring = Arc::new(StoreKeyring::open(&mut store, account.clone()).unwrap());
+            let mut engine = SyncEngine::new(1).with_keyring(ring.clone());
+            let space = SpaceId::new_v7(1);
+            let note = |store: &mut Store| {
+                store.write(space, |w| w.create("note", [("body", "milk".into())])).unwrap();
+            };
+            let mut now = 0;
+            let mut step = |store: &mut Store, ev| {
+                now += 1;
+                went(&engine.handle(store, now, ev).unwrap())
+            };
+            step(&mut store, Event::Start);
+            if how != "first" {
+                step(&mut store, Event::Connected);
+                step(&mut store, lists(space, None, false));
+                if how == "later" {
+                    step(&mut store, Event::Stop);
+                    step(&mut store, Event::Start);
+                }
+            }
+            if before {
+                note(&mut store);
+            }
+            if matches!(how, "first" | "later") {
+                step(&mut store, Event::Connected);
+            }
+            let listed = step(&mut store, lists(space, Some(SpaceMode::Private), how == "partial"));
+            assert_eq!(listed, (vec![], vec![]), "{case}");
+            assert!(ring.is_private(space) && store.space_is_private(space).unwrap(), "{case}");
+            if !before {
+                note(&mut store);
+            }
+            for ev in [Event::LocalWrite(space), says(space)] {
+                assert_eq!(step(&mut store, ev), (vec![], vec![]), "{case}");
+            }
+            assert_eq!(store.pending(space, 10).unwrap().len(), 1, "{case}");
+
+            // Its key log comes, started by another device of the account.
+            let mut pushed = Vec::new();
+            for ev in key_log(&account, &ring, space) {
+                pushed.extend(step(&mut store, ev).0);
+            }
+            assert!(matches!(&pushed[..], [Envelope::Sealed(_)]), "{case}: {pushed:?}");
+        }
+    }
+}
+
+/// What is written in a space the device doesn't know yet, which the server then lists as readable, goes up as written.
+#[test]
+fn a_space_listed_as_readable_takes_what_was_written_before_the_list() {
+    let mut store = Store::open_in_memory(Arc::new(Schema::from_toml(NOTES).unwrap()), Arc::new(SystemClock)).unwrap();
+    let ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap());
+    let mut engine = SyncEngine::new(1).with_keyring(ring.clone());
+    let space = SpaceId::new_v7(1);
+    store.write(space, |w| w.create("note", [("body", "milk".into())])).unwrap();
+    engine.handle(&mut store, 0, Event::Start).unwrap();
+    engine.handle(&mut store, 0, Event::Connected).unwrap();
+    let (pushed, _) = went(&engine.handle(&mut store, 0, lists(space, Some(SpaceMode::Readable), false)).unwrap());
+    assert!(matches!(&pushed[..], [Envelope::Plain(_)]), "{pushed:?}");
+    assert!(!ring.is_private(space));
+}
+
+/// The keyring has the private spaces of the stored list once it is opened.
+#[test]
+fn a_keyring_knows_the_private_spaces_of_the_list_kept() {
+    let mut store = Store::open_in_memory(Arc::new(Schema::from_toml(NOTES).unwrap()), Arc::new(SystemClock)).unwrap();
+    let [private, readable] = [1, 2].map(SpaceId::new_v7);
+    let listed = |space, mode| SpaceGrant {
+        space,
+        kind: "notes".into(),
+        mode,
+        status: SpaceStatus::Active,
+        role: 2,
+        parent: None,
+    };
+    let grants = [listed(private, SpaceMode::Private), listed(readable, SpaceMode::Readable)];
+    store.set_grants(AccountId::from_bytes([1; 16]), &grants).unwrap();
+    let ring = StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+    assert!(ring.is_private(private) && !ring.is_private(readable));
+    assert!(store.space_is_private(private).unwrap() && !store.space_is_private(readable).unwrap());
+}
+
+/// An app without account keys can't seal: what it writes in a space listed as private stays on the device, and so do
+/// its ephemeral messages there.
+#[test]
+fn without_keys_nothing_goes_up_in_a_space_listed_as_private() {
+    let mut store = Store::open_in_memory(Arc::new(Schema::from_toml(NOTES).unwrap()), Arc::new(SystemClock)).unwrap();
+    let mut engine = SyncEngine::new(1);
+    let space = SpaceId::new_v7(1);
+    store.write(space, |w| w.create("note", [("body", "milk".into())])).unwrap();
+    let listed = lists(space, Some(SpaceMode::Private), false);
+    for ev in [Event::Start, Event::Connected, listed, Event::LocalWrite(space), says(space)] {
+        assert_eq!(went(&engine.handle(&mut store, 0, ev).unwrap()), (vec![], vec![]));
+    }
+    assert_eq!(store.pending(space, 10).unwrap().len(), 1);
+}
+
+/// Writes that wait from when a space wasn't private here go up sealed once it is listed as private: in one that was
+/// plain again because it was listed as readable, in one whose start was taken back before any list, and when one of
+/// them was on its way or is to go again. Also after a restart.
+#[test]
+fn writes_that_wait_from_before_a_space_was_private_go_up_sealed() {
+    for (how, restart) in [
+        ("readable", false),
+        ("readable", true),
+        ("taken back", false),
+        ("taken back", true),
+        ("lost", false),
+        ("lost", true),
+        ("again", false),
+        ("again late", false),
+    ] {
+        let case = format!("{how}, restarted: {restart}");
+        let account = Arc::new(AccountKeys::generate().unwrap());
+        let mut store =
+            Store::open_in_memory(Arc::new(Schema::from_toml(NOTES).unwrap()), Arc::new(SystemClock)).unwrap();
+        let mut ring = Arc::new(StoreKeyring::open(&mut store, account.clone()).unwrap());
+        let mut engine = SyncEngine::new(1).with_keyring(ring.clone());
+        let space = SpaceId::new_v7(1);
+        let note = |store: &mut Store| {
+            store.write(space, |w| w.create("note", [("body", "milk".into())])).unwrap();
+        };
+        let private = || lists(space, Some(SpaceMode::Private), false);
+        let nothing = (vec![], vec![]);
+
+        ring.open_private(&mut store, space).unwrap();
+        if how == "taken back" {
+            ring.undo_start(&mut store, space).unwrap();
+        } else {
+            for ev in [Event::Start, Event::Connected, lists(space, Some(SpaceMode::Readable), false)] {
+                engine.handle(&mut store, 0, ev).unwrap();
+            }
+        }
+        assert!(!ring.is_private(space), "{case}");
+
+        let on_its_way = matches!(how, "lost" | "again" | "again late");
+        note(&mut store);
+        if on_its_way {
+            // Listed as readable: it goes as written, and the server hasn't answered yet.
+            let (pushed, _) = went(&engine.handle(&mut store, 0, Event::LocalWrite(space)).unwrap());
+            assert!(matches!(&pushed[..], [Envelope::Plain(_)]), "{case}: {pushed:?}");
+            note(&mut store);
+        }
+        if how.starts_with("again") {
+            let again = PushOutcome::Rejected { kind: ErrorKind::Retry, message: "later".into(), retryable: true };
+            let results = vec![(store.pending(space, 1).unwrap()[0].change_id, again)];
+            let answer = Event::Received(Incoming::PushResult { space, results });
+            let evs = if how == "again" { [answer, private()] } else { [private(), answer] };
+            for ev in evs {
+                assert_eq!(went(&engine.handle(&mut store, 0, ev).unwrap()), nothing, "{case}");
+            }
+        } else {
+            engine.handle(&mut store, 0, Event::Stop).unwrap();
+            if restart {
+                ring = Arc::new(StoreKeyring::open(&mut store, account.clone()).unwrap());
+                engine = SyncEngine::new(1).with_keyring(ring.clone());
+            }
+            for ev in [Event::Start, Event::Connected, private()] {
+                assert_eq!(went(&engine.handle(&mut store, 0, ev).unwrap()), nothing, "{case}");
+            }
+        }
+        assert!(ring.is_private(space) && store.space_is_private(space).unwrap(), "{case}");
+        let waits = 1 + usize::from(on_its_way);
+        for ev in [Event::LocalWrite(space), Event::Tick, Event::KeysChanged] {
+            assert_eq!(went(&engine.handle(&mut store, 30_000, ev).unwrap()), nothing, "{case}");
+        }
+        assert_eq!(store.pending(space, 10).unwrap().len(), waits, "{case}");
+
+        let mut pushed = Vec::new();
+        for ev in key_log(&account, &ring, space).into_iter().chain([Event::Tick]) {
+            pushed.extend(went(&engine.handle(&mut store, 30_000, ev).unwrap()).0);
+        }
+        assert_eq!(pushed.len(), waits, "{case}");
+        assert!(pushed.iter().all(|e| matches!(e, Envelope::Sealed(_))), "{case}: {pushed:?}");
+        assert_eq!(store.couldnt_sync().unwrap(), [], "{case}");
+    }
+}
+
+/// A space a list had as private once is private here for good, though a later list leaves it out or has it as readable:
+/// what is written there waits. With account keys and without, opened by the app or not, and after a restart.
+#[test]
+fn a_space_listed_as_private_once_stays_private() {
+    for with_keys in [true, false] {
+        for (opened, restart) in [(false, false), (false, true), (true, false), (true, true)] {
+            for then in [None, Some(SpaceMode::Readable)] {
+                let case = format!("keys: {with_keys}, opened: {opened}, restarted: {restart}, then {then:?}");
+                let account = Arc::new(AccountKeys::generate().unwrap());
+                let schema = Arc::new(Schema::from_toml(NOTES).unwrap());
+                let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+                let space = SpaceId::new_v7(1);
+                let open = |store: &mut Store| {
+                    if !with_keys {
+                        return SyncEngine::new(1);
+                    }
+                    let ring = Arc::new(StoreKeyring::open(store, account.clone()).unwrap());
+                    if opened {
+                        ring.open_private(store, space).unwrap();
+                    }
+                    SyncEngine::new(1).with_keyring(ring)
+                };
+                let mut engine = open(&mut store);
+                for ev in [Event::Start, Event::Connected, lists(space, Some(SpaceMode::Private), false)] {
+                    engine.handle(&mut store, 0, ev).unwrap();
+                }
+                if restart {
+                    engine = open(&mut store);
+                    for ev in [Event::Start, Event::Connected] {
+                        engine.handle(&mut store, 0, ev).unwrap();
+                    }
+                }
+                for _ in 0..2 {
+                    engine.handle(&mut store, 0, lists(space, then, false)).unwrap();
+                }
+                store.write(space, |w| w.create("note", [("body", "milk".into())])).unwrap();
+                for ev in [Event::LocalWrite(space), says(space), Event::Stop, Event::Start, Event::Connected] {
+                    assert_eq!(went(&engine.handle(&mut store, 0, ev).unwrap()), (vec![], vec![]), "{case}");
+                }
+                let went = went(&engine.handle(&mut store, 0, lists(space, then, false)).unwrap());
+                assert_eq!(went, (vec![], vec![]), "{case}");
+                assert!(store.only_sealed(space).unwrap(), "{case}");
+            }
+        }
+    }
+}
+
+/// Lists, writes, discards, messages, the server's answers, opens, key logs and restarts in random orders (fixed seeds), with and
+/// without account keys: once any list had a space as private, nothing of it goes plain.
+#[test]
+fn in_any_order_nothing_goes_plain_once_listed_as_private() {
+    let schema = Arc::new(Schema::from_toml(NOTES).unwrap());
+    let account = Arc::new(AccountKeys::generate().unwrap());
+    let spaces = [1, 2].map(SpaceId::new_v7);
+    let (mut plain, mut sealed) = (0, 0);
+    for seed in 1..=60u64 {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut pick = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        let with_keys = pick(3) > 0;
+        let mut store = Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+        let open = |store: &mut Store| {
+            let ring = with_keys.then(|| Arc::new(StoreKeyring::open(store, account.clone()).unwrap()));
+            let engine = SyncEngine::new(1);
+            (ring.clone(), if let Some(ring) = ring { engine.with_keyring(ring) } else { engine })
+        };
+        let (mut ring, mut engine) = open(&mut store);
+        let (mut private, mut keyed, mut on_its_way) = ([false; 2], [false; 2], [0; 2]);
+        let (mut now, mut steps) = (0, Vec::new());
+        for _ in 0..40 {
+            now += [1, 500, 40_000][pick(3) as usize];
+            let i = pick(2) as usize;
+            let space = spaces[i];
+            let step = pick(13);
+            let events = match step {
+                0 | 1 => {
+                    store.write(space, |w| w.create("note", [("body", "milk".into())])).unwrap();
+                    vec![Event::LocalWrite(space)]
+                }
+                2..=4 => {
+                    let mode = [None, Some(SpaceMode::Readable), Some(SpaceMode::Private)][pick(3) as usize];
+                    private[i] |= mode == Some(SpaceMode::Private);
+                    vec![Event::Start, Event::Connected, lists(space, mode, pick(2) == 0)]
+                }
+                5 => vec![Event::Tick, Event::KeysChanged],
+                6 => vec![says(space)],
+                7 | 8 => {
+                    let results = store.pending(space, std::mem::take(&mut on_its_way[i])).unwrap();
+                    let refused = |kind, retryable| PushOutcome::Rejected { kind, message: "no".into(), retryable };
+                    let mut answer = |_| match pick(4) {
+                        0 => refused(ErrorKind::Retry, true),
+                        1 => refused(ErrorKind::Invalid, false),
+                        _ => PushOutcome::Accepted(Seq(1)),
+                    };
+                    let results = results.iter().map(|cs| (cs.change_id, answer(cs))).collect::<Vec<_>>();
+                    if results.is_empty() {
+                        vec![]
+                    } else {
+                        vec![Event::Received(Incoming::PushResult { space, results })]
+                    }
+                }
+                9 => vec![Event::Stop],
+                12 => {
+                    let waits: Vec<_> = store.pending(space, 99).unwrap().iter().map(|cs| cs.change_id).collect();
+                    store.discard_pending(&waits).unwrap();
+                    vec![]
+                }
+                10 => {
+                    (ring, engine) = open(&mut store);
+                    vec![]
+                }
+                _ => match &ring {
+                    Some(ring) if private[i] && !keyed[i] => {
+                        keyed[i] = true;
+                        key_log(&account, ring, space)
+                    }
+                    Some(ring) => {
+                        ring.open_private(&mut store, space).unwrap();
+                        vec![]
+                    }
+                    None => vec![],
+                },
+            };
+            steps.push((step, i, private));
+            for ev in events {
+                for m in sent(&engine.handle(&mut store, now, ev).unwrap()) {
+                    let (space, clear) = match m {
+                        Outgoing::Push { space, changes, .. } => {
+                            on_its_way[usize::from(space == spaces[1])] = changes.len();
+                            (space, changes.iter().any(|e| matches!(e, Envelope::Plain(_))))
+                        }
+                        Outgoing::Ephemeral { space, payload, .. } => (space, payload == TEXT),
+                        _ => continue,
+                    };
+                    let listed = private[usize::from(space == spaces[1])];
+                    assert!(!(clear && listed), "seed {seed}, keys: {with_keys}: {steps:?}");
+                    if clear { plain += 1 } else { sealed += 1 }
+                }
+            }
+        }
+    }
+    assert!(plain > 20 && sealed > 20, "{plain} {sealed}: it has to send both");
+}
+
+/// A space the app opened private, that a list had as private once and a later one has as readable, doesn't become plain
+/// when no write waits in it any more: the app discarded them, or a list without the space moved them to "Couldn't
+/// sync". What comes for it plain stays set aside.
+#[test]
+fn a_space_listed_as_private_once_stays_private_when_no_write_waits() {
+    for how in ["discarded", "left out"] {
+        for restart in [false, true] {
+            let case = format!("{how}, restarted: {restart}");
+            let schema = Arc::new(Schema::from_toml(NOTES).unwrap());
+            let account = Arc::new(AccountKeys::generate().unwrap());
+            let open = || Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+            let (mut store, mut other) = (open(), open());
+            let mut ring = Arc::new(StoreKeyring::open(&mut store, account.clone()).unwrap());
+            let mut engine = SyncEngine::new(1).with_keyring(ring.clone());
+            let space = SpaceId::new_v7(1);
+            ring.open_private(&mut store, space).unwrap();
+            let (_, waits) = store.write(space, |w| w.create("note", [("body", "milk".into())])).unwrap();
+            for ev in [Event::Start, Event::Connected, lists(space, Some(SpaceMode::Private), false)] {
+                engine.handle(&mut store, 0, ev).unwrap();
+            }
+            if how == "discarded" {
+                store.discard_pending(&[waits.unwrap()]).unwrap();
+            } else {
+                engine.handle(&mut store, 0, lists(space, None, false)).unwrap();
+                assert_eq!(store.couldnt_sync().unwrap().len(), 1, "{case}");
+            }
+            assert!(!store.writes_wait(space).unwrap(), "{case}");
+            if restart {
+                ring = Arc::new(StoreKeyring::open(&mut store, account.clone()).unwrap());
+                engine = SyncEngine::new(1).with_keyring(ring.clone());
+                for ev in [Event::Start, Event::Connected] {
+                    engine.handle(&mut store, 0, ev).unwrap();
+                }
+            }
+            let (note, _) = other.write(space, |w| w.create("note", [("body", "plain".into())])).unwrap();
+            let changes = vec![(Seq(1), Envelope::Plain(other.pending(space, 1).unwrap().remove(0)))];
+            let readable = || lists(space, Some(SpaceMode::Readable), false);
+            let plain = Event::Received(Incoming::Changes { space, after: Seq(0), changes });
+            for ev in [readable(), plain, readable()] {
+                assert_eq!(went(&engine.handle(&mut store, 0, ev).unwrap()), (vec![], vec![]), "{case}");
+            }
+            store.write(space, |w| w.create("note", [("body", "milk".into())])).unwrap();
+            assert_eq!(
+                went(&engine.handle(&mut store, 0, Event::LocalWrite(space)).unwrap()),
+                (vec![], vec![]),
+                "{case}"
+            );
+            assert!(ring.is_private(space) && store.space_is_private(space).unwrap(), "{case}");
+            assert!(store.get(space, "note", note).unwrap().is_none(), "{case}");
+            assert_eq!(store.quarantined().unwrap().len(), 1, "{case}");
+        }
+    }
 }

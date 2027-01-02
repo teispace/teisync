@@ -342,6 +342,15 @@ fn spaces_from(b: &[u8]) -> Result<BTreeSet<SpaceId>, KeysError> {
     Ok(chunks.iter().map(|c| SpaceId::from_bytes(*c)).collect())
 }
 
+/// The pending starts as stored, and those among them of spaces this device created or started, with whether it created
+/// them. (A store of an earlier version has none of these.) As stored, for what changes them: another keyring may be open
+/// on the same store, once the account moved to another root key.
+fn stored_starts(store: &Store) -> Result<(BTreeSet<SpaceId>, BTreeMap<SpaceId, bool>), KeysError> {
+    let starts = store.keyring_secret(STARTS)?.map_or(Ok(BTreeSet::new()), |b| spaces_from(&b))?;
+    let own = store.keyring_secret(OWN_STARTS)?.map_or(Ok(Vec::new()), |b| parked_from(&b))?;
+    Ok((starts, own.into_iter().map(|(space, created)| (space, created == [1])).collect()))
+}
+
 fn own_starts_bytes(own: &BTreeMap<SpaceId, bool>) -> Vec<u8> {
     parked_bytes(&own.iter().map(|(space, created)| (*space, vec![u8::from(*created)])).collect::<Vec<_>>())
 }
@@ -416,11 +425,7 @@ impl StoreKeyring {
         };
         (st.parked, st.children, st.claims) = (kept(PARKED)?, kept(CHILDREN)?, kept(CLAIMS)?);
         (st.claim_ids, st.resets, st.removals) = (kept(CLAIM_IDS)?, kept(RESETS)?, kept(REMOVALS)?);
-        if let Some(b) = store.keyring_secret(STARTS)? {
-            st.starts = spaces_from(&b)?;
-        }
-        // (A store of an earlier version has none.)
-        st.own_starts = kept(OWN_STARTS)?.into_iter().map(|(space, created)| (space, created == [1])).collect();
+        (st.starts, st.own_starts) = stored_starts(store)?;
         st.box_pending = store.keyring_secret(BOX_PENDING)?.is_some_and(|v| v == [1]);
         st.pq_registered = store.keyring_secret(PQ_REGISTERED)?.is_some_and(|v| v == [1]);
         if let Some(sealed) = store.keyring_secret(PREVIOUS_ROOTS)? {
@@ -465,6 +470,8 @@ impl StoreKeyring {
             #[cfg(feature = "mls")]
             mls: crate::mls::MlsState::default(),
         };
+        // The spaces the stored list has as private too.
+        ring.listed_private(store, &store.grants()?)?;
         #[cfg(feature = "mls")]
         ring.mls_load(store)?;
         // The app may have ended after a key was stored and before what waits for it was opened. If that can't be stored
@@ -1357,21 +1364,36 @@ impl StoreKeyring {
         Ok(())
     }
 
+    /// The spaces `grants` list as private are private here for good: one opened ahead of time ([`Self::open_private`])
+    /// is kept from now on like one this device started ([`Self::start_private`]).
+    fn listed_private(&self, store: &mut Store, grants: &[SpaceGrant]) -> Result<(), KeysError> {
+        let listed = || grants.iter().filter(|g| g.mode == SpaceMode::Private).map(|g| g.space);
+        let (starts, own) = stored_starts(store)?;
+        let mut opened = listed().filter(|space| starts.contains(space) && !own.contains_key(space));
+        let new: Vec<_> =
+            self.read(|s| listed().filter(|space| !s.private.contains(space)).collect()).unwrap_or_default();
+        if !new.is_empty() {
+            store.keyring_mark_private(&new)?;
+            self.write(|s| s.private.extend(new));
+        }
+        opened.try_for_each(|space| self.start_private(store, space, false))
+    }
+
     /// Opens `space` as private on this device: marks it private ([`Self::mark_private`]), so writes wait for a key
     /// and never go out plain, and keeps a pending start of its key log until the log reaches this device
     /// ([`Self::pending_starts`]). Both are stored, so a restart before the first connection resumes it. Calling it
     /// again changes nothing. A space that was private here before for another reason stays so whatever the server lists
     /// it as ([`Self::start_private`]).
     pub fn open_private(&self, store: &mut Store, space: SpaceId) -> Result<(), KeysError> {
-        if self.is_private(space) && !self.start_pending(space) {
+        let (mut starts, own) = stored_starts(store)?;
+        if self.is_private(space) && !starts.contains(&space) {
             return self.start_private(store, space, false);
         }
         self.mark_private(store, space)?;
-        let mut starts = self.read(|s| s.starts.clone()).unwrap_or_default();
         if starts.insert(space) {
             store.set_keyring_secret(STARTS, &spaces_bytes(&starts))?;
-            self.write(|s| s.starts = starts);
         }
+        self.write(|s| (s.starts, s.own_starts) = (starts, own));
         Ok(())
     }
 
@@ -1379,7 +1401,7 @@ impl StoreKeyring {
     /// stays private here whatever the server lists it as. The log of one it created counts only when it starts with this
     /// account's own entry. Stored in one transaction.
     pub fn start_private(&self, store: &mut Store, space: SpaceId, created: bool) -> Result<(), KeysError> {
-        let (mut starts, mut own) = self.read(|s| (s.starts.clone(), s.own_starts.clone())).unwrap_or_default();
+        let (mut starts, mut own) = stored_starts(store)?;
         starts.insert(space);
         *own.entry(space).or_default() |= created;
         let secrets = vec![(STARTS, spaces_bytes(&starts)), (OWN_STARTS, own_starts_bytes(&own))];
@@ -1400,20 +1422,25 @@ impl StoreKeyring {
 
     /// Forgets the pending start of `space` (its key log reached this device). It stays private here.
     pub fn drop_start(&self, store: &mut Store, space: SpaceId) -> Result<(), KeysError> {
-        let (mut starts, mut own) = self.read(|s| (s.starts.clone(), s.own_starts.clone())).unwrap_or_default();
+        let (mut starts, mut own) = stored_starts(store)?;
         if starts.remove(&space) | own.remove(&space).is_some() {
             let secrets = vec![(STARTS, spaces_bytes(&starts)), (OWN_STARTS, own_starts_bytes(&own))];
             store.keyring_update(space, &KeyringUpdate { secrets, ..KeyringUpdate::default() })?;
-            self.write(|s| (s.starts, s.own_starts) = (starts, own));
         }
+        self.write(|s| (s.starts, s.own_starts) = (starts, own));
         Ok(())
     }
 
     /// Takes [`Self::start_private`] back for a space that wasn't created after all, whose id nobody was given. It stays
-    /// private when this device has keys or a log of it, or writes that wait: those never go up plain.
+    /// private when this device has keys or a log of it, the server lists it as private, or writes wait: those never go
+    /// up plain.
     pub fn undo_start(&self, store: &mut Store, space: SpaceId) -> Result<(), KeysError> {
         self.drop_start(store, space)?;
-        if !self.holds_any_key(space) && self.log(space).is_none() && !store.writes_wait(space)? {
+        if !self.holds_any_key(space)
+            && self.log(space).is_none()
+            && !store.listed_private(space)?
+            && !store.writes_wait(space)?
+        {
             store.keyring_unmark_private(space)?;
             self.write(|s| {
                 s.private.remove(&space);
@@ -3304,33 +3331,41 @@ impl Keyring for StoreKeyring {
         StoreKeyring::out_of(self, space)
     }
 
+    /// A space listed as private is private here from now on, before its key log is read and whatever a later list says:
+    /// what is written in it waits, and goes up sealed.
+    ///
     /// A space opened private ahead of time ([`Self::open_private`]) that the server keeps readable (or server mode),
-    /// and of which this device has no key and no log: a space's mode is fixed, so it is plain here again, and the
-    /// changes that arrive for it open. Unless writes wait in it: made while it was private here, they never go up
-    /// plain, so it stays private until none waits any more: the app discarded them, or a handshake left the space out, which
-    /// moves them to what couldn't sync ([`Store::couldnt_sync`]). The next handshake looks again. The pending start is kept either way, as the record that it was asked for. One this device
-    /// created or started ([`Self::start_private`]) stays private whatever it is listed as.
+    /// that no list had as private, and of which this device has no key and no log: a space's mode is fixed, so it is
+    /// plain here again, and the changes that arrive for it open. Unless writes wait in it: made while it was private
+    /// here, they never go up plain, so it stays private until none waits any more: the app discarded them, or a
+    /// handshake left the space out, which moves them to what couldn't sync ([`Store::couldnt_sync`]). The next handshake
+    /// looks again. The pending start is kept either way, as the record that it was asked for. One this device created or
+    /// started ([`Self::start_private`]) stays private whatever it is listed as.
     fn granted(&self, store: &mut Store, grants: &[SpaceGrant]) -> Result<(), StoreError> {
         self.write(|s| {
             for g in grants.iter().filter(|g| g.mode == SpaceMode::Private) {
                 s.kinds.insert(g.space, g.kind.clone());
             }
         });
-        if !self.moved(store)? {
-            // A restored server's branch that was safe to take, when a write failed halfway: taken now, and read.
-            for space in self.forked() {
-                self.adopt_if_safe(store, space)?;
-            }
-            // The same for a key that came when what waited for it couldn't be stored: opened now.
-            self.open_waiting(store).map_err(|e| match e {
-                KeysError::Store(e) => e,
-                _ => StoreError::Corrupt("waiting keys".into()),
-            })?;
+        let stored = |e| match e {
+            KeysError::Store(e) => e,
+            _ => StoreError::Corrupt("keyring".into()),
+        };
+        // (Also once the account moved to another root key: nothing of this is sealed under it.)
+        self.listed_private(store, grants).map_err(stored)?;
+        if self.moved(store)? {
+            // Nor does a space become plain again here: the keyring under the new key looks at that.
+            return Ok(());
         }
-        let opened: BTreeSet<SpaceId> = self
-            .read(|s| s.starts.iter().filter(|space| !s.own_starts.contains_key(space)).copied().collect())
-            .unwrap_or_default();
-        for g in grants.iter().filter(|g| g.mode != SpaceMode::Private && opened.contains(&g.space)) {
+        // A restored server's branch that was safe to take, when a write failed halfway: taken now, and read.
+        for space in self.forked() {
+            self.adopt_if_safe(store, space)?;
+        }
+        // The same for a key that came when what waited for it couldn't be stored: opened now.
+        self.open_waiting(store).map_err(stored)?;
+        let (starts, own) = stored_starts(store).map_err(stored)?;
+        let opened = |space: &SpaceId| starts.contains(space) && !own.contains_key(space);
+        for g in grants.iter().filter(|g| g.mode != SpaceMode::Private && opened(&g.space)) {
             let space = g.space;
             let known = self
                 .read(|s| {
@@ -4306,12 +4341,12 @@ mod tests {
 
         // Stored: a restart keeps only what is still pending.
         drop(d1);
-        let d1 = StoreKeyring::open(&mut s1, alice.clone()).unwrap();
+        let mut d1 = StoreKeyring::open(&mut s1, alice.clone()).unwrap();
         assert_eq!(d1.pending_starts(), [(other, false)]);
         assert!(d1.is_private(other) && !d1.start_pending(space));
 
         // A handshake lists `other` as readable: with no key, no log and nothing waiting, it is plain here again (for
-        // good), and the start stays as the record that it was asked for. A private grant changes nothing.
+        // good), and the start stays as the record that it was asked for. One that a list had as private stays private.
         let grant = |space, mode| SpaceGrant {
             space,
             kind: "notes".into(),
@@ -4320,13 +4355,18 @@ mod tests {
             role: 1,
             parent: None,
         };
-        d1.granted(&mut s1, &[grant(other, SpaceMode::Private)]).unwrap();
-        assert!(d1.is_private(other));
-        d1.granted(&mut s1, &[grant(other, SpaceMode::Readable)]).unwrap();
+        let listed = SpaceId::new_v7(3);
+        d1.open_private(&mut s1, listed).unwrap();
+        d1.granted(&mut s1, &[grant(listed, SpaceMode::Private)]).unwrap();
+        let readable = [other, listed].map(|space| grant(space, SpaceMode::Readable));
+        for _ in 0..2 {
+            d1.granted(&mut s1, &readable).unwrap();
+            assert!(!d1.is_private(other) && d1.start_pending(other));
+            assert!(d1.is_private(listed) && d1.start_pending(listed));
+            d1 = StoreKeyring::open(&mut s1, alice.clone()).unwrap();
+        }
         assert!(!d1.is_private(other) && d1.start_pending(other));
-        drop(d1);
-        let d1 = StoreKeyring::open(&mut s1, alice).unwrap();
-        assert!(!d1.is_private(other) && d1.start_pending(other));
+        assert!(d1.is_private(listed) && d1.start_pending(listed));
     }
 
     /// A space this device created or started stays private whatever it is listed as, also after a restart, when the app

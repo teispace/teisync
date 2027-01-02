@@ -15,7 +15,7 @@ use teisync_schema::Schema;
 use teisync_server_core::{ROLE_ADMIN, ROLE_READER, ROLE_WRITER, Server, Session};
 use teisync_storage::{Limit, Member, MemberState, NewSpace, SpaceMode, SyncStore};
 use teisync_storage_sqlite::SqliteStore;
-use teisync_store::Store;
+use teisync_store::{KeyringUpdate, Store};
 use teisync_wire::{ClientCodec, ClientFrame, ServerCodec, decode_frame, encode_frame};
 
 const SCHEMA: &str = r#"
@@ -159,8 +159,26 @@ impl World {
             let cert = cert.to_bytes().unwrap();
             self.server.register_device(self.tenant, account, Some(id), &cert).await.unwrap();
             self.devs[i].engine = SyncEngine::new(i as u64 + 1).with_keyring(ring.clone());
+            // As a device's own keyring does: the store has who certified each device, the author of its writes.
+            let device = Some((id, keys[i].public().sign.0, self.accounts[&account].identity_public().0));
+            for (space, _) in spaces {
+                for d in &mut self.devs {
+                    let update = KeyringUpdate { private: true, device, ..KeyringUpdate::default() };
+                    d.store.keyring_update(*space, &update).unwrap();
+                }
+            }
         }
         rings
+    }
+
+    /// The author of device `i`'s writes in `space`.
+    fn author(&self, i: usize, space: SpaceId) -> teisync_store::Author {
+        let d = &self.devs[i];
+        if d.store.space_is_private(space).unwrap() {
+            teisync_store::Author::Identity(self.accounts[&d.account].identity_public().0)
+        } else {
+            teisync_store::Author::Account(d.account)
+        }
     }
 
     /// Every change body the server stored for `space`.
@@ -1219,7 +1237,7 @@ impl World {
     /// The copies of a move, as `Client::leave_with` makes them; `between` runs after each chunk, where the store's
     /// lock is let go of.
     fn copy(&mut self, i: usize, from: SpaceId, to: SpaceId, mut between: impl FnMut(&mut Store, usize)) {
-        let me = teisync_store::Author::Account(self.devs[i].account);
+        let me = self.author(i, from);
         let s = &mut self.devs[i].store;
         let records = s.records_created_by(from, me).unwrap();
         for (n, chunk) in s.move_chunks(from, to, &records).unwrap().into_iter().enumerate() {
@@ -1232,7 +1250,7 @@ impl World {
     /// The other half, once the server has the copies: how many records it marked, and how many changes it refused.
     async fn mark(&mut self, i: usize, from: SpaceId, to: SpaceId) -> (usize, usize) {
         self.act(i, Event::LocalWrite(to)).await;
-        let me = teisync_store::Author::Account(self.devs[i].account);
+        let me = self.author(i, from);
         let s = &mut self.devs[i].store;
         assert_eq!(s.pending(to, 1).unwrap(), []);
         let refused = s.refused_copies(from, to).unwrap();
@@ -1925,7 +1943,7 @@ impl RandomMove {
     /// Before the move the notes go to the target, on to a third space and back to the source, and are counted on in
     /// each. Either device takes them, now and then from where the other has yet to write their tombstones.
     async fn trip(&mut self) {
-        let me = teisync_store::Author::Account(self.w.devs[0].account);
+        let me = self.w.author(0, self.from);
         let mut late: Option<(usize, SpaceId, SpaceId)> = None;
         for (a, b) in [(self.from, self.to), (self.to, self.third), (self.third, self.from)] {
             for _ in 0..self.rand.below(2 * self.ids.len()) {
@@ -2283,7 +2301,7 @@ impl RandomMove {
     /// left.
     async fn round(&mut self) -> bool {
         let (from, to, lead) = (self.from, self.to, self.lead);
-        let me = teisync_store::Author::Account(self.w.devs[lead].account);
+        let me = self.w.author(lead, self.from);
         let records = self.w.devs[lead].store.records_created_by(from, me).unwrap();
         for chunk in self.w.devs[lead].store.move_chunks(from, to, &records).unwrap() {
             self.w.later(1);
@@ -2423,7 +2441,7 @@ async fn random_moves_keep_every_records_newest_values() {
             if m.round().await {
                 done = true;
                 m.sync().await;
-                let me = teisync_store::Author::Account(m.w.devs[0].account);
+                let me = m.w.author(0, m.from);
                 if m.w.devs[0].store.left_to_move(m.from, m.to, me).unwrap() == 0 {
                     break;
                 }

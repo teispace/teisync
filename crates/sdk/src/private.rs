@@ -194,7 +194,8 @@ pub struct RedeemedInvite {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrivateState {
-    /// Not private on this device: it was never opened here, and no key of it arrived.
+    /// It was never opened here, and no key of it arrived. It isn't private on this device, unless the server lists it
+    /// as private: then what is written there waits on this device until a key arrives.
     NotOpened,
     /// Private on this device, without a key yet: waiting for the first connection, for the server to list the
     /// space, or for its key log to start (here, or on another device of the account). Writes wait on this device
@@ -228,8 +229,11 @@ impl PrivateState {
         if ring.holds_any_key(space) {
             return Self::Private;
         }
-        // Opened here: still private here, or made plain again once the server listed it readable.
-        if !ring.is_private(space) && !ring.start_pending(space) {
+        // Opened here: still private here, or made plain again once the server listed it readable. (One only listed as
+        // private is private here too, and may still be for this account to open.)
+        let only_listed =
+            ring.log(space).is_none() && grants.iter().any(|g| g.space == space && g.mode == SpaceMode::Private);
+        if !ring.start_pending(space) && (only_listed || !ring.is_private(space)) {
             return Self::NotOpened;
         }
         match grants.iter().find(|g| g.space == space) {
