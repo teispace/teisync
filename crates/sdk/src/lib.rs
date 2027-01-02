@@ -276,9 +276,9 @@ impl Error {
             Self::Keys(KeysError::Crypto(e)) => e.kind(),
             Self::Keys(KeysError::OtherAccount | KeysError::NotMember) => ErrorKind::Forbidden,
             Self::Keys(KeysError::NoKey) => ErrorKind::NotFound,
+            Self::Network(_) | Self::NoAccountKey | Self::Keys(KeysError::StillReading) => ErrorKind::Retry,
             Self::File(teisync_schema::FileRefusal::TooLarge { .. }) => ErrorKind::TooLarge,
             Self::Keys(_) | Self::NotConfigured(_) | Self::File(_) => ErrorKind::Invalid,
-            Self::Network(_) | Self::NoAccountKey => ErrorKind::Retry,
             Self::Server { kind: Some(kind), .. } => *kind,
             Self::Server { status, .. } => match status {
                 401 => ErrorKind::Unauthorized,
@@ -293,12 +293,12 @@ impl Error {
     }
 
     /// How long to wait before trying again, when that is known: what the server asked for (a rate-limited request's
-    /// refusal names it), or a few seconds for [`Error::NoAccountKey`]. `None` for every other error, and for a refusal
-    /// that named no wait.
+    /// refusal names it), or a few seconds for [`Error::NoAccountKey`] and [`KeysError::StillReading`]. `None` for every
+    /// other error, and for a refusal that named no wait.
     pub fn retry_after(&self) -> Option<std::time::Duration> {
         match self {
             Self::Server { retry_after_ms: Some(ms), .. } => Some(std::time::Duration::from_millis(*ms)),
-            Self::NoAccountKey => Some(std::time::Duration::from_secs(5)),
+            Self::NoAccountKey | Self::Keys(KeysError::StillReading) => Some(std::time::Duration::from_secs(5)),
             _ => None,
         }
     }
@@ -544,6 +544,10 @@ impl teisync_client::Keyring for Ring {
     /// Wakes the keys task when a space read again after a restore settles: it has entries to post again.
     fn caught_up(&self, store: &mut Store, space: SpaceId) -> Result<teisync_client::CaughtUp, StoreError> {
         let step = self.inner.caught_up(store, space)?;
+        // A change that waits for the space to be read again goes on.
+        if step != teisync_client::CaughtUp::Nothing {
+            self.received.send_modify(|n| *n = n.wrapping_add(1));
+        }
         if step == teisync_client::CaughtUp::Changed {
             self.changed.notify_one();
         }
@@ -2070,7 +2074,9 @@ impl Client {
     /// is built from this device's copy of the space's membership log. When the log moved on first (someone else's
     /// change, or the epoch that came with an invitation), the client waits for what it missed on the sync
     /// connection and builds the change again on the new head; it fails as building does when the change is no
-    /// longer valid there, and with a conflict only when it couldn't catch up within ten seconds (offline, say).
+    /// longer valid there, and with a conflict only when it couldn't catch up within ten seconds (offline, say). One
+    /// that hands out the space's earlier keys (adding someone, say) waits as long while some of them still come to this
+    /// device, and then fails with [`KeysError::StillReading`] ([`ErrorKind::Retry`]), with nothing changed.
     #[cfg(feature = "private")]
     pub async fn leave(&self, space: SpaceId) -> Result<(), Error> {
         self.leave_asking(space, &std::sync::atomic::AtomicBool::new(false)).await
