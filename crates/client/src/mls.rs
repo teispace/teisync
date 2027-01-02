@@ -3958,4 +3958,61 @@ mod tests {
             }
         }
     }
+
+    /// A phone whose log forks from a restored server's takes the server's in the middle of a pull's answer, and reads it
+    /// from the start on the same connection. As it does when the events come one by one.
+    #[test]
+    fn a_device_that_takes_the_servers_log_during_a_pull_reads_it_from_the_start() {
+        use crate::{Action as Do, Event, Incoming, Outgoing, SyncEngine};
+        for live in [false, true] {
+            let disk = Disk::new();
+            let (mut w, [mut phone, mut laptop, _, mut c1], bob, alice) = a_lost_removal(&disk);
+            let space = w.space;
+            restored(&mut w, &mut phone);
+            let have = phone.ring.key_cursor(space).unwrap();
+            let removal = phone.ring.remove_events(space, bob).unwrap();
+            w.post(&mut [&mut laptop, &mut c1], removal);
+            drop(phone);
+            let Dev { ring, mut store } = disk.open(&alice);
+            let ring = Arc::new(ring);
+            store.note_backend_epoch([0; 16]).unwrap();
+            let mut engine = SyncEngine::new(1).with_keyring(ring.clone());
+            let head = Seq(w.log.len() as u64);
+            let after = |from: Seq| {
+                w.log.iter().enumerate().skip(from.0 as usize).map(|(i, e)| {
+                    let seq = Seq(i as u64 + 1);
+                    Event::Received(Incoming::KeyEvent { space, seq, prev: Seq(i as u64), payload: e.clone() })
+                })
+            };
+            let welcome = Incoming::Welcome {
+                server_ms: 1,
+                account: teisync_foundation::AccountId::from_bytes([1; 16]),
+                spaces: vec![listed(space)],
+                feed: None,
+                backend_epoch: [0; 16],
+            };
+            let mut events =
+                std::collections::VecDeque::from([Event::Start, Event::Connected, Event::Received(welcome)]);
+            if live {
+                events.extend(after(have));
+            } else {
+                events.push_back(Event::Received(Incoming::KeyPoke { space, seq: head }));
+            }
+            let mut pulls = Vec::new();
+            while let Some(ev) = events.pop_front() {
+                for a in engine.handle(&mut store, 1, ev).unwrap() {
+                    if let Do::Send(Outgoing::PullKeys { after: from, .. }) = a {
+                        pulls.push(from);
+                        assert!(pulls.len() < 5, "{pulls:?}");
+                        events.extend(after(from));
+                        let end = Incoming::KeyEvent { space, seq: head, prev: head, payload: Vec::new() };
+                        events.push_back(Event::Received(end));
+                    }
+                }
+            }
+            assert_eq!(pulls, if live { vec![Seq::ZERO] } else { vec![have, Seq::ZERO] });
+            assert_eq!(ring.key_cursor(space), Some(head), "live: {live}");
+            assert!(ring.current(space).is_some(), "it seals again, live: {live}");
+        }
+    }
 }
