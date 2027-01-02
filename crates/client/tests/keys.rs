@@ -318,3 +318,50 @@ fn writes_to_a_created_space_listed_as_readable_wait_and_go_up_sealed() {
     }
     assert!(matches!(&went[..], [teisync_client::Envelope::Sealed(_)]), "{went:?}");
 }
+
+/// A space the app opened private, which the server lists as readable, is plain again at the next handshake once the writes
+/// that waited in it are discarded. What came for it meanwhile is applied then.
+#[test]
+fn a_space_listed_as_readable_is_plain_again_once_its_waiting_writes_are_discarded() {
+    let schema = r#"
+        version = 1
+        [collections.note]
+        id = 1
+        fields = { body = { tag = 1, type = "text" } }
+    "#;
+    let schema = Arc::new(Schema::from_toml(schema).unwrap());
+    let open = || Store::open_in_memory(schema.clone(), Arc::new(SystemClock)).unwrap();
+    let (mut store, mut other) = (open(), open());
+    let ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap());
+    let mut engine = SyncEngine::new(1).with_keyring(ring.clone());
+    let space = SpaceId::new_v7(1);
+    ring.open_private(&mut store, space).unwrap();
+    let (_, waits) = store.write(space, |w| w.create("note", [("body", "meant to be private".into())])).unwrap();
+    let (note, _) = other.write(space, |w| w.create("note", [("body", "plain".into())])).unwrap();
+    let plain = teisync_client::Envelope::Plain(other.pending(space, 1).unwrap().remove(0));
+    let mut connect = |store: &mut Store, first: bool| {
+        let (kind, mode, status) = ("notes".into(), SpaceMode::Readable, SpaceStatus::Active);
+        let welcome = Incoming::Welcome {
+            server_ms: 0,
+            account: AccountId::from_bytes([1; 16]),
+            spaces: vec![SpaceGrant { space, kind, mode, status, role: 1, parent: None }],
+            feed: None,
+            backend_epoch: [0; 16],
+        };
+        let changes = vec![(Seq(1), plain.clone())];
+        let came = first.then_some(Incoming::Changes { space, after: Seq(0), changes });
+        let events = [Event::Start, Event::Connected, Event::Received(welcome)];
+        for ev in events.into_iter().chain(came.map(Event::Received)) {
+            engine.handle(store, 0, ev).unwrap();
+        }
+        engine.handle(store, 0, Event::Stop).unwrap();
+    };
+    connect(&mut store, true);
+    assert!(ring.is_private(space) && store.get(space, "note", note).unwrap().is_none());
+
+    store.discard_pending(&[waits.unwrap()]).unwrap();
+    connect(&mut store, false);
+    assert!(!ring.is_private(space));
+    assert_eq!(store.get(space, "note", note).unwrap().unwrap().get("body"), "plain".into());
+    assert_eq!(store.quarantined().unwrap(), []);
+}

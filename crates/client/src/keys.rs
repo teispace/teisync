@@ -1371,10 +1371,7 @@ impl StoreKeyring {
     /// private when this device has keys or a log of it, or writes that wait: those never go up plain.
     pub fn undo_start(&self, store: &mut Store, space: SpaceId) -> Result<(), KeysError> {
         self.drop_start(store, space)?;
-        if !self.holds_any_key(space)
-            && self.log(space).is_none()
-            && store.pending_within(space, 1, usize::MAX)?.is_empty()
-        {
+        if !self.holds_any_key(space) && self.log(space).is_none() && !store.writes_wait(space)? {
             store.keyring_unmark_private(space)?;
             self.write(|s| {
                 s.private.remove(&space);
@@ -3211,8 +3208,8 @@ impl Keyring for StoreKeyring {
     /// A space opened private ahead of time ([`Self::open_private`]) that the server keeps readable (or server mode),
     /// and of which this device has no key and no log: a space's mode is fixed, so it is plain here again, and the
     /// changes that arrive for it open. Unless writes wait in it: made while it was private here, they never go up
-    /// plain, so it stays private (and its writes stay on this device) until the app discards them; the next
-    /// handshake looks again. The pending start is kept either way, as the record that it was asked for. One this device
+    /// plain, so it stays private until none waits any more: the app discarded them, or a handshake left the space out, which
+    /// moves them to what couldn't sync ([`Store::couldnt_sync`]). The next handshake looks again. The pending start is kept either way, as the record that it was asked for. One this device
     /// created or started ([`Self::start_private`]) stays private whatever it is listed as.
     fn granted(&self, store: &mut Store, grants: &[SpaceGrant]) -> Result<(), StoreError> {
         self.write(|s| {
@@ -3234,7 +3231,7 @@ impl Keyring for StoreKeyring {
                     s.logs.contains_key(&space) || s.epochs.range((space, 0)..=(space, u32::MAX)).next().is_some()
                 })
                 .unwrap_or(true);
-            if known || !self.is_private(space) || !store.pending_within(space, 1, usize::MAX)?.is_empty() {
+            if known || !self.is_private(space) || store.writes_wait(space)? {
                 continue;
             }
             store.keyring_unmark_private(space)?;
@@ -4338,9 +4335,13 @@ mod tests {
 
         let written = SpaceId::new_v7(3);
         d.start_private(&mut s, written, true).unwrap();
-        s.write(written, |w| w.create("note", [("body", "waits".into())])).unwrap();
+        let (_, waits) = s.write(written, |w| w.create("note", [("body", "waits".into())])).unwrap();
         d.undo_start(&mut s, written).unwrap();
         assert!(d.is_private(written) && !d.start_pending(written));
+        s.discard_pending(&[waits.unwrap()]).unwrap();
+        d.start_private(&mut s, written, true).unwrap();
+        d.undo_start(&mut s, written).unwrap();
+        assert!(!d.is_private(written));
     }
 
     #[test]

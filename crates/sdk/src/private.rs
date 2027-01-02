@@ -204,7 +204,8 @@ pub enum PrivateState {
     Private,
     /// Failed: the server keeps the space readable (or server mode). A space's mode is fixed, so it never becomes
     /// private. At the handshake that tells, the space is plain on this device again, unless writes made while it
-    /// was private here wait: they never go up plain, so they stay here until the app discards them.
+    /// was private here wait: they never go up plain, so they stay here until the app discards them, or a handshake
+    /// leaves the space out and they move to what couldn't sync.
     NotPrivateOnServer,
     /// Failed: the space has no key log yet and this account isn't its admin, so it can't start one.
     NotAdmin,
