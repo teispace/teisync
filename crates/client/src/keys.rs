@@ -1233,16 +1233,21 @@ impl StoreKeyring {
     }
 
     /// Whether a space this account is in, as far as this device knows, is to move to the account's current box key
-    /// once its log is in step with a restored server's: one of [`Self::stale_spaces`] then.
-    pub fn stale_when_in_step(&self) -> bool {
-        self.read(|s| {
+    /// once its log is in step with a restored server's: one of [`Self::stale_spaces`] then. One whose log the server
+    /// refused counts while the last handshake's list has it.
+    ///
+    /// # Errors
+    /// The store's.
+    pub fn stale_when_in_step(&self, store: &Store) -> Result<bool, StoreError> {
+        let listed: BTreeSet<SpaceId> = store.grants()?.into_iter().map(|g| g.space).collect();
+        let waits = self.read(|s| {
             s.logs.iter().any(|(space, log)| {
                 self.stale(s, log)
                     && self.waits_for_step(s, *space, log)
-                    && s.resync.get(space).is_some_and(|r| !r.refused)
+                    && (listed.contains(space) || s.resync.get(space).is_some_and(|r| !r.refused))
             })
-        })
-        .unwrap_or(false)
+        });
+        Ok(waits.unwrap_or(false))
     }
 
     fn stale(&self, s: &State, log: &Log) -> bool {
@@ -1252,15 +1257,15 @@ impl StoreKeyring {
             || self.repin_chain(s, log).is_some()
     }
 
-    /// Whether `space` takes no epoch from this device until its `log` is in step with a restored server's: the account
-    /// waits to be let back in, the server's log forks from this one, or only a commit to the space's MLS group would
-    /// start one, which this device doesn't make before.
+    /// Whether `space` takes no epoch from this device until its `log` is in step with a restored server's: the server's
+    /// log isn't read to its head yet (the account may wait to be let back in), it forks from this one, or only a commit
+    /// to the space's MLS group would start one, which this device doesn't make before.
     fn waits_for_step(&self, s: &State, space: SpaceId, log: &Log) -> bool {
         let Some(r) = s.resync.get(&space) else { return false };
         let commits = log.group_keys().is_mls()
             && log.parent().is_none()
             && log.member(&self.account.identity_public()).is_some_and(|m| m.role != ROLE_ADMIN);
-        r.refused || r.phase == Phase::Forked || commits
+        r.phase != Phase::Relaying || commits
     }
 
     /// A space's membership log, as this device has it.

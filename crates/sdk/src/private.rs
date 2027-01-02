@@ -724,7 +724,11 @@ impl Keys {
             }
         }
         // The app's revoke isn't done while a space can't take its new epoch yet: the background task starts it then.
-        if catch_up && self.ring.stale_when_in_step() {
+        let waits = || {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.stale_when_in_step(&store)
+        };
+        if catch_up && waits()? {
             first.get_or_insert(Error::Server {
                 status: 409,
                 message: "a space's key log isn't in step with the restored server yet".into(),
@@ -1972,23 +1976,38 @@ mod tests {
     }
 
     /// Private spaces whose logs aren't in step with a restored server's don't hold up the key work of the others, nor
-    /// fail its passes: a list dropped them (an MLS space, and one without a group), or the MLS space is being read
-    /// again. They get their epoch, and this account's new box key after a revoke, once they are back in step.
+    /// fail its passes: a list dropped them (an MLS space, and one without a group), the MLS space is being read again,
+    /// the server doesn't know the account in one (`not_found`: it is asked for again), or it refused their logs. They
+    /// get their epoch, and this account's new box key after a revoke, once they are back in step. The app is told that
+    /// a revoke waits for a space the account is in, as far as the last list says.
     #[cfg(feature = "mls")]
     #[tokio::test]
     async fn spaces_out_of_step_dont_hold_up_the_others() {
-        for (dropped, rekey) in [(true, false), (true, true), (false, false), (false, true)] {
-            let what = format!("dropped: {dropped}, rekey: {rekey}");
+        for (how, rekey) in ["dropped", "read", "not found", "refused"].iter().flat_map(|h| [(*h, false), (*h, true)]) {
+            let what = format!("{how}, rekey: {rekey}");
             let (keys, logs, spaces, _) = owing_epochs().await;
             let [group, plain, own] = spaces;
-            let waiting = if dropped { vec![group, plain] } else { vec![group] };
+            let waiting = match how {
+                "read" => vec![group],
+                "not found" => vec![plain],
+                _ => vec![group, plain],
+            };
             let epochs = || spaces.map(|s| keys.ring.log(s).unwrap().epoch());
             let before = epochs();
             {
                 let mut store = keys.store.lock().unwrap();
                 keys.ring.restore(&mut store).unwrap();
-                for space in waiting.iter().filter(|_| dropped) {
-                    keys.ring.resync_dropped(&mut store, *space).unwrap();
+                if how == "dropped" {
+                    let left: Vec<_> =
+                        store.grants().unwrap().into_iter().filter(|g| !waiting.contains(&g.space)).collect();
+                    store.set_grants(teisync_foundation::AccountId::from_bytes([1; 16]), &left).unwrap();
+                }
+                for space in &waiting {
+                    match how {
+                        "dropped" => keys.ring.resync_dropped(&mut store, *space).unwrap(),
+                        "refused" => keys.ring.key_refused(&mut store, *space).unwrap(),
+                        _ => {}
+                    }
                 }
             }
             for space in spaces.into_iter().filter(|s| !waiting.contains(s)) {
@@ -1996,18 +2015,17 @@ mod tests {
             }
             logs.lock().unwrap().refused = waiting.clone();
             if rekey {
-                // The app is told of a space the account is in that still has to take the new box key.
                 let r = keys.revoke(DeviceId::new_random()).await;
                 let waits = matches!(r, Err(Error::Server { status: 409, .. }));
-                assert!(if dropped { r.is_ok() } else { waits }, "{what}: {r:?}");
+                assert!(if how == "dropped" { r.is_ok() } else { waits }, "{what}: {r:?}");
             }
             keys.announce().await.unwrap();
             keys.announce().await.unwrap();
             assert_eq!(logs.lock().unwrap().tried, 0, "{what}: nothing goes where it can't be taken");
             let now = epochs();
-            assert!(now[2] > before[2], "{what}: {now:?}, before: {before:?}");
             assert_eq!(keys.ring.current(own).unwrap().epoch, now[2], "{what}");
-            assert_eq!(now[0], before[0], "{what}");
+            let moved = [0, 1, 2].map(|i| now[i] > before[i]);
+            assert_eq!(moved, spaces.map(|s| !waiting.contains(&s)), "{what}: {now:?}, before: {before:?}");
             assert!(waiting.iter().all(|s| keys.ring.current(*s).is_none()), "{what}: nothing is sealed there");
             assert!(keys.ring.stale_spaces().is_empty() && keys.ring.pending_rotations().is_empty(), "{what}");
 
