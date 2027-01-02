@@ -2127,7 +2127,8 @@ impl Client {
 
     /// Deletes a private space for everyone: the server erases it and everything in it (records, history, keys,
     /// files). Only an admin can; the members' devices see the admin's signed delete before the space goes.
-    /// Needs the network.
+    /// One that other spaces are attached to ([`Client::attach_space`]) is refused ([`ErrorKind::Conflict`]): detach or
+    /// delete those first. Needs the network.
     #[cfg(feature = "private")]
     pub async fn delete_private_space(&self, space: SpaceId) -> Result<(), Error> {
         self.keys()?.delete_space(space).await
