@@ -1222,21 +1222,45 @@ impl StoreKeyring {
     }
 
     /// The spaces whose log names an older box key of this account than its current one, or the current one
-    /// without its ML-KEM key (see [`Self::rekey_events`]).
+    /// without its ML-KEM key (see [`Self::rekey_events`]). Not those that take nothing from this device until their
+    /// log is in step with a restored server's: they are stale again then.
     pub fn stale_spaces(&self) -> Vec<SpaceId> {
-        let me = self.account.identity_public();
         self.read(|s| {
-            s.logs
-                .iter()
-                .filter(|(_, log)| {
-                    log.member(&me).or_else(|| log.invitation(&me)).is_some_and(|m| self.older_box(s, m.boxk))
-                        || self.unbound_pq(s, log)
-                        || self.repin_chain(s, log).is_some()
-                })
-                .map(|(space, _)| *space)
-                .collect()
+            let stale = s.logs.iter().filter(|(sp, log)| self.stale(s, log) && !self.waits_for_step(s, **sp, log));
+            stale.map(|(space, _)| *space).collect()
         })
         .unwrap_or_default()
+    }
+
+    /// Whether a space this account is in, as far as this device knows, is to move to the account's current box key
+    /// once its log is in step with a restored server's: one of [`Self::stale_spaces`] then.
+    pub fn stale_when_in_step(&self) -> bool {
+        self.read(|s| {
+            s.logs.iter().any(|(space, log)| {
+                self.stale(s, log)
+                    && self.waits_for_step(s, *space, log)
+                    && s.resync.get(space).is_some_and(|r| !r.refused)
+            })
+        })
+        .unwrap_or(false)
+    }
+
+    fn stale(&self, s: &State, log: &Log) -> bool {
+        let me = self.account.identity_public();
+        log.member(&me).or_else(|| log.invitation(&me)).is_some_and(|m| self.older_box(s, m.boxk))
+            || self.unbound_pq(s, log)
+            || self.repin_chain(s, log).is_some()
+    }
+
+    /// Whether `space` takes no epoch from this device until its `log` is in step with a restored server's: the account
+    /// waits to be let back in, the server's log forks from this one, or only a commit to the space's MLS group would
+    /// start one, which this device doesn't make before.
+    fn waits_for_step(&self, s: &State, space: SpaceId, log: &Log) -> bool {
+        let Some(r) = s.resync.get(&space) else { return false };
+        let commits = log.group_keys().is_mls()
+            && log.parent().is_none()
+            && log.member(&self.account.identity_public()).is_some_and(|m| m.role != ROLE_ADMIN);
+        r.refused || r.phase == Phase::Forked || commits
     }
 
     /// A space's membership log, as this device has it.
@@ -2409,7 +2433,8 @@ impl StoreKeyring {
 
     /// The spaces where a new epoch is due that this device can start: post [`Self::rotate_events`] to each. Until one
     /// lands, nothing new is sealed there. Due: a member left (or was removed), or the space is under an earlier epoch
-    /// of its parent than the parent's newest.
+    /// of its parent than the parent's newest. One whose log isn't in step with a restored server's may have to wait
+    /// until it is.
     pub fn pending_rotations(&self) -> Vec<SpaceId> {
         let logs = self.read(|s| s.logs.keys().copied().collect::<Vec<_>>()).unwrap_or_default();
         logs.into_iter().filter(|space| self.rotation_due(*space)).collect()
@@ -2418,6 +2443,9 @@ impl StoreKeyring {
     fn rotation_due(&self, space: SpaceId) -> bool {
         let me = self.account.identity_public();
         let Some(log) = self.log(space) else { return false };
+        if self.read(|s| self.waits_for_step(s, space, &log)).unwrap_or(false) {
+            return false;
+        }
         // In an MLS space a member that isn't an admin starts an epoch only with an MLS commit, which needs an MLS
         // implementation; an admin's device may rotate in phase 1 (its wraps) either way.
         let admin = log.member(&me).is_some_and(|m| m.role == ROLE_ADMIN);

@@ -1214,7 +1214,10 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       aside (kept sealed at rest, never sealed with), so the branch's keys of those numbers count. In an MLS space, a
       group that took a commit of a lost epoch is then out of step, and the device joins again.
 
-      How far the device is with the server's log is stored with the event that says so, so a restart loses no entry.
+      An epoch due in a space that can't take one from the device yet (the server's log forks from its own, the account
+      waits to be let back in, or it would take a commit to the space's MLS group) is started once the space is back in
+      step. So is the move to the account's new box key there. Neither holds up the account's other spaces. How far the
+      device is with the server's log is stored with the event that says so, so a restart loses no entry.
 
       Two devices of an account can start the same epoch, or the same space, when a restore loses the first start. The
       entries that start one (the first entry, `Rotate`, `Follow`) are therefore signed with a fresh random nonce, so
