@@ -5430,7 +5430,8 @@ public nonisolated struct Teisync_Client_V1_DevicesReply: Sendable {
 }
 
 /// Revokes one of this account's devices (a lost phone) and moves the account's keys on, so it can't read anything
-/// written from now on. History stays readable on the devices that remain.
+/// written from now on. History stays readable on the devices that remain. On CONFLICT the device is removed already, and
+/// only a private space that can't take its new key yet is left: that follows by itself, so the call needn't be repeated.
 public nonisolated struct Teisync_Client_V1_RevokeDeviceRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for

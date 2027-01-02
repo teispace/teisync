@@ -57,7 +57,7 @@ use teisync_client::{Keyring, StoreKeyring};
 use teisync_crypto::delivery::{AccountBox, AccountCard};
 use teisync_crypto::identity::{IdentityChange, IdentityLink};
 use teisync_crypto::invite::InviteCode;
-use teisync_crypto::keys::{AccountKeys, DeviceCert};
+use teisync_crypto::keys::{AccountKeys, BoxPublic, DeviceCert};
 use teisync_crypto::membership::ROLE_ADMIN;
 use teisync_crypto::recovery::{Envelope, PasskeyWrap, RecoveryCode, passkey_ref};
 use teisync_crypto::wrap::Recipient;
@@ -254,6 +254,9 @@ pub(crate) struct Keys {
     on: AtomicBool,
     /// One rekey at a time (an explicit revoke and the background task).
     rekeying: tokio::sync::Mutex<()>,
+    /// The box key this device made last, and the account's devices that were removed already then: it was never given
+    /// to them, so a revoke of one of them that the app repeats needs no other.
+    moved_without: Mutex<Option<(BoxPublic, HashSet<DeviceId>)>>,
     /// When to ask for the account box again while wraps wait, and the wait after that.
     box_retry: Mutex<(std::time::Instant, Duration)>,
     /// Passes the background task made (for tests: an idle client makes none).
@@ -323,6 +326,7 @@ impl Keys {
             registered: tokio::sync::Mutex::new(false),
             on: AtomicBool::new(false),
             rekeying: tokio::sync::Mutex::new(()),
+            moved_without: Mutex::new(None),
             box_retry: Mutex::new((std::time::Instant::now(), BOX_RETRY)),
             passes: AtomicU64::new(0),
             #[cfg(feature = "mls")]
@@ -501,13 +505,18 @@ impl Keys {
         }
         self.ensure_registered().await?;
         let url = format!("{}/v1/devices/{device}", self.url);
-        match json(self.http.delete(url).bearer_auth(self.token()).send().await).await {
-            // 404: it was revoked already; the keys still move on.
-            Ok(_) | Err(Error::Server { status: 404, .. }) => {}
+        let before = match json(self.http.delete(url).bearer_auth(self.token()).send().await).await {
+            Ok(_) => false,
+            // It was revoked already; the keys still move on, unless they did when this was asked for before.
+            Err(Error::Server { status: 404, .. }) => true,
             Err(e) => return Err(e),
-        }
+        };
         let _one = self.rekeying.lock().await;
-        self.rekey_locked(true, true).await
+        let moved = before && {
+            let last = self.moved_without.lock().unwrap_or_else(PoisonError::into_inner);
+            last.as_ref().is_some_and(|(key, gone)| *key == self.ring.box_public() && gone.contains(&device))
+        };
+        self.rekey_locked(!moved, Some(device)).await
     }
 
     /// Hands the account over to the device a link approved here (the new phone), then removes this one (design
@@ -678,14 +687,14 @@ impl Keys {
     /// whose log names an older one. With `rotate` false, only finishes what is pending.
     pub(crate) async fn rekey(&self, rotate: bool) -> Result<(), Error> {
         let _one = self.rekeying.lock().await;
-        self.rekey_locked(rotate, false).await
+        self.rekey_locked(rotate, None).await
     }
 
-    /// [`Keys::rekey`], with `rekeying` held by the caller. With `catch_up` (a revoke the app asked for), a space
-    /// whose log moved on first is rekeyed again on the new head ([`Keys::rekey_space`]); otherwise a conflict is
+    /// [`Keys::rekey`], with `rekeying` held by the caller. For a revoke the app asked for (of `device`), a space whose
+    /// log moved on first is rekeyed again on the new head ([`Keys::rekey_space`]); otherwise a conflict is
     /// tried again by the background task once its keys synced. An error in one space doesn't stop the others; the first
     /// one is returned at the end.
-    async fn rekey_locked(&self, rotate: bool, catch_up: bool) -> Result<(), Error> {
+    async fn rekey_locked(&self, rotate: bool, device: Option<DeviceId>) -> Result<(), Error> {
         if rotate {
             self.sync_box().await?;
         }
@@ -700,7 +709,10 @@ impl Keys {
                 let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
                 self.ring.set_box_pending(&mut store, true)?;
                 self.ring.note_revoked(&mut store, &revoked)?;
-                self.ring.rotate_box(&mut store, &keep)?
+                let ab = self.ring.rotate_box(&mut store, &keep)?;
+                let gone = revoked.iter().copied().chain(device).collect();
+                *self.moved_without.lock().unwrap_or_else(PoisonError::into_inner) = Some((ab.boxk(), gone));
+                ab
             };
             self.publish_or_adopt(&ab).await?;
         } else if self.ring.box_pending() {
@@ -710,7 +722,7 @@ impl Keys {
         let mut first = None;
         let deadline = tokio::time::Instant::now() + CATCH_UP;
         for space in self.ring.stale_spaces() {
-            let posted = if catch_up {
+            let posted = if device.is_some() {
                 self.rekey_space(space, &certs, deadline).await
             } else {
                 match self.rekey_events(space, &certs) {
@@ -728,7 +740,7 @@ impl Keys {
             let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             self.ring.stale_when_in_step(&store)
         };
-        if catch_up && waits()? {
+        if device.is_some() && waits()? {
             first.get_or_insert(Error::Server {
                 status: 409,
                 message: "a space's key log isn't in step with the restored server yet".into(),
@@ -850,7 +862,7 @@ impl Keys {
             Some(_) => false,
         };
         if stale {
-            self.rekey_locked(true, false).await?;
+            self.rekey_locked(true, None).await?;
         }
         Ok(true)
     }
@@ -2042,6 +2054,39 @@ mod tests {
             }
             assert!(keys.ring.stale_spaces().is_empty() && keys.ring.pending_rotations().is_empty(), "{what}");
         }
+    }
+
+    /// The app repeats a revoke that waits for a space: the device is removed already, and the account's box key has
+    /// moved on without it. No other box key is made, and no other epoch in the spaces that took it. Another device's
+    /// revoke makes one.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_revoke_repeated_makes_no_other_box_key() {
+        let (keys, logs, [group, plain, own], _) = owing_epochs().await;
+        keys.ring.restore(&mut keys.store.lock().unwrap()).unwrap();
+        for space in [plain, own] {
+            read_up(&keys, &logs, space);
+        }
+        let at = || (keys.ring.box_generation(), [group, plain, own].map(|s| keys.ring.log(s).unwrap().epoch()));
+        let lost = DeviceId::new_random();
+        let waits = |r| matches!(r, Err(Error::Server { status: 409, .. }));
+        assert!(waits(keys.revoke(lost).await));
+        let once = at();
+        assert_eq!(once.0, 1);
+        for _ in 0..3 {
+            assert!(waits(keys.revoke(lost).await), "the group's space still waits");
+            assert_eq!(at(), once);
+        }
+        read_up(&keys, &logs, group);
+        keys.revoke(lost).await.unwrap();
+        let (boxes, epochs) = at();
+        assert_eq!((boxes, epochs[1], epochs[2]), (1, once.1[1], once.1[2]));
+        assert!(epochs[0] > once.1[0], "and a repeat finishes what waited");
+
+        keys.revoke(DeviceId::new_random()).await.unwrap();
+        let (boxes, then) = at();
+        assert_eq!(boxes, 2);
+        assert!(then.iter().zip(epochs).all(|(a, b)| *a > b), "{then:?}, before: {epochs:?}");
     }
 
     /// The server refuses what this device posts to one space, which is in step: the others get their epochs all the
