@@ -41,6 +41,8 @@ pub struct KeyringUpdate {
     pub member: Option<(u64, Vec<u8>)>,
     /// A member device's signing key, and the account identity that certified it.
     pub device: Option<(DeviceId, [u8; 32], [u8; 32])>,
+    /// Keyring secrets to replace ([`Store::set_keyring_secret`]): what has to be on disk when the cursor moves.
+    pub secrets: Vec<(&'static str, Vec<u8>)>,
 }
 
 /// A row of a space's MLS group as read: its id and bytes.
@@ -138,6 +140,9 @@ impl Store {
                 params![s, d.as_bytes(), &k[..], &a[..]],
             )?;
         }
+        for (name, sealed) in &u.secrets {
+            set_meta(&tx, &format!("key:{name}"), sealed)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -158,9 +163,15 @@ impl Store {
         Ok(())
     }
 
-    /// Takes `epochs`' keys of `space` out of the keyring and returns them as stored (sealed), for the caller to keep
-    /// apart (design §6.5: a forked space's lineage it left). One transaction.
-    pub fn keyring_set_aside(&mut self, space: SpaceId, epochs: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, StoreError> {
+    /// Takes `epochs`' keys of `space` out of the keyring, for the caller to keep apart (design §6.5: a forked space's
+    /// lineage it left): `keep` gets them as stored (sealed) and gives the keyring secrets to store in their place. One
+    /// transaction.
+    pub fn keyring_set_aside(
+        &mut self,
+        space: SpaceId,
+        epochs: &[u32],
+        keep: impl FnOnce(Vec<(u32, Vec<u8>)>) -> Vec<(&'static str, Vec<u8>)>,
+    ) -> Result<(), StoreError> {
         let tx = self.conn.transaction()?;
         let s = space.as_bytes();
         let mut out = Vec::new();
@@ -177,8 +188,11 @@ impl Store {
                 tx.exec("DELETE FROM _ts_key_epoch WHERE space = ?1 AND epoch = ?2", params![s, i64::from(*e)])?;
             }
         }
+        for (name, sealed) in keep(out) {
+            set_meta(&tx, &format!("key:{name}"), &sealed)?;
+        }
         tx.commit()?;
-        Ok(out)
+        Ok(())
     }
 
     /// Holds `space`'s sealing until its key cursor reaches `upto` (a removal this device posted but hasn't
@@ -361,8 +375,10 @@ mod tests {
             epoch: Some((1, vec![1])),
             member: Some((0, vec![2])),
             device: Some((d, [3; 32], [4; 32])),
+            secrets: vec![("one", vec![5])],
         };
         store.keyring_update(s, &u).unwrap();
+        assert_eq!(store.keyring_secret("one").unwrap(), Some(vec![5]));
         store.keyring_update(s, &KeyringUpdate { cursor: Some(Seq(2)), ..KeyringUpdate::default() }).unwrap();
         let rows = store.keyring_rows().unwrap();
         assert_eq!(rows.spaces, vec![(s, true, Seq(3))], "private stays, the cursor never goes back");

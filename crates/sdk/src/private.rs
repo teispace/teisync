@@ -57,7 +57,7 @@ use teisync_client::{Keyring, StoreKeyring};
 use teisync_crypto::delivery::{AccountBox, AccountCard};
 use teisync_crypto::identity::{IdentityChange, IdentityLink};
 use teisync_crypto::invite::InviteCode;
-use teisync_crypto::keys::{AccountKeys, DeviceCert};
+use teisync_crypto::keys::{AccountKeys, BoxPublic, DeviceCert};
 use teisync_crypto::membership::ROLE_ADMIN;
 use teisync_crypto::recovery::{Envelope, PasskeyWrap, RecoveryCode, passkey_ref};
 use teisync_crypto::wrap::Recipient;
@@ -254,6 +254,9 @@ pub(crate) struct Keys {
     on: AtomicBool,
     /// One rekey at a time (an explicit revoke and the background task).
     rekeying: tokio::sync::Mutex<()>,
+    /// The box key this device made last, and the account's devices that were removed already then: it was never given
+    /// to them, so a revoke of one of them that the app repeats needs no other.
+    moved_without: Mutex<Option<(BoxPublic, HashSet<DeviceId>)>>,
     /// When to ask for the account box again while wraps wait, and the wait after that.
     box_retry: Mutex<(std::time::Instant, Duration)>,
     /// Passes the background task made (for tests: an idle client makes none).
@@ -323,6 +326,7 @@ impl Keys {
             registered: tokio::sync::Mutex::new(false),
             on: AtomicBool::new(false),
             rekeying: tokio::sync::Mutex::new(()),
+            moved_without: Mutex::new(None),
             box_retry: Mutex::new((std::time::Instant::now(), BOX_RETRY)),
             passes: AtomicU64::new(0),
             #[cfg(feature = "mls")]
@@ -501,13 +505,24 @@ impl Keys {
         }
         self.ensure_registered().await?;
         let url = format!("{}/v1/devices/{device}", self.url);
-        match json(self.http.delete(url).bearer_auth(self.token()).send().await).await {
-            // 404: it was revoked already; the keys still move on.
-            Ok(_) | Err(Error::Server { status: 404, .. }) => {}
+        let before = match json(self.http.delete(url).bearer_auth(self.token()).send().await).await {
+            Ok(_) => false,
+            // It was revoked already; the keys still move on, unless they did when this was asked for before.
+            Err(Error::Server { status: 404, .. }) => true,
             Err(e) => return Err(e),
-        }
+        };
         let _one = self.rekeying.lock().await;
-        self.rekey_locked(true, true).await
+        let moved = before && {
+            let last = self.moved_without.lock().unwrap_or_else(PoisonError::into_inner);
+            last.as_ref().is_some_and(|(key, gone)| *key == self.ring.box_public() && gone.contains(&device))
+        };
+        // And the server has that box: not none, another device's, or one that was granted to this one again.
+        let moved = moved
+            && self
+                .fetch_box()
+                .await?
+                .is_some_and(|ab| ab.boxk() == self.ring.box_public() && ab.hybrid_for(device).is_none());
+        self.rekey_locked(!moved, Some(device)).await
     }
 
     /// Hands the account over to the device a link approved here (the new phone), then removes this one (design
@@ -678,19 +693,24 @@ impl Keys {
     /// whose log names an older one. With `rotate` false, only finishes what is pending.
     pub(crate) async fn rekey(&self, rotate: bool) -> Result<(), Error> {
         let _one = self.rekeying.lock().await;
-        self.rekey_locked(rotate, false).await
+        self.rekey_locked(rotate, None).await
     }
 
-    /// [`Keys::rekey`], with `rekeying` held by the caller. With `catch_up` (a revoke the app asked for), a space
-    /// whose log moved on first is rekeyed again on the new head ([`Keys::rekey_space`]); otherwise a conflict is
-    /// tried again by the background task once its keys synced.
-    async fn rekey_locked(&self, rotate: bool, catch_up: bool) -> Result<(), Error> {
+    /// [`Keys::rekey`], with `rekeying` held by the caller. For a revoke the app asked for (of `device`), a space whose
+    /// log moved on first is rekeyed again on the new head ([`Keys::rekey_space`]); otherwise a conflict is
+    /// tried again by the background task once its keys synced. An error in one space doesn't stop the others; the first
+    /// one is returned at the end.
+    async fn rekey_locked(&self, rotate: bool, device: Option<DeviceId>) -> Result<(), Error> {
         if rotate {
             self.sync_box().await?;
         }
         let listed = self.listed().await?;
-        let keep: Vec<(DeviceId, Recipient)> =
-            listed.iter().filter(|(d, _)| d.revoked_ms.is_none()).map(|(d, _)| (d.device, d.to.clone())).collect();
+        // Not the device just revoked, even when the list still has it as active.
+        let keep: Vec<(DeviceId, Recipient)> = listed
+            .iter()
+            .filter(|(d, _)| d.revoked_ms.is_none() && Some(d.device) != device)
+            .map(|(d, _)| (d.device, d.to.clone()))
+            .collect();
         let revoked: Vec<DeviceId> =
             listed.iter().filter(|(d, _)| d.revoked_ms.is_some()).map(|(d, _)| d.device).collect();
         let certs: Vec<DeviceCert> = listed.into_iter().map(|(_, c)| c).collect();
@@ -699,7 +719,10 @@ impl Keys {
                 let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
                 self.ring.set_box_pending(&mut store, true)?;
                 self.ring.note_revoked(&mut store, &revoked)?;
-                self.ring.rotate_box(&mut store, &keep)?
+                let ab = self.ring.rotate_box(&mut store, &keep)?;
+                let gone = revoked.iter().copied().chain(device).collect();
+                *self.moved_without.lock().unwrap_or_else(PoisonError::into_inner) = Some((ab.boxk(), gone));
+                ab
             };
             self.publish_or_adopt(&ab).await?;
         } else if self.ring.box_pending() {
@@ -709,17 +732,31 @@ impl Keys {
         let mut first = None;
         let deadline = tokio::time::Instant::now() + CATCH_UP;
         for space in self.ring.stale_spaces() {
-            let posted = if catch_up {
+            let posted = if device.is_some() {
                 self.rekey_space(space, &certs, deadline).await
             } else {
-                match self.rekey_events(space, &certs)? {
-                    Some(events) => self.post(space, events).await,
-                    None => continue,
+                match self.rekey_events(space, &certs) {
+                    Ok(Some(events)) => self.post(space, events).await,
+                    Ok(None) => continue,
+                    Err(e) => Err(e),
                 }
             };
             if let Err(e) = posted {
                 first.get_or_insert(e);
             }
+        }
+        // The app's revoke isn't done while a space can't take its new epoch yet: the background task starts it then.
+        let waits = || {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            self.ring.stale_when_in_step(&store)
+        };
+        if device.is_some() && waits()? {
+            first.get_or_insert(Error::Server {
+                status: 409,
+                message: "a space's key log isn't in step with the restored server yet".into(),
+                kind: Some(ErrorKind::Conflict),
+                retry_after_ms: None,
+            });
         }
         first.map_or(Ok(()), Err)
     }
@@ -835,7 +872,7 @@ impl Keys {
             Some(_) => false,
         };
         if stale {
-            self.rekey_locked(true, false).await?;
+            self.rekey_locked(true, None).await?;
         }
         Ok(true)
     }
@@ -949,8 +986,10 @@ impl Keys {
             return Ok(());
         }
         self.ensure_registered().await?;
+        // One space's error doesn't hold up the others: the first one comes back at the end, so the pass is tried again.
+        let mut first = None;
         if self.ring.box_pending() || !self.ring.stale_spaces().is_empty() {
-            self.rekey(false).await?;
+            go_on(&mut first, self.rekey(false).await)?;
         }
         if self.ring.wants_box() {
             let due = {
@@ -986,24 +1025,7 @@ impl Keys {
             return Err(e);
         }
         self.resync_posts().await?;
-        // Someone left (or was removed without a rotation), here or in the space's parent: start the next epoch, so
-        // they get nothing new. Another member may be doing the same; the server keeps one, and the other's conflict needs nothing more.
-        for space in self.ring.pending_rotations() {
-            let Some(events) = self.ring.rotate_events(space).map_err(Error::Keys)? else { continue };
-            match self.post(space, events).await {
-                // Refused for good: this account left the space's parent, say, and hasn't heard yet.
-                Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409, .. }) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        // A member of the parent started an epoch: an admin gives its key to the space's own members outside the parent.
-        for space in self.ring.pending_hand_outs() {
-            let Some(events) = self.ring.hand_out_events(space).map_err(Error::Keys)? else { continue };
-            match self.post(space, events).await {
-                Ok(()) | Err(Error::Server { status: 400 | 403 | 404 | 409, .. }) => {}
-                Err(e) => return Err(e),
-            }
-        }
+        go_on(&mut first, self.epochs().await)?;
         // Someone claimed an invite code of a space this account administers: invite their card as the code
         // offers. Another admin device may do the same; the server keeps one, and the other has nothing left to
         // do once it synced.
@@ -1032,7 +1054,14 @@ impl Keys {
             if let Some(kind) = kind {
                 self.ring.note_kind(space, &kind);
             }
-            let Some(events) = self.ring.policy_events(space).map_err(Error::Keys)? else { continue };
+            let events = match self.ring.policy_events(space).map_err(Error::Keys) {
+                Ok(Some(events)) => events,
+                Ok(None) => continue,
+                Err(e) => {
+                    go_on(&mut first, Err(e))?;
+                    continue;
+                }
+            };
             match self.post(space, events).await {
                 Ok(()) | Err(Error::Server { status: 409, .. }) => {}
                 Err(Error::Server { status: 400..=499, .. }) => {
@@ -1055,7 +1084,40 @@ impl Keys {
         self.resume_starts().await?;
         #[cfg(feature = "mls")]
         mls?;
-        Ok(())
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Starts the epochs due in this account's spaces, and hands out their keys. An error in one space doesn't stop the
+    /// others; the first one is returned at the end.
+    async fn epochs(&self) -> Result<(), Error> {
+        let mut first = None;
+        // Someone left (or was removed without a rotation), here or in the space's parent: start the next epoch, so
+        // they get nothing new. Another member may be doing the same; the server keeps one, and the other's conflict needs nothing more.
+        for space in self.ring.pending_rotations() {
+            let posted = match self.ring.rotate_events(space).map_err(Error::Keys) {
+                Ok(Some(events)) => self.post(space, events).await,
+                Ok(None) => continue,
+                Err(e) => Err(e),
+            };
+            match posted {
+                // Refused for good: this account left the space's parent, say, and hasn't heard yet.
+                Err(Error::Server { status: 400 | 403 | 404 | 409, .. }) => {}
+                r => go_on(&mut first, r)?,
+            }
+        }
+        // A member of the parent started an epoch: an admin gives its key to the space's own members outside the parent.
+        for space in self.ring.pending_hand_outs() {
+            let posted = match self.ring.hand_out_events(space).map_err(Error::Keys) {
+                Ok(Some(events)) => self.post(space, events).await,
+                Ok(None) => continue,
+                Err(e) => Err(e),
+            };
+            match posted {
+                Err(Error::Server { status: 400 | 403 | 404 | 409, .. }) => {}
+                r => go_on(&mut first, r)?,
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 
     /// Removals and demotions an admin's device makes: accounts the app's backend removed or banned, and, on a
@@ -1453,6 +1515,11 @@ impl Keys {
                 let mut changed = false;
                 for (seq, e) in seqs.iter().zip(&events) {
                     changed |= self.ring.receive(&mut store, space, Seq(*seq), e)?;
+                    // The device took a restored server's log, and reads it again from the start: the rest comes with
+                    // that. Taken here it would move the cursor past what is to be read.
+                    if self.ring.key_cursor(space) != Some(Seq(*seq)) {
+                        break;
+                    }
                 }
                 changed
             } else {
@@ -1707,6 +1774,20 @@ fn posted(r: Result<(), Error>) -> Result<bool, Error> {
     }
 }
 
+/// Keeps in `first` an error that is one space's own (its keys, or the server refused what was posted there), so that the
+/// work goes on with the next. One that every space would meet (the network, a server that doesn't answer or asks to
+/// wait, the store) comes back.
+fn go_on(first: &mut Option<Error>, r: Result<(), Error>) -> Result<(), Error> {
+    match r {
+        Err(e @ Error::Keys(teisync_client::KeysError::Store(_))) => Err(e),
+        Err(e @ (Error::Keys(_) | Error::Server { status: 400 | 402..=407 | 409..=428 | 430..=499, .. })) => {
+            first.get_or_insert(e);
+            Ok(())
+        }
+        r => r,
+    }
+}
+
 fn retry_after(failures: u32) -> Duration {
     RETRY.saturating_mul(1 << failures.saturating_sub(1).min(16)).min(RETRY_MAX)
 }
@@ -1845,6 +1926,12 @@ mod tests {
     /// Reads one HTTP request and returns its body.
     #[cfg(feature = "mls")]
     async fn request_body(s: &mut tokio::net::TcpStream) -> String {
+        request(s).await.1
+    }
+
+    /// Reads one HTTP request: its first line, and its body.
+    #[cfg(feature = "mls")]
+    async fn request(s: &mut tokio::net::TcpStream) -> (String, String) {
         use tokio::io::AsyncReadExt;
         let (mut got, mut buf) = (Vec::new(), vec![0u8; 16 * 1024]);
         loop {
@@ -1854,9 +1941,332 @@ mod tests {
             let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
             let length = head.to_lowercase().lines().find_map(|l| Some(l.strip_prefix("content-length: ")?.to_owned()));
             if n == 0 || body.len() >= length.map_or(0, |l| l.parse().unwrap()) {
-                return body.to_owned();
+                return (head.lines().next().unwrap_or_default().to_owned(), body.to_owned());
             }
         }
+    }
+
+    /// The key logs a server holds, and the spaces whose posts it refuses.
+    #[cfg(feature = "mls")]
+    #[derive(Default)]
+    struct KeyLogs {
+        logs: std::collections::BTreeMap<SpaceId, Vec<Vec<u8>>>,
+        refused: Vec<SpaceId>,
+        /// Posts to those.
+        tried: usize,
+        /// The account's box.
+        account_box: Option<AccountBox>,
+        /// It fails when a box is sent.
+        box_fails: bool,
+        /// The account's devices, as it lists them.
+        devices: Vec<serde_json::Value>,
+    }
+
+    /// A server that takes key events into `logs`, in the order they come, and keeps the account's box. It knows no
+    /// device that is revoked.
+    #[cfg(feature = "mls")]
+    fn key_server(listener: tokio::net::TcpListener, logs: Arc<Mutex<KeyLogs>>) {
+        use tokio::io::AsyncWriteExt;
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let (line, body) = request(&mut s).await;
+                let path: Vec<&str> = line.split(' ').nth(1).unwrap_or_default().split('/').collect();
+                let (status, body) = match path[..] {
+                    [_, _, "spaces", space, "keys"] => {
+                        let space: SpaceId = space.parse().unwrap();
+                        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let events =
+                            body["events"].as_array().unwrap().iter().map(|e| unhex(e.as_str().unwrap()).unwrap());
+                        let mut l = logs.lock().unwrap();
+                        if l.refused.contains(&space) {
+                            l.tried += 1;
+                            ("403 Forbidden", "{}".to_owned())
+                        } else {
+                            let log = l.logs.entry(space).or_default();
+                            let from = log.len() + 1;
+                            log.extend(events);
+                            ("200 OK", json!({ "seqs": (from..=log.len()).collect::<Vec<_>>() }).to_string())
+                        }
+                    }
+                    [_, _, "account", "box"] if line.starts_with("PUT") => {
+                        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                        let ab = AccountBox::from_bytes(&unhex(body["box"].as_str().unwrap()).unwrap()).unwrap();
+                        let mut l = logs.lock().unwrap();
+                        let goes_on = l.account_box.as_ref().is_none_or(|old| {
+                            ab.generation() > old.generation()
+                                || ab.generation() == old.generation() && ab.boxk() == old.boxk()
+                        });
+                        let status = match () {
+                            () if l.box_fails => "503 Service Unavailable",
+                            () if !goes_on => "409 Conflict",
+                            () => {
+                                l.account_box = Some(ab);
+                                "200 OK"
+                            }
+                        };
+                        (status, "{}".to_owned())
+                    }
+                    [_, _, "account", "box"] => match &logs.lock().unwrap().account_box {
+                        Some(ab) => ("200 OK", json!({ "box": hex(&ab.to_bytes().unwrap()) }).to_string()),
+                        None => ("404 Not Found", "{}".to_owned()),
+                    },
+                    [_, _, "devices"] => ("200 OK", json!({ "devices": logs.lock().unwrap().devices }).to_string()),
+                    _ => ("404 Not Found", "{}".to_owned()),
+                };
+                let head = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len());
+                let _ = s.write_all(&[head.as_bytes(), body.as_bytes()].concat()).await;
+            }
+        });
+    }
+
+    /// The entry by which `who` leaves `space`, by the log of `ring`.
+    #[cfg(feature = "mls")]
+    fn leave(ring: &StoreKeyring, space: SpaceId, who: &AccountKeys) -> Vec<u8> {
+        let entry = ring.log(space).unwrap().sign(who, teisync_crypto::membership::Action::Leave).unwrap();
+        teisync_crypto::delivery::KeyPayload::Member(entry).to_bytes().unwrap()
+    }
+
+    /// Bob's device with three spaces: a member of an MLS group, in a space with Alice, and alone with her in one of his
+    /// own. Carol left each, so each owes an epoch. Returns his keys, what the server holds, the spaces and Carol.
+    #[cfg(feature = "mls")]
+    async fn owing_epochs() -> (Arc<Keys>, Arc<Mutex<KeyLogs>>, [SpaceId; 3], AccountKeys) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut log = Vec::new();
+        let (keys, _, alice, mut store, group, n, tree) = welcomed_by(url, false, &mut log).await;
+        keys.ring.mls_tree(&mut keys.store.lock().unwrap(), group, n, Some(&tree)).unwrap();
+        let logs = Arc::new(Mutex::new(KeyLogs::default()));
+        let carol = AccountKeys::generate().unwrap();
+        let card = teisync_crypto::delivery::AccountCard::new(&carol).unwrap();
+        let spaces = [group, SpaceId::new_v7(2), SpaceId::new_v7(3)];
+        for space in spaces {
+            // Alice is the admin of the first two, and Bob of the last.
+            let mut both = |events: Vec<Vec<u8>>| {
+                take(&alice, &mut store, space, &events);
+                take(&keys.ring, &mut keys.store.lock().unwrap(), space, &events);
+                events
+            };
+            let (admin, other) = if space == spaces[2] { (&*keys.ring, &alice) } else { (&alice, &*keys.ring) };
+            if space != group {
+                log = both(admin.create_events(space, 1).unwrap());
+                log.extend(both(admin.add_events(space, &other.card().unwrap(), 2).unwrap()));
+            }
+            log.extend(both(admin.add_events(space, &card, 2).unwrap()));
+            log.extend(both(vec![leave(admin, space, &carol)]));
+            logs.lock().unwrap().logs.insert(space, std::mem::take(&mut log));
+            let grant = |space| teisync_foundation::SpaceGrant {
+                space,
+                kind: "notes".into(),
+                mode: teisync_foundation::SpaceMode::Private,
+                status: teisync_foundation::SpaceStatus::Active,
+                role: 2,
+                parent: None,
+            };
+            let grants: Vec<_> = spaces.into_iter().map(grant).collect();
+            let account = teisync_foundation::AccountId::from_bytes([1; 16]);
+            keys.store.lock().unwrap().set_grants(account, &grants).unwrap();
+        }
+        assert_eq!(keys.ring.pending_rotations(), spaces);
+        key_server(listener, logs.clone());
+        (keys, logs, spaces, carol)
+    }
+
+    /// Reads what the server has of `space`'s key log and this device hasn't.
+    #[cfg(feature = "mls")]
+    fn read_up(keys: &Keys, logs: &Mutex<KeyLogs>, space: SpaceId) {
+        let log = logs.lock().unwrap().logs[&space].clone();
+        let mut store = keys.store.lock().unwrap();
+        let at = keys.ring.key_cursor(space).map_or(0, |s| s.0);
+        take(&keys.ring, &mut store, space, &log[usize::try_from(at).unwrap()..]);
+        keys.ring.caught_up(&mut store, space).unwrap();
+    }
+
+    /// Private spaces whose logs aren't in step with a restored server's don't hold up the key work of the others, nor
+    /// fail its passes: a list dropped them (an MLS space, and one without a group), the MLS space is being read again,
+    /// the server doesn't know the account in one (`not_found`: it is asked for again), or it refused their logs. They
+    /// get their epoch, and this account's new box key after a revoke, once they are back in step. The app is told that
+    /// a revoke waits for a space the account is in, as far as the last list says.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn spaces_out_of_step_dont_hold_up_the_others() {
+        for (how, rekey) in ["dropped", "read", "not found", "refused"].iter().flat_map(|h| [(*h, false), (*h, true)]) {
+            let what = format!("{how}, rekey: {rekey}");
+            let (keys, logs, spaces, _) = owing_epochs().await;
+            let [group, plain, own] = spaces;
+            let waiting = match how {
+                "read" => vec![group],
+                "not found" => vec![plain],
+                _ => vec![group, plain],
+            };
+            let epochs = || spaces.map(|s| keys.ring.log(s).unwrap().epoch());
+            let before = epochs();
+            {
+                let mut store = keys.store.lock().unwrap();
+                keys.ring.restore(&mut store).unwrap();
+                if how == "dropped" {
+                    let left: Vec<_> =
+                        store.grants().unwrap().into_iter().filter(|g| !waiting.contains(&g.space)).collect();
+                    store.set_grants(teisync_foundation::AccountId::from_bytes([1; 16]), &left).unwrap();
+                }
+                for space in &waiting {
+                    match how {
+                        "dropped" => keys.ring.resync_dropped(&mut store, *space).unwrap(),
+                        "refused" => keys.ring.key_refused(&mut store, *space).unwrap(),
+                        _ => {}
+                    }
+                }
+            }
+            for space in spaces.into_iter().filter(|s| !waiting.contains(s)) {
+                read_up(&keys, &logs, space);
+            }
+            logs.lock().unwrap().refused = waiting.clone();
+            if rekey {
+                let r = keys.revoke(DeviceId::new_random()).await;
+                let waits = matches!(r, Err(Error::Server { status: 409, .. }));
+                assert!(if how == "dropped" { r.is_ok() } else { waits }, "{what}: {r:?}");
+            }
+            keys.announce().await.unwrap();
+            keys.announce().await.unwrap();
+            assert_eq!(logs.lock().unwrap().tried, 0, "{what}: nothing goes where it can't be taken");
+            let now = epochs();
+            assert_eq!(keys.ring.current(own).unwrap().epoch, now[2], "{what}");
+            let moved = [0, 1, 2].map(|i| now[i] > before[i]);
+            assert_eq!(moved, spaces.map(|s| !waiting.contains(&s)), "{what}: {now:?}, before: {before:?}");
+            assert!(waiting.iter().all(|s| keys.ring.current(*s).is_none()), "{what}: nothing is sealed there");
+            assert!(keys.ring.stale_spaces().is_empty() && keys.ring.pending_rotations().is_empty(), "{what}");
+
+            // Back in step.
+            logs.lock().unwrap().refused.clear();
+            for space in &waiting {
+                read_up(&keys, &logs, *space);
+            }
+            keys.announce().await.unwrap();
+            let now = epochs();
+            for (i, space) in spaces.into_iter().enumerate() {
+                assert!(now[i] > before[i], "{what}: {now:?}, before: {before:?}");
+                assert_eq!(keys.ring.current(space).unwrap().epoch, now[i], "{what}: it seals again");
+            }
+            assert!(keys.ring.stale_spaces().is_empty() && keys.ring.pending_rotations().is_empty(), "{what}");
+        }
+    }
+
+    /// The app repeats a revoke that waits for a space: the device is removed already, and the account's box key has
+    /// moved on without it. No other box key is made, and no other epoch in the spaces that took it. Another device's
+    /// revoke makes one.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_revoke_repeated_makes_no_other_box_key() {
+        let (keys, logs, [group, plain, own], _) = owing_epochs().await;
+        keys.ring.restore(&mut keys.store.lock().unwrap()).unwrap();
+        for space in [plain, own] {
+            read_up(&keys, &logs, space);
+        }
+        let at = || (keys.ring.box_generation(), [group, plain, own].map(|s| keys.ring.log(s).unwrap().epoch()));
+        let lost = DeviceId::new_random();
+        let waits = |r| matches!(r, Err(Error::Server { status: 409, .. }));
+        assert!(waits(keys.revoke(lost).await));
+        let once = at();
+        assert_eq!(once.0, 1);
+        for _ in 0..3 {
+            assert!(waits(keys.revoke(lost).await), "the group's space still waits");
+            assert_eq!(at(), once);
+        }
+        read_up(&keys, &logs, group);
+        keys.revoke(lost).await.unwrap();
+        let (boxes, epochs) = at();
+        assert_eq!((boxes, epochs[1], epochs[2]), (1, once.1[1], once.1[2]));
+        assert!(epochs[0] > once.1[0], "and a repeat finishes what waited");
+
+        keys.revoke(DeviceId::new_random()).await.unwrap();
+        let (boxes, then) = at();
+        assert_eq!(boxes, 2);
+        assert!(then.iter().zip(epochs).all(|(a, b)| *a > b), "{then:?}, before: {epochs:?}");
+    }
+
+    /// The app repeats a revoke, and the account's box on the server isn't the one this device made without the revoked
+    /// one: it never got there and another device put its own (with a grant for the revoked device or without), or
+    /// another device, by an older list, granted it to the revoked one. The repeat makes a box key that one doesn't get.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_revoke_repeated_looks_at_the_servers_box() {
+        for how in ["another key", "another key, no grant", "granted again"] {
+            let (keys, logs, _, _) = owing_epochs().await;
+            let root = Arc::new(AccountKeys::from_root(keys.ring.account().root().clone()));
+            let (lost, _) = offline_keys_of(root.clone());
+            let (laptop, _) = offline_keys_of(root);
+            let on = |k: &Keys| {
+                let me = k.ring.cert(1).verify().unwrap().1;
+                (k.ring.device_id(), Recipient { boxk: me.boxk, pq: me.pq })
+            };
+            let all = [on(&lost), on(&laptop), on(&keys)];
+            let gone = lost.ring.device_id();
+            if how == "granted again" {
+                keys.revoke(gone).await.unwrap();
+                logs.lock().unwrap().account_box = keys.ring.account_box(&all).unwrap();
+            } else {
+                logs.lock().unwrap().box_fails = true;
+                assert!(matches!(keys.revoke(gone).await, Err(Error::Server { status: 503, .. })));
+                let to = if how == "another key" { &all[..] } else { &all[1..] };
+                let ab = laptop.ring.rotate_box(&mut laptop.store.lock().unwrap(), to).unwrap();
+                let mut l = logs.lock().unwrap();
+                (l.box_fails, l.account_box) = (false, Some(ab));
+            }
+            let old = logs.lock().unwrap().account_box.clone().unwrap();
+            assert_eq!(old.hybrid_for(gone).is_some(), how != "another key, no grant", "{how}");
+
+            keys.revoke(gone).await.unwrap();
+            let new = logs.lock().unwrap().account_box.clone().unwrap();
+            assert_eq!(new.hybrid_for(gone), None, "{how}");
+            assert_ne!(new.boxk(), old.boxk(), "{how}");
+            assert_eq!(new.boxk(), keys.ring.box_public(), "{how}");
+        }
+    }
+
+    /// The server's list still has the device that was just revoked as active: the new box key isn't for it.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_revoked_device_gets_no_box_key_whatever_the_list_says() {
+        let (keys, logs, _, _) = owing_epochs().await;
+        let root = Arc::new(AccountKeys::from_root(keys.ring.account().root().clone()));
+        let (lost, _) = offline_keys_of(root.clone());
+        let (laptop, _) = offline_keys_of(root);
+        let listed = |k: &Keys| {
+            let cert = hex(&k.ring.cert(1).to_bytes().unwrap());
+            json!({ "device": k.ring.device_id().to_string(), "cert": cert })
+        };
+        logs.lock().unwrap().devices = vec![listed(&lost), listed(&laptop)];
+        keys.revoke(lost.ring.device_id()).await.unwrap();
+        let ab = logs.lock().unwrap().account_box.clone().unwrap();
+        assert!(ab.hybrid_for(laptop.ring.device_id()).is_some(), "the list counts for the others");
+        assert_eq!(ab.hybrid_for(lost.ring.device_id()), None);
+    }
+
+    /// The server refuses what this device posts to one space, which is in step: the others get their epochs all the
+    /// same, and the pass says what failed, so it is tried again.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn an_error_in_one_space_doesnt_hold_up_the_others() {
+        let (keys, logs, spaces, carol) = owing_epochs().await;
+        logs.lock().unwrap().refused = vec![spaces[0]];
+        keys.ring.rotate_box(&mut keys.store.lock().unwrap(), &[]).unwrap();
+        // The last one has the new box key already, and Carol came and left again: it owes an epoch, and no rekey.
+        keys.post(spaces[2], keys.ring.rekey_events(spaces[2]).unwrap().unwrap()).await.unwrap();
+        let card = teisync_crypto::delivery::AccountCard::new(&carol).unwrap();
+        keys.post(spaces[2], keys.ring.add_events(spaces[2], &card, 2).unwrap()).await.unwrap();
+        let left = leave(&keys.ring, spaces[2], &carol);
+        logs.lock().unwrap().logs.get_mut(&spaces[2]).unwrap().push(left);
+        read_up(&keys, &logs, spaces[2]);
+        assert_eq!(keys.ring.stale_spaces(), spaces[..2]);
+        let before = spaces.map(|s| keys.ring.log(s).unwrap().epoch());
+        let r = keys.announce().await;
+        assert!(matches!(r, Err(Error::Server { status: 403, .. })), "{r:?}");
+        let now = spaces.map(|s| keys.ring.log(s).unwrap().epoch());
+        assert_eq!(now[0], before[0]);
+        assert!(now[1] > before[1] && now[2] > before[2], "{now:?}, before: {before:?}");
+        logs.lock().unwrap().refused.clear();
+        keys.announce().await.unwrap();
+        assert!(keys.ring.log(spaces[0]).unwrap().epoch() > before[0]);
     }
 
     /// An MLS commit's answer was lost: while the server doesn't answer nothing else is posted; once it does, the next
@@ -1907,6 +2317,71 @@ mod tests {
         let n = keys.ring.log(space).unwrap().epoch();
         assert!(keys.ring.current(space).is_some_and(|k| k.epoch == n), "it holds the key of the commit taken");
         assert_eq!(keys.ring.mls_uploads(), vec![(space, n)]);
+    }
+
+    /// Alice's phone removed Bob, a restore lost that, and her laptop added Dave with Bob still in. The phone posts the
+    /// removal again and then takes the server's log: it reads that log from the start, and isn't past it already
+    /// because of the events it posted after the removal.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_device_that_takes_the_servers_log_by_its_own_post_reads_it_from_the_start() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let account = Arc::new(AccountKeys::generate().unwrap());
+        let (phone, _) = offline_keys_of(account.clone());
+        let mut phone = Arc::into_inner(phone).unwrap();
+        phone.url = format!("http://{}", listener.local_addr().unwrap());
+        registered(&phone).await;
+        let (laptop, _) = offline_keys_of(account);
+        let bob = AccountKeys::generate().unwrap();
+        let space = SpaceId::new_v7(1);
+        let read = |keys: &Keys, log: &[Vec<u8>]| {
+            let at = keys.ring.key_cursor(space).map_or(0, |s| s.0);
+            take(&keys.ring, &mut keys.store.lock().unwrap(), space, &log[usize::try_from(at).unwrap()..]);
+            keys.ring.caught_up(&mut keys.store.lock().unwrap(), space).unwrap();
+        };
+        let mut log = phone.ring.create_events(space, 1).unwrap();
+        read(&phone, &log);
+        let card = teisync_crypto::delivery::AccountCard::new(&bob).unwrap();
+        log.extend(phone.ring.add_events(space, &card, 2).unwrap());
+        read(&phone, &log);
+        read(&laptop, &log);
+        let lost = phone.ring.remove_events(space, bob.identity_public()).unwrap();
+        read(&phone, &[&log[..], &lost].concat());
+        let dave = teisync_crypto::delivery::AccountCard::new(&AccountKeys::generate().unwrap()).unwrap();
+        log.extend(laptop.ring.add_events(space, &dave, 2).unwrap());
+
+        let grant = teisync_foundation::SpaceGrant {
+            space,
+            kind: "notes".into(),
+            mode: teisync_foundation::SpaceMode::Private,
+            status: teisync_foundation::SpaceStatus::Active,
+            role: 1,
+            parent: None,
+        };
+        {
+            let mut store = phone.store.lock().unwrap();
+            store.set_grants(teisync_foundation::AccountId::from_bytes([1; 16]), &[grant]).unwrap();
+            phone.ring.restore(&mut store).unwrap();
+        }
+        read(&phone, &log);
+        assert_eq!(phone.ring.removal_requests(), [(space, bob.identity_public())]);
+        let removal = phone.ring.remove_events(space, bob.identity_public()).unwrap();
+        assert!(removal.len() > 2, "a removal, a rotation and its keys");
+        log.extend(removal.clone());
+        let body = json!({ "seqs": (log.len() - removal.len() + 1..=log.len()).collect::<Vec<_>>() }).to_string();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            request_body(&mut s).await;
+            let head = format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len());
+            s.write_all(&[head.as_bytes(), body.as_bytes()].concat()).await.unwrap();
+        });
+        phone.post(space, removal).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(phone.ring.key_cursor(space), Some(Seq(0)));
+        read(&phone, &log);
+        let newest = phone.ring.log(space).unwrap().epoch();
+        assert_eq!(phone.ring.current(space).map(|k| k.epoch), Some(newest), "it seals again");
     }
 
     /// Which answers to a posted MLS commit mean that the server doesn't have it: after a 408 or a 5xx it may, so the
@@ -2284,6 +2759,16 @@ mod tests {
     /// again.
     #[cfg(feature = "mls")]
     async fn welcomed(url: String, lost: bool) -> (Arc<Keys>, Arc<Notify>, StoreKeyring, Store, SpaceId, u32, Vec<u8>) {
+        welcomed_by(url, lost, &mut Vec::new()).await
+    }
+
+    /// [`welcomed`], with the space's key log in `log`.
+    #[cfg(feature = "mls")]
+    async fn welcomed_by(
+        url: String,
+        lost: bool,
+        log: &mut Vec<Vec<u8>>,
+    ) -> (Arc<Keys>, Arc<Notify>, StoreKeyring, Store, SpaceId, u32, Vec<u8>) {
         let policy =
             || teisync_client::group_keys::GroupKeysPolicy::default().with_auto_mls(true).with_mls_threshold(1);
         let (keys, changed) = offline_keys();
@@ -2299,6 +2784,7 @@ mod tests {
         let mut both = |events: Vec<Vec<u8>>| {
             take(&alice, &mut store, space, &events);
             take(&keys.ring, &mut keys.store.lock().unwrap(), space, &events);
+            log.extend(events);
         };
         both(alice.create_events(space, 1).unwrap());
         both(alice.add_events(space, &keys.ring.card().unwrap(), 2).unwrap());

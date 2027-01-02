@@ -254,6 +254,14 @@ impl Kept {
         usize::try_from(self.entry.index()).ok().and_then(|i| log.entries().get(i))
     }
 
+    /// Whether it was posted on a restored server's `branch`, which leaves this device's log at `fork`: the branch
+    /// has the entry it was posted with, or takes it next.
+    fn on_branch(&self, fork: u64, branch: &Log) -> bool {
+        self.entry.index() >= fork
+            && (self.in_log(branch)
+                || (self.entry.index() == branch.len() as u64 && branch.clone().apply(self.entry.clone()).is_ok()))
+    }
+
     /// The writes that delete its rows.
     fn gone(&self) -> impl Iterator<Item = MlsWrite> + '_ {
         let pages = self.pages.iter().map(|i| (MADE_PAGE, made_page_id(&self.hash, *i), None));
@@ -912,6 +920,57 @@ impl StoreKeyring {
         })
     }
 
+    /// This device takes a restored server's branch of `space`'s log, which `lineage`, the epochs its own log started
+    /// after the fork, isn't on: forgets what those brought, so that the branch's epochs of the same numbers count. A
+    /// group that took one of their commits can't follow the branch: it is out of step, and the device joins again.
+    pub(crate) fn mls_leave_lineage(
+        &self,
+        store: &mut Store,
+        space: SpaceId,
+        lineage: &BTreeSet<u32>,
+        fork: u64,
+        branch: &Log,
+    ) -> Result<(), StoreError> {
+        let Some(&first) = lineage.first() else { return Ok(()) };
+        self.mls_change(store, space, |store| {
+            let mut inner = self.mls.lock();
+            let Some(sp) = inner.spaces.get_mut(&space) else { return Ok(()) };
+            // The commits posted on its own log: the server never takes them now. One posted on the branch stays.
+            let posted: Vec<[u8; 32]> = sp.kept.iter().filter(|k| k.on_branch(fork, branch)).map(|k| k.hash).collect();
+            sp.drop_made(store, space, |_, hash| !posted.contains(hash))?;
+            let mut clear = Vec::new();
+            let mut rows: Vec<MlsWrite> = lineage.iter().map(|e| (LINK, epoch_id(*e), None)).collect();
+            sp.links.retain(|e, _| !lineage.contains(e));
+            // Its trees too, those kept from the account's other devices as well.
+            for e in lineage {
+                sp.drop_tree(*e, &mut rows);
+            }
+            if sp.info.as_ref().is_some_and(|(e, _)| lineage.contains(e)) {
+                sp.info = None;
+                clear.push(INFO);
+            }
+            if sp.welcome.as_ref().is_some_and(|(e, _, _)| lineage.contains(e)) {
+                sp.welcome = None;
+                sp.queue.clear();
+                sp.meta.stale = true;
+                clear.extend([WELCOME, QUEUE]);
+            }
+            sp.queue.retain(|(ev, _)| !lineage.contains(&ev.epoch()));
+            rows.extend(lineage.iter().map(|e| (QUEUE, epoch_id(*e), None)));
+            let meta = &mut sp.meta;
+            meta.committed.retain(|e| !lineage.contains(e));
+            meta.commits.retain(|e, _| !lineage.contains(e));
+            meta.phase1 = meta.phase1.filter(|(e, _)| !lineage.contains(e));
+            meta.tried = None;
+            if lineage.contains(&meta.group_epoch) {
+                meta.stale = true;
+                meta.group_epoch = first.saturating_sub(1);
+            }
+            rows.push((META, Vec::new(), Some(meta.to_row()?)));
+            store.mls_write(space, &clear, &rows)
+        })
+    }
+
     fn save_meta(store: &mut Store, space: SpaceId, meta: &Meta) -> Result<(), StoreError> {
         store.mls_write(space, &[], &[(META, Vec::new(), Some(meta.to_row()?))])
     }
@@ -1455,7 +1514,8 @@ impl StoreKeyring {
             }
         }
         self.save_group(store, space, sp, moved)?;
-        Ok(None)
+        // As for any epoch key that came: what waited for it can go, and children's keys open.
+        Ok(self.sealed_epoch(&key).map(|s| Applied::Epoch(s, key)))
     }
 
     /// The ratchet trees this device waits for, by space and epoch: a welcome's, or, for a device out of step (or a
@@ -1908,8 +1968,13 @@ impl StoreKeyring {
     }
 
     /// The MLS events that start space epoch `epoch` (whose `Rotate` is in `log` already) with a commit from this
-    /// device, and the epoch's key: `None` when this device can't (it isn't in the group, or its group is behind).
+    /// device, and the epoch's key: `None` when this device can't (it isn't in the group, or its group is behind), or
+    /// its log isn't in step yet with a restored server's: the group may be on an epoch the server lost, and nobody
+    /// could follow a commit made there. An admin's epoch is a phase-1 rotation then.
     pub(crate) fn mls_epoch_events(&self, space: SpaceId, log: &Log) -> Result<Option<EpochCommit>, KeysError> {
+        if self.resyncs(space) {
+            return Ok(None);
+        }
         let epoch = log.epoch();
         let certified = self.commit_fn(space, log);
         let prev_key = self.held_keys(space, epoch).into_iter().next_back();
@@ -2310,9 +2375,11 @@ mod tests {
 
         /// Feeds a device the log, then takes the trees it owes the server.
         fn catch_up(&mut self, d: &mut Dev) {
-            let at = d.ring.key_cursor(self.space).map_or(0, |s| s.0) as usize;
-            for (i, e) in self.log.iter().enumerate().skip(at) {
-                d.ring.receive(&mut d.store, self.space, Seq(i as u64 + 1), e).unwrap();
+            // From its cursor each time: one that takes a restored server's log reads it again from the start.
+            let at = |d: &Dev| d.ring.key_cursor(self.space).map_or(0, |s| s.0);
+            while let Some(e) = self.log.get(at(d) as usize) {
+                let seq = Seq(at(d) + 1);
+                d.ring.receive(&mut d.store, self.space, seq, e).unwrap();
             }
             for (space, epoch) in d.ring.mls_uploads() {
                 let tree = d.ring.mls_tree_bytes(&d.store, space, epoch).unwrap().unwrap();
@@ -3039,7 +3106,10 @@ mod tests {
                 if restarts {
                     restart(d, account);
                 }
+                let entry =
+                    w.log.iter().rfind(|e| matches!(KeyPayload::from_bytes(e), Ok(KeyPayload::Member(_)))).cloned();
                 let again = build(d);
+                assert!(!again.contains(&entry.unwrap()), "built again, its `Rotate` is another entry");
                 let next = d.ring.log(space).unwrap().epoch() + 1;
                 assert_eq!(d.ring.mls_unsettled(&mut d.store, space, &again).unwrap(), Some(next));
                 assert!(d.ring.mls_keep(&mut d.store, space, &again).unwrap());
@@ -4434,7 +4504,12 @@ mod tests {
             };
             assert!(!asks(&a1) && !a1.ring.mls_uploads().contains(&(space, n)), "{what}: not before it has read it");
             assert_eq!(a1.ring.mls_tree_bytes(&a1.store, space, n).unwrap(), None, "{what}");
-            read_only(&w, &mut a1);
+            // It finds the fork, takes the server's log and reads that from the start: the lost commit's tree goes then.
+            for _ in 0..2 {
+                read_only(&w, &mut a1);
+                assert!(!asks(&a1) && !a1.ring.mls_uploads().contains(&(space, n)), "{what}");
+                a1.ring.caught_up(&mut a1.store, space).unwrap();
+            }
             assert!(!asks(&a1) && !a1.ring.mls_uploads().contains(&(space, n)), "{what}");
             assert!(!trees(&a1, space, owed).contains(&n), "{what}");
 
@@ -4553,6 +4628,400 @@ mod tests {
             let e = a1.ring.log(space).unwrap().epoch();
             assert!(key(&b1, space, e).is_some(), "left: {left}");
             assert_eq!(key(&b1, space, e), key(&a1, space, e));
+        }
+    }
+
+    fn listed(space: SpaceId) -> teisync_foundation::SpaceGrant {
+        teisync_foundation::SpaceGrant {
+            space,
+            kind: "notes".into(),
+            mode: teisync_foundation::SpaceMode::Private,
+            status: teisync_foundation::SpaceStatus::Active,
+            role: 1,
+            parent: None,
+        }
+    }
+
+    /// The space's list has it, and the server says it was restored: `d` reads its log again.
+    fn restored(w: &mut World, d: &mut Dev) {
+        let g = listed(w.space);
+        d.store.set_grants(teisync_foundation::AccountId::from_bytes([1; 16]), &[g]).unwrap();
+        d.ring.restore(&mut d.store).unwrap();
+        for _ in 0..3 {
+            w.catch_up(d);
+            d.ring.caught_up(&mut d.store, w.space).unwrap();
+        }
+    }
+
+    /// Alice's phone started `epochs` MLS epochs, a restore lost them, and her laptop started the first again. The phone's
+    /// group took commits the server doesn't have: it takes the server's log and joins the group again at once, from
+    /// the laptop's group info. Not for lost phase-1 epochs, which leave the group as it was. The laptop's key of the
+    /// epoch started twice doesn't reach the phone: it wasn't in the group then, and its own commit can't link back to
+    /// a key it doesn't hold.
+    #[test]
+    fn a_device_joins_again_when_a_restore_lost_the_epochs_its_group_took() {
+        for (epochs, phase1, restarts) in [(1, false, false), (3, false, true), (1, true, false)] {
+            let [alice, bob] = [(); 2].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+            let (mut w, [mut phone, mut laptop, mut b1, _]) = switched(&alice, &bob);
+            let space = w.space;
+            let n = phone.ring.log(space).unwrap().epoch();
+            let (backup, trees) = (w.log.len(), w.trees.clone());
+            for _ in 0..epochs {
+                let lost = rotate(&phone, space, phase1);
+                w.post(&mut [&mut phone], lost);
+            }
+            w.log.truncate(backup);
+            w.trees = trees;
+            let again = rotate(&laptop, space, false);
+            w.post(&mut [&mut laptop, &mut b1], again);
+
+            restored(&mut w, &mut phone);
+            if restarts {
+                restart(&mut phone, &alice);
+            }
+            let joins = w.fetch(&mut [&mut phone]);
+            assert_eq!(joins.is_empty(), phase1);
+            w.log.extend(joins.clone());
+            let mut changed = Vec::new();
+            for e in &joins {
+                let seq = Seq(phone.ring.key_cursor(space).unwrap().0 + 1);
+                changed.push(phone.ring.receive(&mut phone.store, space, seq, e).unwrap());
+            }
+            assert!(phase1 || changed[1], "its own commit brings a key: what waits to be sealed goes now");
+            w.post(&mut [&mut phone, &mut laptop, &mut b1], vec![]);
+            let newest = laptop.ring.log(space).unwrap().epoch();
+            assert_eq!(newest, if phase1 { n + 1 } else { n + 2 });
+            for d in [&phone, &b1] {
+                assert_eq!(key(d, space, newest), key(&laptop, space, newest));
+                assert_eq!(d.ring.current(space).unwrap().epoch, newest, "it seals again");
+            }
+            assert_eq!(phone.ring.mls_uploads(), vec![], "it owes no tree of a lost epoch");
+            assert_eq!(key(&phone, space, n + 1).is_some(), phase1);
+            // And the group goes on, whoever commits.
+            let next = rotate(&phone, space, false);
+            w.log.extend(next);
+            for d in [&mut phone, &mut laptop, &mut b1] {
+                w.catch_up(d);
+                assert_eq!(d.ring.current(space).unwrap().epoch, newest + 1);
+            }
+            assert_eq!(key(&phone, space, newest + 1), key(&laptop, space, newest + 1));
+            assert_eq!(key(&b1, space, newest + 1), key(&laptop, space, newest + 1));
+        }
+    }
+
+    fn commits(events: &[Vec<u8>]) -> bool {
+        events.iter().any(|e| matches!(KeyPayload::from_bytes(e), Ok(KeyPayload::Mls(_))))
+    }
+
+    /// The devices sync, join and commit what is due, a few times over; then all seal under one epoch's key.
+    fn settle(w: &mut World, devs: &mut [&mut Dev], what: &str) {
+        for _ in 0..4 {
+            for d in devs.iter_mut() {
+                w.catch_up(d);
+                d.ring.caught_up(&mut d.store, w.space).unwrap();
+                w.catch_up(d);
+            }
+            for i in 0..devs.len() {
+                let joins = w.fetch(&mut [&mut *devs[i]]);
+                w.post(devs, joins);
+                if let Some(due) = devs[i].ring.mls_commit_events(w.space, 0).unwrap() {
+                    w.post(devs, due);
+                }
+            }
+        }
+        let newest = devs[0].ring.log(w.space).unwrap().epoch();
+        for (i, d) in devs.iter().enumerate() {
+            let held = d.ring.current(w.space).map(|k| k.epoch);
+            assert_eq!(held, Some(newest), "device {i} seals under the newest epoch, {what}");
+            assert_eq!(key(d, w.space, newest), key(devs[0], w.space, newest), "{what}");
+        }
+    }
+
+    /// Alice's phone and laptop, Bob's device and Carol's in an MLS group; `disk` keeps the phone's store. The phone
+    /// removed Bob, a restore lost that, and the laptop started an epoch with Bob still in.
+    fn a_lost_removal(disk: &Disk) -> (World, [Dev; 4], SignPublic, Arc<AccountKeys>) {
+        let [alice, bob, carol] = [(); 3].map(|()| Arc::new(AccountKeys::generate().unwrap()));
+        let (mut phone, mut laptop, mut b1, mut c1) = (disk.open(&alice), dev(&alice), dev(&bob), dev(&carol));
+        let space = SpaceId::new_v7(9);
+        let mut w = World { space, trees: BTreeMap::new(), log: phone.ring.create_events(space, 1).unwrap() };
+        w.catch_up(&mut phone);
+        for who in [&b1, &c1] {
+            let add = phone.ring.add_events(space, &who.ring.card().unwrap(), 2).unwrap();
+            w.post(&mut [&mut phone], add);
+        }
+        for d in [&mut laptop, &mut b1, &mut c1] {
+            w.log.push(d.ring.device_event(1).unwrap());
+        }
+        let mut all = [&mut phone, &mut laptop, &mut b1, &mut c1];
+        w.post(&mut all, vec![]);
+        post_packages(&mut w, &mut all[1..]);
+        w.catch_up(all[0]);
+        let switch = all[0].ring.switch_events(space).unwrap().unwrap();
+        w.post(&mut all, switch);
+        settle(&mut w, &mut all, "before");
+
+        let (backup, trees) = (w.log.len(), w.trees.clone());
+        let removal = phone.ring.remove_events(space, bob.identity_public()).unwrap();
+        assert!(commits(&removal));
+        w.post(&mut [&mut phone], removal);
+        w.log.truncate(backup);
+        w.trees = trees;
+        let again = rotate(&laptop, space, false);
+        w.post(&mut [&mut laptop, &mut b1, &mut c1], again);
+        (w, [phone, laptop, b1, c1], bob.identity_public(), alice)
+    }
+
+    /// The phone removes Bob again on the restored server's log. Its group is on an epoch that log lost, so the
+    /// removal carries no commit, which nobody could follow: it is a phase-1 rotation, and the group goes on.
+    #[test]
+    fn a_removal_made_again_after_a_restore_keeps_the_group_together() {
+        let disk = Disk::new();
+        let (mut w, [mut phone, mut laptop, b1, mut c1], bob, _) = a_lost_removal(&disk);
+        let space = w.space;
+        restored(&mut w, &mut phone);
+        assert_eq!(phone.ring.removal_requests(), vec![(space, bob)]);
+        let removal = phone.ring.remove_events(space, bob).unwrap();
+        assert!(!commits(&removal));
+        w.post(&mut [&mut laptop, &mut c1], removal);
+        settle(&mut w, &mut [&mut phone, &mut laptop, &mut c1], "after the removal");
+        let next = rotate(&phone, space, false);
+        assert!(commits(&next), "the phone commits again");
+        w.post(&mut [&mut phone, &mut laptop, &mut c1], next);
+        settle(&mut w, &mut [&mut phone, &mut laptop, &mut c1], "after its next commit");
+        let newest = laptop.ring.log(space).unwrap().epoch();
+        assert!(key(&b1, space, newest).is_none());
+    }
+
+    /// A commit the phone posted on the restored server's log before it took that log as its own stays kept: when it
+    /// comes back the phone moves to its group and uploads the tree, so the others can join.
+    #[test]
+    fn a_commit_posted_on_the_branch_stays_when_the_branch_is_taken() {
+        let disk = Disk::new();
+        let (mut w, [mut phone, mut laptop, _, mut c1], bob, _) = a_lost_removal(&disk);
+        let space = w.space;
+        // Built before it knew of the restore, for the epoch after the lost one.
+        let built: Vec<_> = rotate(&phone, space, false).split_off(1);
+        restored(&mut w, &mut phone);
+        let mut removal = phone.ring.remove_events(space, bob).unwrap();
+        removal.truncate(2);
+        removal.extend(built);
+        assert!(phone.ring.mls_keep(&mut phone.store, space, &removal).unwrap());
+        w.post(&mut [&mut phone], removal);
+        phone.ring.caught_up(&mut phone.store, space).unwrap();
+        w.catch_up(&mut phone);
+        let newest = phone.ring.log(space).unwrap().epoch();
+        assert!(w.trees.contains_key(&newest), "its tree is at the server");
+        settle(&mut w, &mut [&mut phone, &mut laptop, &mut c1], "once it is taken");
+    }
+
+    /// The phone's store fails while it takes the restored server's log: it takes it at the next handshake, also
+    /// after a restart.
+    #[test]
+    fn a_failed_write_while_taking_the_branch_is_made_up_for_at_the_next_handshake() {
+        for write in [
+            "INSERT ON _ts_key_mls",
+            "DELETE ON _ts_key_epoch",
+            "INSERT ON _ts_meta WHEN NEW.k = 'key:received-wraps'",
+            "INSERT ON _ts_meta WHEN NEW.k = 'key:restore-set-aside'",
+            "DELETE ON _ts_key_member",
+            "INSERT ON _ts_key_member",
+        ] {
+            for restarts in [false, true] {
+                let what = format!("{write}, restarts: {restarts}");
+                let disk = Disk::new();
+                let (mut w, [mut phone, mut laptop, _, mut c1], bob, alice) = a_lost_removal(&disk);
+                let space = w.space;
+                restored(&mut w, &mut phone);
+                let removal = phone.ring.remove_events(space, bob).unwrap();
+                w.post(&mut [&mut laptop, &mut c1], removal);
+                disk.fail(write);
+                let mut failed = 0;
+                while let Some(e) = w.log.get(phone.ring.key_cursor(space).unwrap().0 as usize) {
+                    let seq = Seq(phone.ring.key_cursor(space).unwrap().0 + 1);
+                    failed += u32::from(phone.ring.receive(&mut phone.store, space, seq, e).is_err());
+                }
+                disk.heal();
+                assert_eq!(failed, 1, "{what}");
+                if restarts {
+                    drop(phone);
+                    phone = disk.open(&alice);
+                }
+                assert!(phone.ring.current(space).is_none(), "{what}: it seals nothing yet");
+                Keyring::granted(&phone.ring, &mut phone.store, &[listed(space)]).unwrap();
+                w.catch_up(&mut phone);
+                phone.ring.caught_up(&mut phone.store, space).unwrap();
+                assert!(phone.ring.current(space).is_some(), "{what}: with nothing new from the others");
+                settle(&mut w, &mut [&mut phone, &mut laptop, &mut c1], &what);
+                let kept = phone.store.keyring_secret("restore-set-aside").unwrap();
+                assert!(kept.is_some_and(|k| !k.is_empty()), "the lost epoch's key stays kept, {what}");
+            }
+        }
+    }
+
+    /// How far a device is with a restored server's log is stored with the event that says so: when that write fails and
+    /// the app restarts, it reads the event again. At each event of a removal made again on the server's branch (and as
+    /// the device takes the branch, its cursor back at 0), and of one the members post back.
+    #[test]
+    fn a_failed_write_while_reading_a_restored_servers_log_loses_no_entry() {
+        for relayed in [false, true] {
+            let mut failures = 0;
+            for at in 0.. {
+                let disk = Disk::new();
+                let (mut w, [mut phone, mut laptop, _, mut c1], bob, alice) = a_lost_removal(&disk);
+                let space = w.space;
+                let have;
+                if relayed {
+                    // The laptop's epoch is the one a second restore loses; the phone has read it.
+                    restored(&mut w, &mut phone);
+                    let removal = phone.ring.remove_events(space, bob).unwrap();
+                    w.post(&mut [&mut phone, &mut laptop, &mut c1], removal.clone());
+                    phone.ring.caught_up(&mut phone.store, space).unwrap();
+                    w.catch_up(&mut phone);
+                    let back = w.log.len() - removal.len();
+                    w.log.truncate(back);
+                    restored(&mut w, &mut phone);
+                    have = back;
+                    let relay = phone.ring.relay_events(space).unwrap().unwrap();
+                    assert_eq!(relay.len(), 2, "the removal and its epoch");
+                    w.log.extend(relay);
+                } else {
+                    restored(&mut w, &mut phone);
+                    have = w.log.len();
+                    let removal = phone.ring.remove_events(space, bob).unwrap();
+                    w.post(&mut [&mut laptop, &mut c1], removal);
+                }
+                let cursor = if at == 0 { 0 } else { have + at };
+                if cursor > w.log.len() {
+                    break;
+                }
+                disk.fail(&format!(
+                    "INSERT ON _ts_meta WHEN NEW.k = 'key:restore-resync' \
+                     AND (SELECT max(cursor) FROM _ts_key_space) = {cursor}"
+                ));
+                // Up to the head, and the end of the pull's answer.
+                loop {
+                    let have = phone.ring.key_cursor(space).unwrap().0;
+                    let (next, seq) = (w.log.get(have as usize), Seq(have + 1));
+                    let failed = match next {
+                        Some(e) => phone.ring.receive(&mut phone.store, space, seq, e).is_err(),
+                        None => phone.ring.caught_up(&mut phone.store, space).is_err(),
+                    };
+                    if failed {
+                        failures += 1;
+                        disk.heal();
+                        drop(phone);
+                        phone = disk.open(&alice);
+                        Keyring::granted(&phone.ring, &mut phone.store, &[listed(space)]).unwrap();
+                    } else if next.is_none() {
+                        break;
+                    }
+                }
+                let what = format!("at {cursor}, relayed: {relayed}");
+                assert!(!phone.ring.resyncs(space), "{what}: in step");
+                if relayed {
+                    assert!(phone.ring.current(space).is_some(), "{what}: it seals again");
+                    assert!(phone.ring.wrap_spaces().contains(&space), "{what}: the keys go back too");
+                } else {
+                    settle(&mut w, &mut [&mut phone, &mut laptop, &mut c1], &what);
+                }
+            }
+            // Each of the two entries; and taking the branch, and the end of the answer that reads it again.
+            assert_eq!(failures, if relayed { 2 } else { 4 }, "relayed: {relayed}");
+        }
+    }
+
+    /// Bob's device read a restored server's log to its head, and the store fails as it notes that the space is in step:
+    /// the keys it was given still go back to the server, also when the app restarts in between.
+    #[test]
+    fn a_failed_write_at_the_end_of_a_restored_servers_log_forgets_no_key() {
+        for restarts in [false, true] {
+            for name in ["restore-resync", "restore-wraps"] {
+                let what = format!("{name}, restarts: {restarts}");
+                let bob = Arc::new(AccountKeys::generate().unwrap());
+                let (mut w, _, mut b1, disk) = with_store_on_disk(&bob);
+                let space = w.space;
+                w.fetch(&mut [&mut b1]);
+                let account = teisync_foundation::AccountId::from_bytes([1; 16]);
+                b1.store.set_grants(account, &[listed(space)]).unwrap();
+                b1.ring.restore(&mut b1.store).unwrap();
+                w.catch_up(&mut b1);
+                assert_eq!(b1.ring.wrap_spaces(), []);
+                disk.fail(&format!("INSERT ON _ts_meta WHEN NEW.k = 'key:{name}'"));
+                assert!(b1.ring.caught_up(&mut b1.store, space).is_err(), "{what}");
+                disk.heal();
+                if restarts {
+                    drop(b1);
+                    b1 = disk.open(&bob);
+                }
+                assert_eq!(b1.ring.resyncing(), [space], "{what}: not in step yet");
+                b1.ring.caught_up(&mut b1.store, space).unwrap();
+                for reopened in [false, true] {
+                    if reopened {
+                        drop(b1);
+                        b1 = disk.open(&bob);
+                    }
+                    assert!(!b1.ring.resyncs(space), "{what}");
+                    assert_eq!(b1.ring.wrap_spaces(), [space], "{what}: its keys go back");
+                    assert_eq!(b1.ring.recert_spaces(), [space], "{what}: and its certificate");
+                }
+            }
+        }
+    }
+
+    /// A phone whose log forks from a restored server's takes the server's in the middle of a pull's answer, and reads it
+    /// from the start on the same connection. As it does when the events come one by one.
+    #[test]
+    fn a_device_that_takes_the_servers_log_during_a_pull_reads_it_from_the_start() {
+        use crate::{Action as Do, Event, Incoming, Outgoing, SyncEngine};
+        for live in [false, true] {
+            let disk = Disk::new();
+            let (mut w, [mut phone, mut laptop, _, mut c1], bob, alice) = a_lost_removal(&disk);
+            let space = w.space;
+            restored(&mut w, &mut phone);
+            let have = phone.ring.key_cursor(space).unwrap();
+            let removal = phone.ring.remove_events(space, bob).unwrap();
+            w.post(&mut [&mut laptop, &mut c1], removal);
+            drop(phone);
+            let Dev { ring, mut store } = disk.open(&alice);
+            let ring = Arc::new(ring);
+            store.note_backend_epoch([0; 16]).unwrap();
+            let mut engine = SyncEngine::new(1).with_keyring(ring.clone());
+            let head = Seq(w.log.len() as u64);
+            let after = |from: Seq| {
+                w.log.iter().enumerate().skip(from.0 as usize).map(|(i, e)| {
+                    let seq = Seq(i as u64 + 1);
+                    Event::Received(Incoming::KeyEvent { space, seq, prev: Seq(i as u64), payload: e.clone() })
+                })
+            };
+            let welcome = Incoming::Welcome {
+                server_ms: 1,
+                account: teisync_foundation::AccountId::from_bytes([1; 16]),
+                spaces: vec![listed(space)],
+                feed: None,
+                backend_epoch: [0; 16],
+            };
+            let mut events =
+                std::collections::VecDeque::from([Event::Start, Event::Connected, Event::Received(welcome)]);
+            if live {
+                events.extend(after(have));
+            } else {
+                events.push_back(Event::Received(Incoming::KeyPoke { space, seq: head }));
+            }
+            let mut pulls = Vec::new();
+            while let Some(ev) = events.pop_front() {
+                for a in engine.handle(&mut store, 1, ev).unwrap() {
+                    if let Do::Send(Outgoing::PullKeys { after: from, .. }) = a {
+                        pulls.push(from);
+                        assert!(pulls.len() < 5, "{pulls:?}");
+                        events.extend(after(from));
+                        let end = Incoming::KeyEvent { space, seq: head, prev: head, payload: Vec::new() };
+                        events.push_back(Event::Received(end));
+                    }
+                }
+            }
+            assert_eq!(pulls, if live { vec![Seq::ZERO] } else { vec![have, Seq::ZERO] });
+            assert_eq!(ring.key_cursor(space), Some(head), "live: {live}");
+            assert!(ring.current(space).is_some(), "it seals again, live: {live}");
         }
     }
 }

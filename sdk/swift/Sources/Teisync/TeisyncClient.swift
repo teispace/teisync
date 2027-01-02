@@ -1563,7 +1563,9 @@ public final class TeisyncClient: @unchecked Sendable {
     }
 
     /// Revokes one of this account's devices (a lost phone) and moves the account's keys on: it can't read anything
-    /// written from now on, and history stays readable on the devices that remain. Not this device.
+    /// written from now on, and history stays readable on the devices that remain. Not this device. On `.conflict` the
+    /// device is removed already, and only a private space that can't take its new key yet is left: that follows by
+    /// itself, so the call needn't be repeated.
     public func revokeDevice(_ device: Data) async throws {
         var req = Teisync_Client_V1_RevokeDeviceRequest()
         req.device = device
