@@ -82,7 +82,8 @@ impl Store {
 
 /// Drops what this device holds of `space`, which the account lost access to, in the caller's transaction:
 ///
-/// - each change still pending goes to "Couldn't sync" (`forbidden`), and an empty change keeps its turn in the
+/// - each change still pending, or going again after a server restore that may have lost it (design §6.5), goes to
+///   "Couldn't sync" (`forbidden`), and an empty change keeps its turn in the
 ///   outbox, so the server's device sequence for the space has no gap if the account comes back (the server refuses
 ///   it for good meanwhile, which takes the turn). The change stays listed when the server takes the empty one: only
 ///   a server that has the change itself takes it off ([`synced_after_all`]);
@@ -104,9 +105,28 @@ pub(crate) fn drop_left(
         let mut st = tx.prepare_cached("SELECT change_id, body FROM _ts_outbox WHERE space = ?1 ORDER BY n")?;
         st.query_map([s], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
     };
+    // The old server took these, and the restored one may have lost them: nothing says which, and nobody asks it now.
+    let again: Vec<(Vec<u8>, Vec<u8>)> = {
+        let mut st =
+            tx.prepare_cached("SELECT change_id, body FROM _ts_repush WHERE space = ?1 ORDER BY device_seq")?;
+        st.query_map([s], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+    };
+    // The turns kept run on without a gap, as the server takes one gap after a restore: one below changes it took since,
+    // whose turns go with them below, isn't kept either. If it has such a change, the log read again says so.
+    let passed: Option<i64> = tx.row(
+        "SELECT max(device_seq) FROM _ts_acked a WHERE space = ?1 \
+         AND NOT EXISTS (SELECT 1 FROM _ts_repush r WHERE r.change_id = a.change_id)",
+        [s],
+        |r| r.get(0),
+    )?;
+    let passed = passed.and_then(|p| u64::try_from(p).ok()).unwrap_or(0);
     let mut refused = 0u32;
-    for (id, body) in pending {
+    for (id, body) in again.into_iter().chain(pending) {
         let cs: ChangeSet = dec(&body)?;
+        if cs.device_seq.0 < passed {
+            tx.exec("DELETE FROM _ts_outbox WHERE change_id = ?1", [&id])?;
+            tx.exec("DELETE FROM _ts_repush WHERE change_id = ?1", [&id])?;
+        }
         if is_discarded(&cs) {
             continue;
         }
@@ -116,6 +136,10 @@ pub(crate) fn drop_left(
         )?;
         tx.exec(
             "UPDATE _ts_outbox SET body = ?2, turn = CASE WHEN sent IS NULL THEN 1 ELSE 0 END WHERE change_id = ?1",
+            params![id, enc(&emptied(&cs))?],
+        )?;
+        tx.exec(
+            "UPDATE _ts_repush SET body = ?2, turn = 0, seq = NULL, gone = 0 WHERE change_id = ?1",
             params![id, enc(&emptied(&cs))?],
         )?;
         refused = refused.saturating_add(1);
@@ -144,7 +168,6 @@ pub(crate) fn drop_left(
         "_ts_owed",
         "_ts_stash",
         "_ts_acked",
-        "_ts_repush",
         "_ts_restored",
         "_ts_unknown",
         "_ts_unknown_state",
@@ -182,7 +205,11 @@ pub(crate) fn pending_in(tx: &Connection, space: SpaceId) -> Result<bool, StoreE
 /// keeps its turn: an earlier push of the copy may have got there with its answer lost.
 pub(crate) fn had_itself(conn: &Connection, change: ChangeId) -> Result<bool, StoreError> {
     let turn: Option<i64> = conn
-        .row("SELECT turn FROM _ts_outbox WHERE change_id = ?1", [change.as_bytes()], |r| r.get(0))
+        .row(
+            "SELECT turn FROM _ts_outbox WHERE change_id = ?1 UNION ALL SELECT turn FROM _ts_repush WHERE change_id = ?1",
+            [change.as_bytes()],
+            |r| r.get(0),
+        )
         .optional()?
         .flatten();
     Ok(turn.is_some_and(|t| t <= 1))

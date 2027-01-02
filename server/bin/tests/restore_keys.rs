@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use common::{TENANT, token};
 use teisync::keys::{AccountKeys, GroupKeysPolicy, ROLE_WRITER, Secret};
-use teisync::{Client, Config, ErrorKind, RecordId, Schema, SpaceId, SyncStatus, Value, WsTransport};
+use teisync::{Client, Config, ErrorKind, RecordId, Schema, SpaceId, Store, SyncStatus, Value, WsTransport};
 use teisync_foundation::TenantId;
 
 const SCHEMA: &str = r#"
@@ -168,6 +168,116 @@ async fn a_restored_private_space_gets_its_key_log_back() {
     .await;
     assert_eq!(body(&b, space, second), None, "bob still can't");
     drop((a, b, c, fresh));
+    drop(server);
+}
+
+/// Alice added Bob after the backup, so the restored server doesn't know him until a member's device posts that entry
+/// back. Bob's device is the first one back, and connects a few times meanwhile: it keeps the space, what he wrote in it
+/// that the server lost, and what he writes while he waits. All of it goes up once Alice's device was here. Carol was
+/// removed before the backup, which her device hears only now: it drops the space with the next list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_the_restore_lost_keeps_the_space_until_it_is_let_back_in() {
+    let sqlite = common::Options { sqlite: true, ..common::Options::default() };
+    let mut server = common::start_with(SCHEMA, &sqlite).await;
+    let dir = server.dir.clone();
+    let schema = Arc::new(Schema::from_toml(SCHEMA).unwrap());
+    let tenant: TenantId = TENANT.parse().unwrap();
+    let subs = [common::subject("alice"), common::subject("bob"), common::subject("carol")];
+    let account = |i: usize| teisync_auth::account_id(tenant, "https://auth.test", &subs[i]);
+    let roots: Vec<[u8; 32]> = (0..3).map(|_| *AccountKeys::generate().unwrap().root().expose()).collect();
+    let open = |i: usize, addr: &str| {
+        let c = Client::open(
+            Config::new(schema.clone())
+                .path(dir.join(format!("{i}.db")))
+                .token(token(&subs[i]))
+                .account(Arc::new(AccountKeys::from_root(Secret::from_bytes(roots[i]))))
+                .server(format!("http://{addr}")),
+            WsTransport::new(format!("ws://{addr}/v1/sync")),
+        )
+        .unwrap();
+        c.start();
+        c
+    };
+    let note = |c: &Client, space: SpaceId, text: &str| {
+        c.write(space, |w| w.create("note", [("body", text.into())])).unwrap().0
+    };
+    let synced = |c: &Client, space: SpaceId| c.read(|s| s.pending(space, 10)).unwrap().is_empty();
+    let dropped = |c: &Client| c.read(|s| Ok((s.left_spaces()?.len(), s.couldnt_sync()?.len()))).unwrap();
+    let (a, b, c) = (open(0, &server.addr), open(1, &server.addr), open(2, &server.addr));
+    for d in [&a, &b, &c] {
+        live(d).await;
+    }
+    let add = |a: &Client, space: SpaceId, i: usize| {
+        let (a, who) = (a.clone(), account(i));
+        async move {
+            for _ in 0..200 {
+                match a.add_account(space, who, ROLE_WRITER).await {
+                    Err(e) if e.kind() == ErrorKind::NotFound => tokio::time::sleep(Duration::from_millis(50)).await,
+                    r => return r.unwrap(),
+                }
+            }
+            panic!("no card for {who}");
+        }
+    };
+    let space = a.create_private_space("notes").await.unwrap();
+    eventually("alice holds the key", || a.has_key(space).unwrap()).await;
+    add(&a, space, 2).await;
+    let first = note(&a, space, "first");
+    eventually("carol reads it", || body(&c, space, first).is_some()).await;
+    // A handshake lists the space to her device, as to Bob's below.
+    drop(c);
+    let c = open(2, &server.addr);
+    live(&c).await;
+    assert_eq!(c.read(Store::grants).unwrap().len(), 1);
+    drop(c);
+    a.remove_account(space, account(2)).await.unwrap();
+    eventually("the removal is here", || a.members(space).unwrap().len() == 1).await;
+
+    let backup = dir.join("backup.db");
+    assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+    common::copy_db(&dir.join("data.db"), &backup);
+    server.restart(&sqlite).await;
+    drop((a, b));
+    let (a, b) = (open(0, &server.addr), open(1, &server.addr));
+    live(&a).await;
+    live(&b).await;
+    add(&a, space, 1).await;
+    eventually("bob reads the first note", || body(&b, space, first).is_some()).await;
+    let lost = note(&b, space, "lost by the restore");
+    eventually("the server took bob's note", || synced(&b, space)).await;
+    drop(b);
+    let b = open(1, &server.addr);
+    live(&b).await;
+    assert_eq!(b.read(Store::grants).unwrap().len(), 1);
+
+    assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+    common::restore_db(&dir, &backup);
+    server.restart(&sqlite).await;
+    drop((a, b));
+    let mut waiting = Vec::new();
+    for i in 0..3 {
+        let b = open(1, &server.addr);
+        live(&b).await;
+        waiting.push(note(&b, space, &format!("waiting {i}")));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(dropped(&b), (0, 0), "connection {i}");
+        assert!(body(&b, space, lost).is_some() && body(&b, space, first).is_some(), "connection {i}");
+    }
+    let c = open(2, &server.addr);
+    live(&c).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    drop(c);
+    let c = open(2, &server.addr);
+    eventually("carol's device drops the space", || dropped(&c).0 == 1).await;
+    assert_eq!(body(&c, space, first), None);
+
+    let (a, b) = (open(0, &server.addr), open(1, &server.addr));
+    live(&a).await;
+    live(&b).await;
+    waiting.push(lost);
+    eventually("alice reads all of bob's notes", || waiting.iter().all(|n| body(&a, space, *n).is_some())).await;
+    assert_eq!(dropped(&b), (0, 0));
+    drop((a, b, c));
     drop(server);
 }
 

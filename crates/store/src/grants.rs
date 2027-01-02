@@ -62,7 +62,8 @@ impl Store {
                 params![g.space.as_bytes().as_slice(), sql_seq(*head), sql_seq(*keys)],
             )?;
         }
-        let matches = list.digest.is_none_or(|d| d == teisync_foundation::spaces_digest(whole.iter().map(|g| g.space)));
+        let listed = whole.iter().map(|g| g.space).filter(|s| !list.kept.contains(s));
+        let matches = list.digest.is_none_or(|d| d == teisync_foundation::spaces_digest(listed));
         if matches {
             set_meta(&tx, "account_cursor", list.cursor)?;
         } else {
@@ -304,6 +305,9 @@ pub struct FeedList<'a> {
     pub left: &'a [SpaceId],
     /// With `partial`: the digest of the account's whole list ([`teisync_foundation::spaces_digest`]).
     pub digest: Option<[u8; 16]>,
+    /// Spaces this device keeps although the server's list left them out (one whose membership a server restore may
+    /// have lost, design §6.5): the digest doesn't count them.
+    pub kept: &'a [SpaceId],
     /// The cursor for the next handshake.
     pub cursor: &'a [u8],
 }

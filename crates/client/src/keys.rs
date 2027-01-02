@@ -2112,9 +2112,8 @@ impl StoreKeyring {
         branch_log(space, &local, fork, &r.branch, None)
     }
 
-    /// The server refused a pull of `space`'s key log for good: the account isn't a member there, maybe not yet (the
-    /// restore lost its membership, which a member's device may post back). The space keeps waiting, and a
-    /// handshake's list that leaves it out drops it.
+    /// The server refused a pull of `space`'s key log for good: the account isn't a member there, maybe not yet. The
+    /// space keeps waiting, and a handshake's list that leaves it out drops it.
     pub fn key_refused(&self, store: &mut Store, space: SpaceId) -> Result<(), StoreError> {
         let mut changed = false;
         self.write(|s| {

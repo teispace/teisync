@@ -235,7 +235,8 @@ pub trait Keyring: Send + Sync + std::fmt::Debug {
     fn caught_up(&self, _store: &mut Store, _space: SpaceId) -> Result<CaughtUp, StoreError> {
         Ok(CaughtUp::Nothing)
     }
-    /// The server refused a pull of `space`'s key log for good (the account isn't a member there).
+    /// The server refused a pull of `space`'s key log for good (the account isn't a member there). Not called when the
+    /// server doesn't know the account there after a restore (`not_found`): its addition may come back.
     fn key_refused(&self, _store: &mut Store, _space: SpaceId) -> Result<(), StoreError> {
         Ok(())
     }

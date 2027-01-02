@@ -59,8 +59,8 @@
 //! the newer one with a new epoch (`SyncStore::new_epoch`, or the epoch row deleted for `migrate` to find, by
 //! turns), so the writes it acknowledged since the backup are gone from it. Devices see the new epoch, push again the
 //! change sets they kept and read every space again, and post again the private space's key events they signed:
-//! the checks above hold all the same. A restore that would lose a revocation (the account box), or the second
-//! account's addition to the private space, is skipped.
+//! the checks above hold all the same, also when the restore lost the second account's addition to the private
+//! space. A restore that would lose a revocation (the account box) is skipped.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -550,8 +550,6 @@ struct Backup {
     path: PathBuf,
     revoked: Option<usize>,
     box_pending: bool,
-    /// Whether the second account was in the private space yet.
-    second_added: bool,
 }
 
 /// At most this many restores in a run.
@@ -1435,6 +1433,9 @@ impl Sim {
                     continue;
                 }
                 added = false;
+                if self.owes_second(space) {
+                    continue;
+                }
                 // The MLS space: once it switched, so the second account joins the group by a commit.
                 let ready = self.devs[0].ring.current(space).is_some()
                     && (Some(space) != self.mls
@@ -1451,6 +1452,25 @@ impl Sim {
             self.second_added = added;
         }
         Ok(())
+    }
+
+    /// Whether a device of the first account has the second in its log of the private `space`, when a restored server
+    /// lacks it: that device posts the addition again, and the first account adds nobody meanwhile. A run where it
+    /// never does doesn't come to rest.
+    fn owes_second(&self, space: SpaceId) -> bool {
+        let second = self.accounts[1].1.identity_public();
+        self.report.restores > 0
+            && self.devs.iter().enumerate().any(|(i, d)| {
+                d.account == 0
+                    && Some(i) != self.revocation.device
+                    && d.ring.log(space).is_some_and(|l| l.member(&second).is_some())
+            })
+    }
+
+    fn second_missing(&self) -> Option<String> {
+        let owed = self.privates().into_iter().any(|s| self.owes_second(s));
+        (self.private.is_some() && !self.second_added)
+            .then(|| format!("the second account isn't in every private space, its addition owed by a device: {owed}"))
     }
 
     /// The MLS control plane, as the SDK's background task runs it (`Keys::mls`): devices post their key packages,
@@ -2041,12 +2061,8 @@ impl Sim {
             conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(err("busy timeout"))?;
             let to = path.to_str().ok_or("backup path")?;
             conn.execute("VACUUM INTO ?1", [to]).map_err(err("backup"))?;
-            self.backup = Some(Backup {
-                path,
-                revoked: self.revocation.device,
-                box_pending: self.revocation.box_pending,
-                second_added: self.second_added,
-            });
+            self.backup =
+                Some(Backup { path, revoked: self.revocation.device, box_pending: self.revocation.box_pending });
             self.log("server backed up");
             return Ok(());
         };
@@ -2054,25 +2070,32 @@ impl Sim {
             self.log("restore skipped: it would lose a revocation");
             return Ok(());
         }
-        // Nor one that would lose the second account's addition to the private space: memberships that began after
-        // the restore point are lost like other writes (design §6.5), and the second account's devices drop the space
-        // once the restored server refuses them, with what they wrote there.
-        if b.second_added != self.second_added {
-            self.log("restore skipped: it would lose the second account's addition");
+        // The first device posts key events before its first handshake too. It can't tell a restore then, so it wouldn't
+        // post the second account's addition again.
+        if self.private.is_some() && self.devs[0].store.account().map_err(err("account"))?.is_none() {
+            self.log("restore skipped: the first device had no handshake yet");
             return Ok(());
         }
         self.crash_server()?;
         self.report.restores += 1;
+        // The first account looks again whether the second is in the private space: it adds it again if the restore lost
+        // the addition and none of its devices has it to post back (`owes_second`).
+        self.second_added = false;
         self.history.server_restored();
         // A new file: the old database's connections may still be closing.
         let db = self.dir.join(format!("server-restored-{}.db", self.report.restores));
         std::fs::copy(&b.path, &db).map_err(err("restore copy"))?;
-        // The two ways a restore gets its new epoch, by turns.
-        let how = if (self.cfg.seed + self.report.restores).is_multiple_of(2) {
-            let conn = rusqlite::Connection::open(&db).map_err(err("open restored"))?;
+        // The two ways a restore gets its new epoch, by turns. `migrate` finds a restore only in a database that holds
+        // device sequences, so one backed up before the first push gets its epoch from `new_epoch`.
+        let conn = rusqlite::Connection::open(&db).map_err(err("open restored"))?;
+        let pushed: bool = conn
+            .query_row("SELECT EXISTS (SELECT 1 FROM device_seqs)", [], |r| r.get(0))
+            .map_err(err("device sequences"))?;
+        let how = if pushed && (self.cfg.seed + self.report.restores).is_multiple_of(2) {
             conn.execute("DELETE FROM meta WHERE key = 'backend_epoch'", []).map_err(err("drop epoch"))?;
             "the epoch row deleted"
         } else {
+            drop(conn);
             let store = self.rt.block_on(SqliteStore::open(&db)).map_err(err("open restored"))?;
             self.rt.block_on(store.migrate()).map_err(err("migrate restored"))?;
             let now = i64::try_from(self.now()).unwrap_or(i64::MAX);
@@ -2346,7 +2369,7 @@ impl Sim {
     }
 
     fn why_not_quiet(&self) -> String {
-        let mut out = Vec::new();
+        let mut out = Vec::from_iter(self.second_missing());
         for (i, d) in self.devs.iter().enumerate() {
             let pending: usize = self
                 .spaces_of(i)
