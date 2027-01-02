@@ -2,7 +2,7 @@
 //! the server's memory, and live subscriptions per connection are capped.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use teisync_auth::{KeySource, StaticKey, TenantAuthenticator, TenantConfig, acco
 use teisync_bus::MemoryBus;
 use teisync_client::{About, Action, Event, Incoming, Outgoing, SnapshotPos, SyncEngine};
 use teisync_foundation::{
-    BucketPos, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq,
+    AccountId, BucketPos, ChangeId, Clock, CollectionId, DeviceId, DeviceSeq, ErrorKind, FieldTag, Hlc, RecordId, Seq,
     SystemClock, TenantId,
 };
 use teisync_gateway::{Bounds, Gateway, router};
@@ -1453,7 +1453,22 @@ async fn an_ask_cut_short_twice_goes_on_after_its_pages() {
         let create = |m| Op::Create { coll: CollectionId(1), rec: RecordId::new_v7(1000 * n + m), fields: vec![] };
         f.gw.server.write_as_server(f.tenant, space, (0..3).map(create).collect()).await.unwrap();
     }
-    let (mut ws, mut codec) = raw(&f).await;
+    // The server may have sent every page before this takes the memory again: then once more, from another device.
+    for _ in 0..20 {
+        let (got, cuts) = ask_cut_short(&f, account).await;
+        let once: BTreeSet<_> = got.iter().collect();
+        assert_eq!((got.len(), once.len() as u64), (once.len(), 3 * SPACES), "after {cuts} cuts");
+        if cuts == 2 {
+            return;
+        }
+    }
+    panic!("no ask was cut short twice");
+}
+
+/// The rows an ask of everything gets from a new device, whose account has no memory left for a while at the first ones,
+/// and again at the first ones after that pause; and how often that was.
+async fn ask_cut_short(f: &Fixture, account: AccountId) -> (Vec<RecordId>, u32) {
+    let (mut ws, mut codec) = raw(f).await;
     assert!(matches!(next(&mut ws, &mut codec).await, Some(Incoming::Welcome { .. })));
     let ask = Outgoing::Subscribe {
         id: 1,
@@ -1488,11 +1503,7 @@ async fn an_ask_cut_short_twice_goes_on_after_its_pages() {
             m => assert!(!matches!(m, Incoming::Error { .. } | Incoming::StreamError { .. }), "{m:?}"),
         }
     }
-    assert_eq!(cuts, 2);
-    let came = got.len();
-    got.sort_unstable();
-    got.dedup();
-    assert_eq!((came, got.len() as u64), (got.len(), 3 * SPACES));
+    (got, cuts)
 }
 
 /// A first ask the server can't answer for now is answered a little later, on the same connection, and so is one that
