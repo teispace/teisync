@@ -704,6 +704,21 @@ impl StoreKeyring {
         Ok(Some(e))
     }
 
+    /// The entries that move this account to the box key of `to` in `log` (`set`: the log names another), with its ML-KEM
+    /// key.
+    fn move_box(&self, log: &mut Log, to: &Recipient, set: bool) -> Result<Vec<Vec<u8>>, KeysError> {
+        let mut out = Vec::new();
+        if set {
+            let set = log.sign(&self.account, Action::SetBox { boxk: to.boxk })?;
+            log.apply(set.clone())?;
+            out.push(KeyPayload::Member(set).to_bytes()?);
+        }
+        if let Some(bind) = self.bind_pq(log, to)? {
+            out.push(KeyPayload::Member(bind).to_bytes()?);
+        }
+        Ok(out)
+    }
+
     /// Whether a box key made here still has to reach the server ([`Self::set_box_pending`]).
     pub fn box_pending(&self) -> bool {
         self.read(|s| s.box_pending).unwrap_or(false)
@@ -862,14 +877,7 @@ impl StoreKeyring {
         if out.is_empty() && !older && !self.read(|s| self.unbound_pq(s, &log)).unwrap_or(false) {
             return Ok(None);
         }
-        if older {
-            let set = log.sign(&self.account, Action::SetBox { boxk: to.boxk })?;
-            log.apply(set.clone())?;
-            out.push(KeyPayload::Member(set).to_bytes()?);
-        }
-        if let Some(bind) = self.bind_pq(&mut log, &to)? {
-            out.push(KeyPayload::Member(bind).to_bytes()?);
-        }
+        out.extend(self.move_box(&mut log, &to, older)?);
         if member.is_none() {
             return Ok(Some(out));
         }
@@ -1331,15 +1339,16 @@ impl StoreKeyring {
         Ok(KeyPayload::Device(self.cert(now_ms)).to_bytes()?)
     }
 
-    /// The events that start a new private space: the membership log's genesis (this account as admin) and the
-    /// binding of its ML-KEM key, this device's certificate, and a first epoch key wrapped (hybrid) to this account.
+    /// The events that start a new private space: the membership log's genesis (this account as admin), its move to the
+    /// account's newest box key when that isn't the one the root key derives (the server must have it:
+    /// [`Self::box_pending`]), the binding of its ML-KEM key, this device's certificate, and a first epoch key wrapped
+    /// (hybrid) to that box key.
     pub fn create_events(&self, space: SpaceId, now_ms: u64) -> Result<Vec<Vec<u8>>, KeysError> {
         let mut log = Log::genesis(space, &self.account)?;
-        let to = Recipient::hybrid(self.account.box_public(), self.account.pq_public().clone());
+        let to = self.box_recipient();
         let mut out = vec![KeyPayload::Member(log.entries()[0].clone()).to_bytes()?];
-        if let Some(bind) = self.bind_pq(&mut log, &to)? {
-            out.push(KeyPayload::Member(bind).to_bytes()?);
-        }
+        // The log starts at the box key the root key derives: the account moves on to its newest before any key is wrapped.
+        out.extend(self.move_box(&mut log, &to, to.boxk != self.account.box_public())?);
         let key = EpochKey::generate(space, 0)?;
         let me = self.account.identity_public();
         out.push(self.device_event(now_ms)?);
@@ -4021,6 +4030,34 @@ mod tests {
         assert_eq!(certified(s1.device_id()), Some(new.identity_public()), "the moved identity certifies its device");
         assert_eq!(certified(sb.device_id()), Some(bob.account().identity_public()), "and takes no one else's");
         assert_eq!(bob.device_public(space, sb.device_id()), Some(bob.device.public().sign));
+    }
+
+    /// Once the account's box key moved, a new space's log names the newest one, and its first key goes to that.
+    #[test]
+    fn a_new_space_starts_at_the_newest_box_key() {
+        let mut sa = store();
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let me = alice.account.identity_public();
+        for moves in 0..3u32 {
+            if moves > 0 {
+                alice.rotate_box(&mut sa, &[]).unwrap();
+            }
+            let newest = alice.box_recipient();
+            assert_eq!(newest.boxk == alice.account.box_public(), moves == 0);
+            let space = SpaceId::new_v7(u64::from(moves) + 1);
+            let created = alice.create_events(space, 1).unwrap();
+            feed(&alice, &mut sa, space, &created, 0);
+            let wraps = created.iter().filter_map(|e| match KeyPayload::from_bytes(e).unwrap() {
+                KeyPayload::Epoch(w) => Some((w.to(), w.recipient())),
+                _ => None,
+            });
+            assert_eq!(wraps.collect::<Vec<_>>(), [(me, newest.boxk)]);
+            let log = alice.log(space).unwrap();
+            assert_eq!((log.member(&me).unwrap().boxk, log.epoch()), (newest.boxk, 0));
+            assert_eq!(log.recipient(&me), Some(newest));
+            assert_eq!(alice.current(space).unwrap().epoch, 0);
+            assert!(!alice.stale_spaces().contains(&space), "nothing is left to move there");
+        }
     }
 
     #[test]

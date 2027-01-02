@@ -1585,12 +1585,16 @@ impl Client {
     /// Creates an end-to-end encrypted space of the app-defined `kind`, with this account as its only member and
     /// admin, and returns its id. Needs the network. Writes to it wait on this device until its first key is
     /// back from the server (at once when connected).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Retry`], with nothing created, while this device waits for the account's newest key (it just signed in
+    /// with a recovery code, say): another of the account's devices hands it over when it is online.
     #[cfg(feature = "private")]
     pub async fn create_private_space(&self, kind: &str) -> Result<SpaceId, Error> {
         let k = self.keys()?;
         let space = SpaceId::new_v7(k.now_ms());
         k.create_space(space, kind).await?;
-        k.start_space(space).await?;
         Ok(space)
     }
 

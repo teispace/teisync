@@ -1503,13 +1503,16 @@ impl Keys {
         Ok(RedeemedInvite { space: offer.space, role: offer.role, history: offer.history })
     }
 
-    /// Creates a private space on the server (or finds the one this account created with that id).
+    /// Creates a private space on the server (or finds the one this account created with that id) and starts its key log.
+    /// Nothing is created when that couldn't start now ([`Keys::ready_to_start`]).
     pub(crate) async fn create_space(&self, space: SpaceId, kind: &str) -> Result<(), Error> {
         self.ensure_registered().await?;
+        let _one = self.rekeying.lock().await;
+        self.ready_to_start().await?;
         let body = json!({ "id": space.to_string(), "kind": kind });
         json(self.http.post(format!("{}/v1/spaces", self.url)).bearer_auth(self.token()).json(&body).send().await)
             .await?;
-        Ok(())
+        self.post_start(space).await
     }
 
     /// Opens `space` as private here (see [`Client::open_private_space`](crate::Client::open_private_space)) and
@@ -1539,7 +1542,8 @@ impl Keys {
             return Ok(());
         }
         let grants = self.store.lock().unwrap_or_else(PoisonError::into_inner).grants()?;
-        let mut first = None;
+        let _one = self.rekeying.lock().await;
+        let (mut first, mut ready) = (None, false);
         for (space, started) in pending {
             if started {
                 let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1553,6 +1557,10 @@ impl Keys {
             // Holding: posted already, and waiting for the events to come back.
             if !admin || refused || self.ring.holding(space) {
                 continue;
+            }
+            if !ready {
+                self.ready_to_start().await?;
+                ready = true;
             }
             let posted = match self.ring.create_events(space, self.clock.now_ms()) {
                 Ok(events) => self.post(space, events).await,
@@ -1571,8 +1579,47 @@ impl Keys {
         first.map_or(Ok(()), Err)
     }
 
-    /// Marks the space private here and posts its first key events.
+    /// Brings this device and the server to the same box key of the account before a space starts, with `rekeying` held by
+    /// the caller: the space's first key is wrapped to it, and the server takes the one in the account's card only.
+    /// Another device may have moved it on, which no space's log tells an account that is in none. Fails while this
+    /// device has no grant for it: another device of the account gives one.
+    async fn ready_to_start(&self) -> Result<(), Error> {
+        let mut server = self.fetch_box().await?;
+        let pending = self.ring.box_pending();
+        if pending || server.as_ref().map_or(0, AccountBox::generation) < self.ring.box_generation() {
+            // Made here and not published yet, or a restored server lost it: then the others get their grants again as
+            // they show up (`top_up`).
+            let to = if pending { self.active_boxes().await? } else { Vec::new() };
+            if let Some(ab) = self.ring.account_box(&to)? {
+                self.publish_or_adopt(&ab).await?;
+                server = self.fetch_box().await?;
+            }
+        }
+        let Some(server) = server else { return Ok(()) };
+        if server.boxk() != self.ring.box_public() {
+            self.sync_box().await?;
+        }
+        if server.boxk() != self.ring.box_public() {
+            return Err(Error::Server {
+                status: 409,
+                message: "this device waits for the account's key from another of its devices: try again later".into(),
+                kind: Some(ErrorKind::Retry),
+                retry_after_ms: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Starts the key log of a space that is on the server already.
     pub(crate) async fn start_space(&self, space: SpaceId) -> Result<(), Error> {
+        self.ensure_registered().await?;
+        let _one = self.rekeying.lock().await;
+        self.ready_to_start().await?;
+        self.post_start(space).await
+    }
+
+    /// Marks the space private here and posts its first key events.
+    async fn post_start(&self, space: SpaceId) -> Result<(), Error> {
         {
             let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             self.ring.mark_private(&mut store, space).map_err(Error::Keys)?;
