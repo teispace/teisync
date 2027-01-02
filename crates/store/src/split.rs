@@ -20,7 +20,7 @@ use teisync_schema::{Collection, FieldType, Schema};
 use crate::StoreError;
 use crate::codec::enc;
 
-type Key = (CollectionId, RecordId);
+pub(crate) type Key = (CollectionId, RecordId);
 
 /// The most bytes of ops ([`op_bytes`]) a change of a copy or an import carries, below the 1 MiB a server takes by
 /// default (`max_change_bytes`; the handshake doesn't say what this one takes). A private space's change is padded to
@@ -164,13 +164,29 @@ fn by_group(schema: &Schema, ops: Vec<Op>) -> Vec<Vec<Op>> {
     out
 }
 
-fn key(op: &Op) -> Option<Key> {
+pub(crate) fn key(op: &Op) -> Option<Key> {
     Some((op.collection(), op.record()?))
 }
 
 /// Whether a record is live from this op on that wasn't before.
 fn makes_record(op: &Op) -> bool {
     matches!(op, Op::Create { .. } | Op::Append { .. } | Op::Restore { .. })
+}
+
+/// `target` and the records its redirects lead through, as far as the server follows them. `next`: where a record is
+/// redirected to.
+pub(crate) fn through(
+    target: Key,
+    next: impl Fn(Key) -> Result<Option<RecordId>, StoreError>,
+) -> Result<Vec<Key>, StoreError> {
+    let mut out = vec![target];
+    let mut at = target;
+    for _ in 0..MAX_REDIRECT_HOPS {
+        let Some(to) = next(at)? else { break };
+        at = (at.0, to);
+        out.push(at);
+    }
+    Ok(out)
 }
 
 /// For each record a create in `makes` points a strict ref at: it, and those its redirects lead through once all of
@@ -189,14 +205,8 @@ fn leads(schema: &Schema, makes: &[Op], held: Redirect<'_>) -> Result<BTreeMap<K
             if out.contains_key(&target) {
                 continue;
             }
-            let mut through = vec![target];
-            let mut at = target;
-            for _ in 0..MAX_REDIRECT_HOPS {
-                let Some(to) = held(at)?.into_iter().chain(written.get(&at).copied()).min() else { break };
-                at = (at.0, to);
-                through.push(at);
-            }
-            out.insert(target, through);
+            let next = |at| Ok(held(at)?.into_iter().chain(written.get(&at).copied()).min());
+            out.insert(target, through(target, next)?);
         }
     }
     Ok(out)
@@ -250,7 +260,7 @@ fn open(schema: &Schema, makes: &mut [Op], circle: &[usize], led: &BTreeMap<Key,
 /// Whether creating a record without field `tag` and setting it in a later change comes to the same as a create with
 /// it: a plain last-writer-wins field that nobody judges the create by (write rules, visibility, the record's
 /// subject or signature) and that isn't written together with others.
-fn set_stands_in(c: &Collection, tag: FieldTag) -> bool {
+pub(crate) fn set_stands_in(c: &Collection, tag: FieldTag) -> bool {
     matches!(c.merge_kind(tag), Some(MergeKind::Lww | MergeKind::Ref))
         && c.merge_group(tag).is_empty()
         && c.subject != Some(tag)
@@ -261,7 +271,7 @@ fn set_stands_in(c: &Collection, tag: FieldTag) -> bool {
 
 /// Tarjan's strongly connected components of a graph, given each node's targets: every component after those it
 /// points at, and nodes that point nowhere in their own order. Iterative, since a chain can be as long as a copy.
-fn circles(targets: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub(crate) fn circles(targets: &[Vec<usize>]) -> Vec<Vec<usize>> {
     #[derive(Clone, Default)]
     struct Node {
         /// When it was found, from 1; 0 before.

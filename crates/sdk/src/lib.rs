@@ -445,6 +445,10 @@ pub(crate) enum Cmd {
     Watch(SpaceId, String),
     Unwatch(SpaceId, String),
     Wake(SpaceId),
+    CatchUp(SpaceId),
+    /// Connect anew: the handshake lists the account's spaces.
+    #[cfg_attr(not(feature = "private"), allow(dead_code))]
+    Reconnect,
 }
 
 /// How often at most a server that says it has no registration of this device gets it again: one that takes it and says
@@ -773,7 +777,9 @@ impl Client {
     }
 
     /// Writes in one local transaction; the change syncs in the background. More than 10,000 ops for the server in one
-    /// write fail with [`ErrorKind::TooLarge`] and change nothing.
+    /// write fail with [`ErrorKind::TooLarge`] and change nothing. A change refused because it points at a record of a
+    /// later change goes again under a new id: match by record, or read [`Client::pending_summary`] and
+    /// [`Store::couldnt_sync`] afresh before acting on ids.
     pub fn write<R>(
         &self,
         space: SpaceId,
@@ -987,8 +993,8 @@ impl Client {
     }
 
     /// Undoes a change in a record's history with a new change that syncs like any write: fields back to their
-    /// earlier values, a create to Trash, a delete restored. What changed again since is left alone and listed. See
-    /// [`Store::undo`].
+    /// earlier values, a create to Trash, a delete restored. What changed again since is left alone and listed. Take
+    /// the id from [`Client::history`]: a write that went again after a refusal has a new one. See [`Store::undo`].
     pub fn undo(&self, change: ChangeId) -> Result<Undone, Error> {
         let out = self.store.lock().unwrap_or_else(PoisonError::into_inner).undo(change)?;
         if let (Some(_), Some(space)) = (out.change, out.space) {
@@ -2037,8 +2043,14 @@ impl Client {
     /// longer valid there, and with a conflict only when it couldn't catch up within ten seconds (offline, say).
     #[cfg(feature = "private")]
     pub async fn leave(&self, space: SpaceId) -> Result<(), Error> {
+        self.leave_asking(space, &std::sync::atomic::AtomicBool::new(false)).await
+    }
+
+    /// [`Client::leave`] that says in `asked` whether the server may have taken it ([`private::Keys::change_asking`]).
+    #[cfg(feature = "private")]
+    async fn leave_asking(&self, space: SpaceId, asked: &std::sync::atomic::AtomicBool) -> Result<(), Error> {
         let ring = self.ring()?;
-        self.keys()?.change(space, || Ok(ring.leave_events(space)?)).await
+        self.keys()?.change_asking(space, || Ok(ring.leave_events(space)?), asked).await
     }
 
     /// Puts the private `space` under `parent`, another private space: the parent's members become members of it, with

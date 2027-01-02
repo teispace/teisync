@@ -43,7 +43,8 @@ public object DiscardPendingRequestKt {
     public class ChangesProxy private constructor() : com.google.protobuf.kotlin.DslProxy()
     /**
      * ```
-     * The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+     * The changes (16 bytes each; LocalChange.change_id from the newest METHOD_PENDING: a write that went again after a
+     * refusal has a new id).
      * ```
      *
      * `repeated bytes changes = 1;`
@@ -55,7 +56,8 @@ public object DiscardPendingRequestKt {
       )
     /**
      * ```
-     * The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+     * The changes (16 bytes each; LocalChange.change_id from the newest METHOD_PENDING: a write that went again after a
+     * refusal has a new id).
      * ```
      *
      * `repeated bytes changes = 1;`
@@ -67,7 +69,8 @@ public object DiscardPendingRequestKt {
       _builder.addChanges(value)
     }/**
      * ```
-     * The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+     * The changes (16 bytes each; LocalChange.change_id from the newest METHOD_PENDING: a write that went again after a
+     * refusal has a new id).
      * ```
      *
      * `repeated bytes changes = 1;`
@@ -80,7 +83,8 @@ public object DiscardPendingRequestKt {
       add(value)
     }/**
      * ```
-     * The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+     * The changes (16 bytes each; LocalChange.change_id from the newest METHOD_PENDING: a write that went again after a
+     * refusal has a new id).
      * ```
      *
      * `repeated bytes changes = 1;`
@@ -92,7 +96,8 @@ public object DiscardPendingRequestKt {
       _builder.addAllChanges(values)
     }/**
      * ```
-     * The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+     * The changes (16 bytes each; LocalChange.change_id from the newest METHOD_PENDING: a write that went again after a
+     * refusal has a new id).
      * ```
      *
      * `repeated bytes changes = 1;`
@@ -105,7 +110,8 @@ public object DiscardPendingRequestKt {
       addAll(values)
     }/**
      * ```
-     * The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+     * The changes (16 bytes each; LocalChange.change_id from the newest METHOD_PENDING: a write that went again after a
+     * refusal has a new id).
      * ```
      *
      * `repeated bytes changes = 1;`
@@ -118,7 +124,8 @@ public object DiscardPendingRequestKt {
       _builder.setChanges(index, value)
     }/**
      * ```
-     * The changes (16 bytes each; LocalChange.change_id from METHOD_PENDING).
+     * The changes (16 bytes each; LocalChange.change_id from the newest METHOD_PENDING: a write that went again after a
+     * refusal has a new id).
      * ```
      *
      * `repeated bytes changes = 1;`

@@ -2,7 +2,7 @@
 //! private spaces whose changes the server only ever holds sealed.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -65,8 +65,27 @@ struct Device {
     session: Option<Session>,
     online: bool,
     inbox: Vec<Vec<u8>>,
+    /// Its database may fail; whether it did.
+    fault: Option<bool>,
     /// Every message the device decoded, in order.
     received: Vec<Incoming>,
+}
+
+impl Device {
+    /// What the engine does with `ev`. A database that failed drops the connection, as the SDK's driver does.
+    fn handle(&mut self, now: u64, ev: Event) -> Vec<Action> {
+        match self.engine.handle(&mut self.store, now, ev) {
+            Err(teisync_store::StoreError::Db(_)) if self.fault.is_some() => {
+                self.fault = Some(true);
+                self.engine.store_failed();
+                self.engine.handle(&mut self.store, now, Event::Disconnected).unwrap();
+                (self.online, self.session) = (false, None);
+                self.inbox.clear();
+                vec![]
+            }
+            acts => acts.unwrap(),
+        }
+    }
 }
 
 struct World {
@@ -102,6 +121,7 @@ impl World {
                 session: None,
                 online: true,
                 inbox: vec![],
+                fault: None,
                 received: vec![],
             })
             .collect();
@@ -113,15 +133,22 @@ impl World {
     /// Makes `space` private for every device: device keys certified by their account and registered with the
     /// server, and the epoch key on the devices `with_key` names.
     async fn private(&mut self, space: SpaceId, key: &EpochKey, with_key: &[bool]) -> Vec<Arc<MemoryKeyring>> {
+        self.private_spaces(&[(space, key)], with_key).await
+    }
+
+    /// [`World::private`] for several spaces.
+    async fn private_spaces(&mut self, spaces: &[(SpaceId, &EpochKey)], with_key: &[bool]) -> Vec<Arc<MemoryKeyring>> {
         let keys: Vec<_> = self.devs.iter().map(|_| Arc::new(DeviceKeys::generate().unwrap())).collect();
         let rings: Vec<_> = keys.iter().map(|k| Arc::new(MemoryKeyring::new(Some(k.clone())))).collect();
         for (i, ring) in rings.iter().enumerate() {
-            ring.set_private(space);
-            if with_key[i] {
-                ring.add_epoch(key.clone());
-            }
-            for (d, k) in self.devs.iter().zip(&keys) {
-                ring.add_device(space, d.store.device_id(), k.public().sign);
+            for (space, key) in spaces {
+                ring.set_private(*space);
+                if with_key[i] {
+                    ring.add_epoch((*key).clone());
+                }
+                for (d, k) in self.devs.iter().zip(&keys) {
+                    ring.add_device(*space, d.store.device_id(), k.public().sign);
+                }
             }
             let (id, account) = (self.devs[i].store.device_id(), self.devs[i].account);
             let cert = self.accounts.entry(account).or_insert_with(|| AccountKeys::generate().unwrap()).certify(
@@ -214,7 +241,7 @@ impl World {
                 let d = &mut self.devs[i];
                 match a {
                     Action::Connect if d.online => {
-                        queue.extend(d.engine.handle(&mut d.store, now, Event::Connected).unwrap());
+                        queue.extend(d.handle(now, Event::Connected));
                     }
                     Action::Send(msg) if d.online => self.send(i, msg).await,
                     _ => {}
@@ -225,8 +252,7 @@ impl World {
 
     async fn act(&mut self, i: usize, ev: Event) {
         let now = self.now();
-        let d = &mut self.devs[i];
-        let acts = d.engine.handle(&mut d.store, now, ev).unwrap();
+        let acts = self.devs[i].handle(now, ev);
         self.run(i, acts).await;
         self.settle().await;
     }
@@ -241,7 +267,10 @@ impl World {
                     let d = &mut self.devs[i];
                     let Some(msg) = d.client.decode(decode_frame(&bytes).unwrap()).unwrap() else { continue };
                     d.received.push(msg.clone());
-                    let acts = d.engine.handle(&mut d.store, now, Event::Received(msg)).unwrap();
+                    let acts = d.handle(now, Event::Received(msg));
+                    if d.fault == Some(true) {
+                        break;
+                    }
                     self.run(i, acts).await;
                 }
             }
@@ -500,8 +529,8 @@ async fn a_private_space_takes_changes_only_from_the_roles_its_kind_lets_write()
     }
 }
 
-/// A device that holds a private space's key may push before the server has registered it (both run side by side when it
-/// starts): its sealed changes wait, in order, and are taken once it is registered. Its other spaces sync on.
+/// A device that holds a private space's key may push before the server has registered it (both run side by side when
+/// it starts): its sealed changes wait, in order, and are taken once it is registered. Its other spaces sync on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sealed_push_before_the_registration_waits_for_it() {
     let account = AccountId::new_random();
@@ -896,6 +925,73 @@ async fn two_spaces(schema: &str, mode: SpaceMode, max_change_bytes: Option<usiz
     (w, from, to)
 }
 
+/// A move in chunks follows redirects as the server does (design §4.3): the record a strict ref leads to goes in the
+/// same chunk or an earlier one, and a ref that leads to no live record is left out, whatever the record it names is
+/// itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_chunks_of_a_move_follow_redirects() {
+    let note = |id| teisync_store::RecordRef { collection: "note".into(), id };
+    for case in
+        ["both restored", "redirected here", "leads to one in Trash", "leads to a live one", "leads to one left behind"]
+    {
+        let (mut w, from, to) = two_spaces(LINKED, SpaceMode::Readable, None).await;
+        let s = &mut w.devs[0].store;
+        let [live, trashed, pointed] = [1, 2, 3].map(teisync_foundation::RecordId::new_v7);
+        let ids: Vec<_> = (10..260).map(teisync_foundation::RecordId::new_v7).collect();
+        // The record they point at is redirected in the target, to one in Trash there or a live one.
+        let (leads_to, gone) = match case {
+            "leads to one in Trash" => (trashed, vec![trashed]),
+            "leads to a live one" => (live, vec![pointed]),
+            "leads to one left behind" => (pointed, vec![]),
+            "redirected here" => (trashed, vec![trashed, pointed, live]),
+            _ => (trashed, vec![trashed, pointed]),
+        };
+        let mut held = vec![pointed];
+        held.extend((leads_to != pointed).then_some(leads_to));
+        held.extend((case == "redirected here").then_some(live));
+        s.write(to, |x| {
+            held.iter().try_for_each(|id| x.create_with_id("note", *id, []))?;
+            x.redirect("note", pointed, if leads_to == pointed { live } else { leads_to })?;
+            gone.iter().try_for_each(|id| x.delete("note", *id))
+        })
+        .unwrap();
+        // What the first notes need comes last, or stays behind.
+        let mut records = vec![pointed];
+        records.extend(&ids);
+        match case {
+            "both restored" => records.push(trashed),
+            "redirected here" => records.push(live),
+            _ => records = ids.clone(),
+        }
+        s.write(from, |x| {
+            [live, trashed, pointed].iter().try_for_each(|id| x.create_with_id("note", *id, []))?;
+            if case == "redirected here" {
+                x.redirect("note", pointed, live)?;
+            }
+            let next = || [("next", Value::Uuid(*pointed.as_bytes()))];
+            ids.iter().try_for_each(|id| x.create_with_id("note", *id, next()))
+        })
+        .unwrap();
+        w.act(0, Event::LocalWrite(to)).await;
+        w.act(0, Event::LocalWrite(from)).await;
+
+        let s = &mut w.devs[0].store;
+        let records: Vec<_> = records.into_iter().map(note).collect();
+        let chunks = s.move_chunks(from, to, &records).unwrap();
+        assert!(chunks.len() > 1);
+        for chunk in chunks {
+            s.copy_records(from, to, &chunk).unwrap();
+        }
+        w.act(0, Event::LocalWrite(to)).await;
+        let s = &w.devs[0].store;
+        assert_eq!((refusals(s), s.pending(to, 10).unwrap()), (vec![], vec![]), "{case}");
+        let want = if case == "leads to one in Trash" { Value::Null } else { Value::Uuid(*pointed.as_bytes()) };
+        for id in &ids {
+            assert_eq!(s.get(to, "note", *id).unwrap().unwrap().get("next"), want, "{case}");
+        }
+    }
+}
+
 /// Notes that are too much for one change together, though each came in one of its own (the limit is 1 MiB a
 /// change): moved or imported, they go as several, in a readable space and sealed in a private one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -979,6 +1075,1367 @@ async fn a_record_too_large_for_a_change_stays_and_the_others_go() {
         assert_eq!(s.list(to, "note", false).unwrap().len(), 4, "import {import}");
         assert_eq!(s.list(from, "note", false).unwrap().len(), 5, "import {import}");
     }
+}
+
+/// A change an app built before the byte limit counted was refused whole, after the app was updated or against a
+/// server with a smaller limit: its records go again in smaller changes, and one whose strict ref waited for them
+/// goes again after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_the_server_finds_too_large_goes_again_in_smaller_ones() {
+    for (mode, limit) in
+        [(SpaceMode::Readable, None), (SpaceMode::Private, None), (SpaceMode::Readable, Some(64 << 10))]
+    {
+        let (mut w, _, to) = two_spaces(LINKED, mode, limit).await;
+        let s = &mut w.devs[0].store;
+        let ids: Vec<_> = (0..101).map(teisync_foundation::RecordId::new_v7).collect();
+        // As such an app wrote an import: a hundred records in a change, whatever their size.
+        for part in ids.chunks(100) {
+            s.write(to, |x| {
+                x.mutation(teisync_store::IMPORT_MUTATION, 1, Value::Null);
+                part.iter().try_for_each(|id| {
+                    let next = if *id == ids[100] { Value::Uuid(*ids[7].as_bytes()) } else { Value::Null };
+                    x.create_with_id("note", *id, [("body", "x".repeat(12 << 10).into()), ("next", next)])
+                })
+            })
+            .unwrap();
+        }
+        w.act(0, Event::LocalWrite(to)).await;
+        let s = &w.devs[0].store;
+        assert_eq!(refusals(s), [], "{mode:?}, {limit:?}");
+        assert_eq!(s.pending(to, 10).unwrap(), vec![]);
+        assert_eq!(s.list(to, "note", false).unwrap().len(), 101);
+        let head = w.server.store().space_head(w.tenant, to).await.unwrap().seq;
+        assert!(head.0 >= 3, "{head:?}");
+    }
+}
+
+/// An app from before this wrote a move's copies in one change too large to send, with null for a strict ref to a
+/// record of the next one, and was updated before it had sent them. Going on, the move ends with every record in the
+/// target as its author's, refs and all, on other devices too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_an_older_app_left_unsent_is_finished() {
+    let account = AccountId::new_random();
+    let mut w = World::with_schema(&[account, account], LINKED).await;
+    let admin = || vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }];
+    let (from, to) = (w.space(SpaceMode::Readable, admin()).await, w.space(SpaceMode::Readable, admin()).await);
+    w.act(0, Event::Start).await;
+    w.act(1, Event::Start).await;
+    w.devs[0].online = false;
+    let s = &mut w.devs[0].store;
+    let ids = linked_notes(s, from, 201, 6 << 10);
+    s.write(to, |x| {
+        x.mutation(teisync_store::LEAVE_MUTATION, 1, Value::from(to.to_string()));
+        ids[..200].iter().enumerate().try_for_each(|(i, id)| {
+            let next = if i == 199 { Value::Null } else { Value::Uuid(*ids[i + 1].as_bytes()) };
+            x.create_with_id("note", *id, [("body", "x".repeat(6 << 10).into()), ("next", next)])
+        })
+    })
+    .unwrap();
+    let me = teisync_store::Author::Account(account);
+    // Twice, as an app that calls again.
+    for _ in 0..2 {
+        let s = &mut w.devs[0].store;
+        let own = s.records_created_by(from, me).unwrap();
+        assert_eq!(own.len(), 201);
+        for chunk in s.move_chunks(from, to, &own).unwrap() {
+            s.copy_records(from, to, &chunk).unwrap();
+        }
+        s.finish_moved(from, to, me).unwrap();
+        if !w.devs[0].online {
+            w.devs[0].online = true;
+            w.act(0, Event::Start).await;
+        }
+        w.act(0, Event::LocalWrite(from)).await;
+        w.act(0, Event::LocalWrite(to)).await;
+        let s = &w.devs[0].store;
+        assert_eq!(s.pending(to, 10).unwrap(), vec![]);
+        assert_eq!((s.refused_copies(from, to).unwrap(), refusals(s)), (0, vec![]));
+    }
+    for d in &w.devs {
+        let rows: HashMap<_, _> = d.store.list(to, "note", false).unwrap().into_iter().map(|r| (r.id, r)).collect();
+        assert_eq!(rows.len(), 201);
+        for (i, id) in ids.iter().enumerate() {
+            let next = ids.get(i + 1).map_or(Value::Null, |to| Value::Uuid(*to.as_bytes()));
+            let row = &rows[id];
+            assert_eq!((row.get("next"), row.get("body")), (next, "x".repeat(6 << 10).into()), "note {i}");
+            assert!(row.created.is_some(), "note {i} was created");
+        }
+    }
+}
+
+fn points_at(id: teisync_foundation::RecordId) -> Value {
+    Value::Uuid(*id.as_bytes())
+}
+
+fn kib(c: &str, n: usize) -> Value {
+    c.repeat(n << 10).into()
+}
+
+fn body(s: &Store, space: SpaceId, id: teisync_foundation::RecordId) -> Value {
+    s.get(space, "note", id).unwrap().unwrap().get("body")
+}
+
+fn next(s: &Store, space: SpaceId, id: teisync_foundation::RecordId) -> Value {
+    s.get(space, "note", id).unwrap().unwrap().get("next")
+}
+
+impl World {
+    fn disconnect(&mut self, i: usize) {
+        let now = self.now();
+        let d = &mut self.devs[i];
+        d.online = false;
+        d.engine.handle(&mut d.store, now, Event::Disconnected).unwrap();
+        d.session = None;
+        d.inbox.clear();
+    }
+
+    async fn reconnect(&mut self, i: usize) {
+        self.devs[i].online = true;
+        self.devs[i].server = ServerCodec::new();
+        self.later(60_000);
+        self.act(i, Event::Tick).await;
+    }
+
+    fn later(&self, ms: u64) {
+        self.clock.fetch_add(ms, Ordering::Relaxed);
+    }
+
+    /// Two live devices of one account, and two readable spaces of it.
+    async fn two_devices(schema: &str) -> (Self, SpaceId, SpaceId) {
+        let account = AccountId::new_random();
+        let mut w = Self::with_schema(&[account, account], schema).await;
+        let admin = || vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }];
+        let (from, to) = (w.space(SpaceMode::Readable, admin()).await, w.space(SpaceMode::Readable, admin()).await);
+        w.act(0, Event::Start).await;
+        w.act(1, Event::Start).await;
+        let named: Vec<_> = w.devs.iter().map(|d| (d.store.device_id(), account)).collect();
+        for d in &mut w.devs {
+            d.store.set_authors(from, &named, &[]).unwrap();
+            d.store.set_authors(to, &named, &[]).unwrap();
+        }
+        (w, from, to)
+    }
+
+    /// The copies of a move, as `Client::leave_with` makes them; `between` runs after each chunk, where the store's
+    /// lock is let go of.
+    fn copy(&mut self, i: usize, from: SpaceId, to: SpaceId, mut between: impl FnMut(&mut Store, usize)) {
+        let me = teisync_store::Author::Account(self.devs[i].account);
+        let s = &mut self.devs[i].store;
+        let records = s.records_created_by(from, me).unwrap();
+        for (n, chunk) in s.move_chunks(from, to, &records).unwrap().into_iter().enumerate() {
+            s.copy_records(from, to, &chunk).unwrap();
+            between(s, n);
+        }
+        s.finish_moved(from, to, me).unwrap();
+    }
+
+    /// The other half, once the server has the copies: how many records it marked, and how many changes it refused.
+    async fn mark(&mut self, i: usize, from: SpaceId, to: SpaceId) -> (usize, usize) {
+        self.act(i, Event::LocalWrite(to)).await;
+        let me = teisync_store::Author::Account(self.devs[i].account);
+        let s = &mut self.devs[i].store;
+        assert_eq!(s.pending(to, 1).unwrap(), []);
+        let refused = s.refused_copies(from, to).unwrap();
+        if refused > 0 {
+            return (0, refused);
+        }
+        let mut n = 0;
+        for chunk in s.records_created_by(from, me).unwrap().chunks(teisync_store::LEAVE_CHUNK) {
+            n += s.mark_moved_of(from, to, me, chunk).unwrap();
+        }
+        self.act(i, Event::LocalWrite(from)).await;
+        let s = &self.devs[i].store;
+        (n, s.refused_copies(from, to).unwrap() + s.refused_marks(from, to).unwrap())
+    }
+}
+
+/// What the app writes in the source after a record's copy was made (while the copy waits for the server, or between
+/// two chunks) keeps the record there until a later round has brought it over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_edited_during_its_move_is_copied_again_before_it_leaves() {
+    let (mut w, from, to) = two_spaces(LINKED, SpaceMode::Readable, None).await;
+    let ids = linked_notes(&mut w.devs[0].store, from, 401, 10);
+    w.act(0, Event::LocalWrite(from)).await;
+    let (holder, target) = (ids[400], ids[30]);
+    w.later(100);
+    w.copy(0, from, to, |s, n| {
+        if n == 0 {
+            assert!(s.get(to, "note", holder).unwrap().is_some(), "copied in the first chunk");
+            s.write(from, |x| x.set("note", holder, "next", points_at(target))).unwrap();
+        }
+    });
+    w.later(100);
+    let s = &mut w.devs[0].store;
+    s.write(from, |x| x.set("note", ids[0], "body", "edited")).unwrap();
+    let (late, _) = s.write(from, |x| x.create("note", [("body", "made late".into())])).unwrap();
+    s.write(from, |x| x.set("note", ids[1], "next", points_at(late))).unwrap();
+
+    assert_eq!(w.mark(0, from, to).await, (398, 0), "all but the three edited and the new one");
+    w.copy(0, from, to, |_, _| ());
+    assert_eq!(w.mark(0, from, to).await, (4, 0));
+    let s = &w.devs[0].store;
+    assert_eq!(s.list(from, "note", false).unwrap().len(), 0);
+    assert_eq!((body(s, to, ids[0]), body(s, to, late)), ("edited".into(), "made late".into()));
+    assert_eq!((next(s, to, holder), next(s, to, ids[1])), (points_at(target), points_at(late)));
+
+    // An editor still open on a record that has left: what it saves there comes along too.
+    let me = teisync_store::Author::Account(w.devs[0].account);
+    w.later(100);
+    let s = &mut w.devs[0].store;
+    assert_eq!(s.left_to_move(from, to, me).unwrap(), 0);
+    s.write(from, |x| x.set("note", ids[2], "body", "saved after it left")).unwrap();
+    assert_eq!(s.left_to_move(from, to, me).unwrap(), 1);
+    w.copy(0, from, to, |_, _| ());
+    assert_eq!(w.mark(0, from, to).await, (0, 0));
+    let s = &w.devs[0].store;
+    assert_eq!((s.left_to_move(from, to, me).unwrap(), body(s, to, ids[2])), (0, "saved after it left".into()));
+}
+
+/// What anyone does to a copy while the move goes on stays: what they count and collect there, what they take away, and
+/// that they put it in Trash. What the source counts and collects meanwhile comes along, once, whichever device of the
+/// account goes on with the move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_done_to_a_copy_during_its_move_stays() {
+    for (by, mover) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        let (mut w, from, to) = World::two_devices(TALLIED).await;
+        let ids: Vec<_> = (0..4).map(teisync_foundation::RecordId::new_v7).collect();
+        let (note, binned, back, still) = (ids[0], ids[1], ids[2], ids[3]);
+        let s = &mut w.devs[0].store;
+        s.write(from, |x| ids.iter().try_for_each(|id| x.create_with_id("note", *id, [("likes", 3.into())]))).unwrap();
+        s.write(from, |x| {
+            for tag in ["kept", "gone here", "gone there"] {
+                x.set_add("note", note, "tags", tag)?;
+                x.map_set_add("note", note, "marks", "a", tag)?;
+            }
+            x.map_add("note", note, "votes", "a", 4)
+        })
+        .unwrap();
+        w.act(0, Event::LocalWrite(from)).await;
+        w.copy(0, from, to, |_, _| ());
+        w.act(0, Event::LocalWrite(to)).await;
+
+        w.later(100);
+        let s = &mut w.devs[by].store;
+        s.write(to, |x| {
+            x.add("note", note, "likes", 5)?;
+            x.map_add("note", note, "votes", "a", 6)?;
+            x.map_add("note", note, "votes", "b", 1)?;
+            x.set_add("note", note, "tags", "new there")?;
+            x.set_remove("note", note, "tags", "gone there")?;
+            x.map_set_remove("note", note, "marks", "a", "gone there")?;
+            x.delete("note", binned)?;
+            x.delete("note", back)
+        })
+        .unwrap();
+        w.act(by, Event::LocalWrite(to)).await;
+        w.later(100);
+        let s = &mut w.devs[by].store;
+        s.write(from, |x| {
+            x.add("note", note, "likes", -1)?;
+            x.map_add("note", note, "votes", "c", 2)?;
+            x.set_add("note", note, "tags", "new here")?;
+            x.set_remove("note", note, "tags", "gone here")?;
+            x.map_set_remove("note", note, "marks", "a", "gone here")?;
+            x.set("note", back, "body", "edited since")
+        })
+        .unwrap();
+        w.act(by, Event::LocalWrite(from)).await;
+
+        w.later(100);
+        // Left as it was in the source: it goes, and its copy stays in Trash.
+        assert_eq!(w.mark(mover, from, to).await, (2, 0), "by {by}, moved by {mover}");
+        for _ in 0..3 {
+            w.later(100);
+            w.copy(mover, from, to, |_, _| ());
+            assert_eq!(w.mark(mover, from, to).await.1, 0);
+        }
+        for d in &w.devs {
+            let row = |id| d.store.get(to, "note", id).unwrap().unwrap();
+            let set = |l: &[&str]| l.iter().map(|t| (*t).to_owned()).collect::<BTreeSet<_>>();
+            let want = Tallies {
+                likes: 7,
+                tags: set(&["kept", "new here", "new there"]),
+                votes: [("a", 10), ("b", 1), ("c", 2)].map(|(k, n)| (k.to_owned(), n)).into(),
+                marks: [("a".to_owned(), set(&["kept"]))].into(),
+            };
+            assert_eq!(Tallies::of(&row(note)), want, "by {by}, moved by {mover}");
+            assert_eq!([note, binned, back, still].map(|id| row(id).deleted), [false, true, false, false]);
+            assert_eq!(body(&d.store, to, back), "edited since".into());
+            assert_eq!(d.store.list(from, "note", false).unwrap(), vec![]);
+        }
+    }
+}
+
+/// Copies that point at each other, both put in Trash before their records left: they leave, and what points at one
+/// comes over without that ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn records_leave_whose_copies_went_to_trash() {
+    let (mut w, from, to) = two_spaces(LINKED, SpaceMode::Readable, None).await;
+    let s = &mut w.devs[0].store;
+    let ids = linked_notes(s, from, 2, 1);
+    s.write(from, |x| x.set("note", ids[1], "next", points_at(ids[0]))).unwrap();
+    w.act(0, Event::LocalWrite(from)).await;
+    w.copy(0, from, to, |_, _| ());
+    w.act(0, Event::LocalWrite(to)).await;
+    w.later(100);
+    let s = &mut w.devs[0].store;
+    s.write(to, |x| ids.iter().try_for_each(|id| x.delete("note", *id))).unwrap();
+    let (late, _) = s.write(from, |x| x.create("note", [("next", points_at(ids[0]))])).unwrap();
+    w.copy(0, from, to, |_, _| ());
+    assert_eq!(w.mark(0, from, to).await, (3, 0));
+    let s = &w.devs[0].store;
+    assert_eq!(refusals(s), vec![]);
+    assert_eq!(s.list(from, "note", false).unwrap(), vec![]);
+    assert_eq!(s.list(to, "note", false).unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), vec![late]);
+    assert_eq!(next(s, to, late), Value::Null);
+}
+
+/// Notes the app wrote under an imported one, each under the one before, while the import waited: when its parts go
+/// again (they are too large, or point at each other), the whole chain goes again behind them, and nothing is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_written_under_a_waiting_part_comes_along() {
+    for (kib, limit, chain) in [(0, None, 3), (4, Some(64 << 10), 3), (4, Some(64 << 10), 40), (4, Some(12 << 10), 10)]
+    {
+        let (mut w, _, to) = two_spaces(LINKED, SpaceMode::Readable, limit).await;
+        let ids: Vec<_> = (0..200).map(teisync_foundation::RecordId::new_v7).collect();
+        let s = &mut w.devs[0].store;
+        for part in [0..100, 100..200] {
+            s.write(to, |x| {
+                x.mutation(teisync_store::IMPORT_MUTATION, 1, Value::Null);
+                part.clone().try_for_each(|i| {
+                    // Small ones point at a note of the other part, and it back.
+                    let next = if kib == 0 { points_at(ids[(i + 100) % 200]) } else { Value::Null };
+                    x.create_with_id("note", ids[i], [("body", self::kib("x", kib)), ("next", next)])
+                })
+            })
+            .unwrap();
+        }
+        let mut typed = vec![ids[3]];
+        for _ in 0..chain {
+            let under = points_at(typed[typed.len() - 1]);
+            typed.push(s.write(to, |x| x.create("note", [("body", "typed".into()), ("next", under)])).unwrap().0);
+        }
+        w.act(0, Event::LocalWrite(to)).await;
+        let s = &w.devs[0].store;
+        assert_eq!((refusals(s), s.pending(to, 1).unwrap()), (vec![], vec![]), "{kib} KiB, limit {limit:?}, {chain}");
+        assert_eq!(s.list(to, "note", false).unwrap().len(), 200 + chain);
+        for under in typed.windows(2) {
+            assert_eq!(next(s, to, under[1]), points_at(under[0]));
+        }
+    }
+}
+
+/// Parts of an import as the released app wrote them, 100 records a change whatever their refs, that point at each
+/// other: they go again together, in an order the server takes, and not over and over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parts_that_point_at_each_other_go_again_together() {
+    // A field a later write can't stand in for goes with its record, so those records go in one change.
+    let fixed = LINKED.replace("strict = true", "strict = true, merge = \"immutable\"");
+    // Two parts, then a circle through all of them, then each pointing at the next.
+    let at: [fn(usize) -> Option<usize>; 3] = [
+        |i| [(50, 150), (150, 50)].iter().find(|(a, _)| *a == i).map(|(_, b)| *b),
+        |i| Some((i + 100) % 1_000),
+        |i| Some(i + 100).filter(|i| *i < 1_000),
+    ];
+    for (schema, at, n) in
+        [LINKED, &fixed].into_iter().flat_map(|s| [(s, at[0], 200), (s, at[1], 1_000), (s, at[2], 1_000)])
+    {
+        let (mut w, _, to) = two_spaces(schema, SpaceMode::Readable, None).await;
+        let ids: Vec<_> = (0..n as u64).map(teisync_foundation::RecordId::new_v7).collect();
+        let s = &mut w.devs[0].store;
+        for part in (0..n).collect::<Vec<_>>().chunks(100) {
+            s.write(to, |x| {
+                x.mutation(teisync_store::IMPORT_MUTATION, 1, Value::Null);
+                part.iter().try_for_each(|&i| {
+                    let next = at(i).map_or(Value::Null, |to| points_at(ids[to]));
+                    x.create_with_id("note", ids[i], [("body", "a guest's".into()), ("next", next)])
+                })
+            })
+            .unwrap();
+        }
+        // What the app wrote on one since goes after it.
+        s.write(to, |x| x.set("note", ids[7], "body", "edited")).unwrap();
+        w.act(0, Event::LocalWrite(to)).await;
+        let s = &mut w.devs[0].store;
+        assert_eq!((s.pending(to, 1).unwrap(), refusals(s)), (vec![], vec![]));
+        for (i, id) in ids.iter().enumerate() {
+            let want = at(i).map_or(Value::Null, |to| points_at(ids[to]));
+            assert_eq!(next(s, to, *id), want, "note {i}");
+        }
+        assert_eq!(body(s, to, ids[7]), "edited".into());
+        s.write(to, |x| x.set("note", ids[8], "body", "last")).unwrap();
+        let used = s.pending(to, 1).unwrap()[0].device_seq.0;
+        assert!(used <= 40, "{n} notes took {used} changes");
+    }
+}
+
+/// Another device of the account moved the same records and edited them there, while this one was offline with an older
+/// build's change that is too large: written again in parts, it brings nothing back that they changed since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_written_again_leaves_later_edits_of_other_devices_alone() {
+    let (mut w, from, to) = World::two_devices(LINKED).await;
+    let ids = linked_notes(&mut w.devs[0].store, from, 150, 8 << 10);
+    w.act(0, Event::LocalWrite(from)).await;
+    assert_eq!(w.devs[1].store.list(from, "note", false).unwrap().len(), 150);
+    w.disconnect(0);
+    w.devs[0]
+        .store
+        .write(to, |x| {
+            x.mutation(teisync_store::LEAVE_MUTATION, 1, Value::from(to.to_string()));
+            ids.iter().enumerate().try_for_each(|(i, id)| {
+                let next = ids.get(i + 1).map_or(Value::Null, |t| points_at(*t));
+                x.create_with_id("note", *id, [("body", kib("x", 8)), ("next", next)])
+            })
+        })
+        .unwrap();
+    w.later(60_000);
+    w.copy(1, from, to, |_, _| ());
+    assert_eq!(w.mark(1, from, to).await, (150, 0));
+    w.later(60_000);
+    w.devs[1]
+        .store
+        .write(to, |x| {
+            x.set("note", ids[3], "body", "their later edit")?;
+            x.set("note", ids[4], "next", Value::Null)?;
+            // Nothing points at the first one.
+            x.delete("note", ids[0])
+        })
+        .unwrap();
+    w.act(1, Event::LocalWrite(to)).await;
+    w.reconnect(0).await;
+    for i in [0, 1, 0, 1] {
+        w.later(60_000);
+        w.act(i, Event::Tick).await;
+    }
+    for d in &w.devs {
+        let s = &d.store;
+        assert_eq!((refusals(s), s.pending(to, 10).unwrap()), (vec![], vec![]));
+        assert_eq!(body(s, to, ids[3]), "their later edit".into());
+        assert_eq!(next(s, to, ids[4]), Value::Null);
+        assert!(s.get(to, "note", ids[0]).unwrap().unwrap().deleted, "still in Trash");
+        assert_eq!((body(s, to, ids[6]), next(s, to, ids[6])), (kib("x", 8), points_at(ids[7])));
+    }
+}
+
+/// A part goes again whatever became of its records meanwhile: edits of copies made before, too large together for a
+/// server with a small limit, and an older build's change of which the person edited one record in the target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_with_records_edited_since_goes_again_too() {
+    for import in [false, true] {
+        let (mut w, team, to) = two_spaces(LINKED, SpaceMode::Readable, Some(64 << 10)).await;
+        let from = if import { w.devs[0].store.create_local_space("guest").unwrap() } else { team };
+        let ids = linked_notes(&mut w.devs[0].store, from, 20, 10);
+        w.act(0, Event::LocalWrite(from)).await;
+        for round in 0..2 {
+            if round == 1 {
+                w.later(1000);
+                for id in &ids {
+                    w.devs[0].store.write(from, |x| x.set("note", *id, "body", kib("n", 8))).unwrap();
+                }
+                w.devs[0].store.write(from, |x| x.create("note", [("body", "new".into())])).unwrap();
+                w.act(0, Event::LocalWrite(from)).await;
+            }
+            if import {
+                w.devs[0].store.import_local(from, to).unwrap();
+            } else {
+                w.copy(0, from, to, |_, _| ());
+            }
+            w.act(0, Event::LocalWrite(to)).await;
+            assert_eq!(refusals(&w.devs[0].store), [], "import {import}, round {round}");
+        }
+        let s = &w.devs[0].store;
+        assert!(ids.iter().all(|id| body(s, to, *id) == kib("n", 8)), "import {import}");
+        assert_eq!(s.list(to, "note", false).unwrap().len(), 21);
+    }
+
+    for mutation in [teisync_store::IMPORT_MUTATION, teisync_store::LEAVE_MUTATION] {
+        let (mut w, _, to) = two_spaces(LINKED, SpaceMode::Readable, None).await;
+        let s = &mut w.devs[0].store;
+        let ids: Vec<_> = (0..100).map(teisync_foundation::RecordId::new_v7).collect();
+        s.write(to, |x| {
+            x.mutation(mutation, 1, Value::Null);
+            ids.iter().try_for_each(|id| x.create_with_id("note", *id, [("body", kib("x", 12))]))
+        })
+        .unwrap();
+        s.write(to, |x| x.set("note", ids[0], "more", "hi")).unwrap();
+        // A note of the person's own that points at one of them, by a mutation of the app.
+        let (own, _) = s
+            .write(to, |x| {
+                x.mutation("note.link", 3, Value::from("args"));
+                x.create("note", [("body", kib("x", 12)), ("next", points_at(ids[99]))])
+            })
+            .unwrap();
+        w.act(0, Event::LocalWrite(to)).await;
+        let s = &w.devs[0].store;
+        assert_eq!((refusals(s), s.pending(to, 10).unwrap()), (vec![], vec![]));
+        assert_eq!(next(s, to, own), points_at(ids[99]));
+        let call = w.stored_bodies(to).await.iter().find_map(|b| {
+            let cs: teisync_merge::ChangeSet = postcard::from_bytes(b).unwrap();
+            cs.mutation.filter(|m| m.name == "note.link")
+        });
+        assert_eq!(call.map(|m| (m.version, m.args)), Some((3, Value::from("args"))));
+        let rows = s.list(to, "note", false).unwrap();
+        assert_eq!(rows.len(), 101);
+        assert!(rows.iter().all(|r| r.created.is_some() && r.get("body") == kib("x", 12)));
+        assert_eq!(s.get(to, "note", ids[0]).unwrap().unwrap().get("more"), "hi".into());
+    }
+}
+
+/// Records whose strict refs form a circle larger than a server with a small limit takes in one change: all of them
+/// arrive, with their values, refs and author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_circle_too_large_for_a_small_limit_arrives_whole() {
+    for (limit, n, size) in [(128, 4, 50), (128, 8, 50), (64, 40, 20)] {
+        for import in [false, true] {
+            let (mut w, team, to) = two_spaces(LINKED, SpaceMode::Readable, Some(limit << 10)).await;
+            let s = &mut w.devs[0].store;
+            let from = if import { s.create_local_space("guest").unwrap() } else { team };
+            let ids: Vec<_> = (0..n as u64).map(teisync_foundation::RecordId::new_v7).collect();
+            s.write(from, |x| ids.iter().try_for_each(|id| x.create_with_id("note", *id, []))).unwrap();
+            for (i, id) in ids.iter().enumerate() {
+                s.write(from, |x| {
+                    x.set("note", *id, "body", kib("c", size))?;
+                    x.set("note", *id, "next", points_at(ids[(i + 1) % n]))
+                })
+                .unwrap();
+            }
+            w.act(0, Event::LocalWrite(from)).await;
+            if import {
+                w.devs[0].store.import_local(from, to).unwrap();
+            } else {
+                w.copy(0, from, to, |_, _| ());
+            }
+            w.act(0, Event::LocalWrite(to)).await;
+            let s = &w.devs[0].store;
+            let case = format!("import {import}, {n} of {size} KiB, limit {limit} KiB");
+            assert_eq!((refusals(s), s.pending(to, 10).unwrap()), (vec![], vec![]), "{case}");
+            for (i, id) in ids.iter().enumerate() {
+                let row = s.get(to, "note", *id).unwrap().unwrap();
+                assert!(row.created.is_some(), "{case}: note {i} was created");
+                assert_eq!(
+                    (row.get("body"), row.get("next")),
+                    (kib("c", size), points_at(ids[(i + 1) % n])),
+                    "{case}: note {i}"
+                );
+            }
+        }
+    }
+}
+
+/// A move gives back a strict ref an older build cleared in the copy, but not one cleared there since on another
+/// device, which this one hasn't heard of yet: neither for records that left the source nor for those still in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ref_cleared_on_another_device_stays_cleared() {
+    for (cleared, moved) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut w, from, to) = World::two_devices(LINKED).await;
+        let ids = linked_notes(&mut w.devs[0].store, from, 2, 10);
+        w.act(0, Event::LocalWrite(from)).await;
+        for id in &ids {
+            let s = &mut w.devs[0].store;
+            s.write(to, |x| {
+                x.mutation(teisync_store::LEAVE_MUTATION, 1, Value::from(to.to_string()));
+                x.create_with_id("note", *id, [("body", "x".into()), ("next", Value::Null)])
+            })
+            .unwrap();
+            if moved {
+                assert_eq!(s.mark_moved(from, to, &note_refs(&[*id])).unwrap(), 1);
+            }
+            w.act(0, Event::LocalWrite(to)).await;
+            w.act(0, Event::LocalWrite(from)).await;
+        }
+        w.act(1, Event::Tick).await;
+        w.later(60_000);
+        w.disconnect(0);
+        if cleared {
+            w.devs[1].store.write(to, |x| x.set("note", ids[0], "next", Value::Null)).unwrap();
+            w.act(1, Event::LocalWrite(to)).await;
+        }
+        w.later(60_000);
+        w.copy(0, from, to, |_, _| ());
+        let s = &w.devs[0].store;
+        assert_eq!(next(s, to, ids[0]), points_at(ids[1]), "given back as far as this device knows");
+        w.reconnect(0).await;
+        w.act(1, Event::Tick).await;
+        for d in &w.devs {
+            let want = if cleared { Value::Null } else { points_at(ids[1]) };
+            assert_eq!(next(&d.store, to, ids[0]), want, "cleared {cleared}, moved {moved}");
+            assert_eq!((refusals(&d.store), d.store.pending(to, 10).unwrap()), (vec![], vec![]));
+        }
+    }
+}
+
+/// A small random generator: the same moves for a seed every time.
+struct Rand(u64);
+
+impl Rand {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n
+    }
+
+    fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+}
+
+/// [`LINKED`] with a field of every kind that adds up rather than being replaced.
+const TALLIED: &str = r#"
+version = 1
+[collections.note]
+id = 1
+fields = { body = { tag = 1, type = "text" }, next = { tag = 2, type = "ref<note>", strict = true }, more = { tag = 3, type = "text" }, likes = { tag = 4, type = "i64", merge = "counter" }, tags = { tag = 5, type = "set<text>", merge = "set" }, votes = { tag = 6, type = "map<i64>", merge = "map<counter>" }, marks = { tag = 7, type = "map<set<text>>", merge = "map<set>" } }
+"#;
+
+/// What a note of [`TALLIED`] has counted and collected.
+#[derive(Clone, PartialEq, Debug, Default)]
+struct Tallies {
+    likes: i64,
+    tags: BTreeSet<String>,
+    votes: BTreeMap<String, i64>,
+    marks: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Tallies {
+    /// Those `row` shows; one that is zero or empty is left out.
+    fn of(row: &teisync_store::Row) -> Self {
+        let map = |field| match row.get(field) {
+            Value::Map(m) => m,
+            _ => BTreeMap::new(),
+        };
+        let int = |v: &Value| if let Value::I64(n) = v { *n } else { 0 };
+        let texts = |v: &Value| match v {
+            Value::List(l) => {
+                l.iter().map(|v| if let Value::Text(t) = v { t.clone() } else { String::new() }).collect()
+            }
+            _ => BTreeSet::new(),
+        };
+        Self {
+            likes: int(&row.get("likes")),
+            tags: texts(&row.get("tags")),
+            votes: map("votes").iter().map(|(k, v)| (k.clone(), int(v))).collect(),
+            marks: map("marks").iter().map(|(k, v)| (k.clone(), texts(v))).collect(),
+        }
+        .tidy()
+    }
+
+    fn tidy(mut self) -> Self {
+        self.votes.retain(|_, n| *n != 0);
+        self.marks.retain(|_, m| !m.is_empty());
+        self
+    }
+}
+
+/// An element of a note: the note, the key of `marks` it is under (`None`: it is one of `tags`), and its name.
+type Elem = (usize, Option<&'static str>, String);
+
+struct Gone {
+    space: SpaceId,
+    elem: Elem,
+}
+
+/// A random move ([`random_moves_keep_every_records_newest_values`]): the first device moves the records, both write in
+/// both spaces meanwhile. What each note's newest write left it with, wherever it was made.
+struct RandomMove {
+    w: World,
+    rand: Rand,
+    from: SpaceId,
+    to: SpaceId,
+    db: std::path::PathBuf,
+    rings: Vec<Arc<MemoryKeyring>>,
+    ids: Vec<teisync_foundation::RecordId>,
+    text: Vec<String>,
+    next: Vec<Option<usize>>,
+    more: Vec<Option<String>>,
+    tallies: Vec<Tallies>,
+    /// Those put in Trash in the target, and not written in the source since.
+    trashed: Vec<bool>,
+    /// How many elements were added, each under a name of its own.
+    elems: usize,
+    /// A space the notes may have been in before the move.
+    third: SpaceId,
+    /// Elements taken away, which may be added again in the space they were taken away in.
+    gone: Vec<Gone>,
+    /// Those taken away on a copy: what the source does to them after that isn't told apart from the copy's own.
+    off: BTreeSet<Elem>,
+    /// Those added again on a copy, which stay there whatever the source does.
+    back: BTreeSet<Elem>,
+    /// Notes with a copy this device knows nothing about. It gets the source's counts and the elements it lacks, as from
+    /// older builds, so nobody writes on it, or takes an element out in the source.
+    unknown: Vec<bool>,
+    /// The device that does the moving. The second does while the first is away.
+    lead: usize,
+    /// Notes the first device counted on in the source, or took an element out of, before it went away, and the source
+    /// didn't hear of it in time: a count may be lowered again then, and the element stay.
+    loose: BTreeSet<usize>,
+    /// The most KiB of text.
+    kib: usize,
+}
+
+impl Drop for RandomMove {
+    fn drop(&mut self) {
+        for i in 0..2 {
+            drop(TempDb(self.path(i)));
+        }
+    }
+}
+
+impl RandomMove {
+    async fn new(seed: u64) -> Self {
+        let mut rand = Rand(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let private = rand.one_in(3);
+        let limit = [None, None, Some(256 << 10), Some(128 << 10)][rand.below(4)].filter(|_| !private);
+        let account = AccountId::new_random();
+        let mut w = World::with_schema(&[account, account], TALLIED).await;
+        if let Some(n) = limit {
+            let mut config = teisync_server_core::Config::default();
+            config.limits.max_change_bytes = n;
+            let schema = Arc::new(Schema::from_toml(TALLIED).unwrap());
+            w.server = Server::new(w.server.store().clone(), Some(schema), Arc::new(Wall(w.clock.clone())))
+                .with_config(config);
+        }
+        let mode = if private { SpaceMode::Private } else { SpaceMode::Readable };
+        let admin = || vec![Member { account, role: ROLE_ADMIN, state: MemberState::Active }];
+        let (from, to) = (w.space(mode, admin()).await, w.space(mode, admin()).await);
+        let third = w.space(mode, admin()).await;
+        let n = 20 + rand.below(300);
+        let kib = [0, 0, 2, 8, 30][rand.below(5)].min(if n > 150 { 4 } else { 30 });
+        let mut m = Self {
+            w,
+            from,
+            to,
+            db: std::env::temp_dir().join(format!("teisync-moves-{}", uuid::Uuid::new_v4())),
+            rings: vec![],
+            ids: (0..n as u64).map(teisync_foundation::RecordId::new_v7).collect(),
+            text: vec![String::new(); n],
+            next: vec![None; n],
+            more: vec![None; n],
+            tallies: vec![Tallies::default(); n],
+            trashed: vec![false; n],
+            elems: 0,
+            third,
+            gone: vec![],
+            off: BTreeSet::new(),
+            back: BTreeSet::new(),
+            unknown: vec![false; n],
+            lead: 0,
+            loose: BTreeSet::new(),
+            kib,
+            rand,
+        };
+        for i in 0..2 {
+            m.w.devs[i].store = m.open(i);
+        }
+        if private {
+            let keys = [from, to, third].map(|space| (space, EpochKey::generate(space, 1).unwrap()));
+            m.rings = m.w.private_spaces(&keys.each_ref().map(|(space, key)| (*space, key)), &[true, true]).await;
+        }
+        let named: Vec<_> = m.w.devs.iter().map(|d| (d.store.device_id(), account)).collect();
+        for i in 0..2 {
+            for space in [from, to, third] {
+                m.w.devs[i].store.set_authors(space, &named, &[]).unwrap();
+            }
+            m.w.act(i, Event::Start).await;
+        }
+        for i in 0..n {
+            m.text[i] = m.words("first");
+            let body = m.text[i].clone();
+            m.write(0, from, |x, ids| x.create_with_id("note", ids[i], [("body", body.into())]));
+            if m.rand.one_in(2) {
+                m.tally(0, from, i);
+            }
+        }
+        for i in 0..n {
+            if !m.rand.one_in(3) {
+                m.point(0, from, i);
+            }
+        }
+        m.sync().await;
+        m
+    }
+
+    fn path(&self, i: usize) -> std::path::PathBuf {
+        self.db.with_extension(i.to_string())
+    }
+
+    fn open(&self, i: usize) -> Store {
+        let schema = Arc::new(Schema::from_toml(TALLIED).unwrap());
+        Store::open(self.path(i), schema, Arc::new(Wall(self.w.clock.clone()))).unwrap()
+    }
+
+    /// The app was killed and starts again.
+    async fn restart(&mut self, i: usize) {
+        self.w.disconnect(i);
+        // Closed before it is opened again.
+        let schema = self.w.devs[i].store.shared_schema();
+        self.w.devs[i].store = Store::open_in_memory(schema, Arc::new(Wall(self.w.clock.clone()))).unwrap();
+        self.w.devs[i].store = self.open(i);
+        let engine = SyncEngine::new(i as u64 + 1);
+        self.w.devs[i].engine = match self.rings.get(i) {
+            Some(ring) => engine.with_keyring(ring.clone()),
+            None => engine,
+        };
+        self.w.devs[i].online = true;
+        self.w.devs[i].server = ServerCodec::new();
+        self.w.act(i, Event::Start).await;
+    }
+
+    async fn sync(&mut self) {
+        for i in [0, 1, 0, 1] {
+            self.w.later(60_000);
+            if !self.w.devs[i].online {
+                self.w.reconnect(i).await;
+            }
+            for space in [self.from, self.to, self.third] {
+                self.w.act(i, Event::LocalWrite(space)).await;
+                self.w.act(i, Event::CatchUp(space)).await;
+            }
+        }
+    }
+
+    fn words(&mut self, what: &str) -> String {
+        format!("{what} {}", "x".repeat(self.rand.below(self.kib + 1) << 10))
+    }
+
+    fn write(
+        &mut self,
+        i: usize,
+        space: SpaceId,
+        f: impl FnOnce(
+            &mut teisync_store::Writer<'_>,
+            &[teisync_foundation::RecordId],
+        ) -> Result<(), teisync_store::StoreError>,
+    ) {
+        // Every write is newer than those before it, on either device.
+        self.w.later(1);
+        let ids = &self.ids;
+        self.w.devs[i].store.write(space, |x| f(x, ids)).unwrap();
+    }
+
+    fn live(&self, i: usize, space: SpaceId, n: usize) -> bool {
+        self.w.devs[i].store.get(space, "note", self.ids[n]).unwrap().is_some_and(|r| !r.deleted)
+    }
+
+    /// Whether nothing ever points at a note, so it may go to Trash.
+    fn apart(n: usize) -> bool {
+        n.is_multiple_of(7)
+    }
+
+    /// Before the move the notes go to the target, on to a third space and back to the source, and are counted on in
+    /// each. Either device takes them, now and then from where the other has yet to write their tombstones.
+    async fn trip(&mut self) {
+        let me = teisync_store::Author::Account(self.w.devs[0].account);
+        let mut late: Option<(usize, SpaceId, SpaceId)> = None;
+        for (a, b) in [(self.from, self.to), (self.to, self.third), (self.third, self.from)] {
+            for _ in 0..self.rand.below(2 * self.ids.len()) {
+                let n = self.rand.below(self.ids.len());
+                self.tally(0, a, n);
+            }
+            self.sync().await;
+            let i = late.map_or_else(|| self.rand.below(2), |(other, ..)| 1 - other);
+            let leaves = b != self.from && late.is_none() && self.rand.one_in(2);
+            for _ in 0..3 {
+                self.w.later(1);
+                self.w.copy(i, a, b, |_, _| ());
+                self.w.later(1);
+                if !leaves {
+                    assert_eq!(self.w.mark(i, a, b).await.1, 0);
+                }
+            }
+            if leaves {
+                late = Some((i, a, b));
+            } else {
+                assert_eq!(self.w.devs[i].store.left_to_move(a, b, me).unwrap(), 0);
+                if let Some((i, a, b)) = late.take() {
+                    self.w.later(1);
+                    assert_eq!(self.w.mark(i, a, b).await.1, 0);
+                    assert_eq!(self.w.devs[i].store.left_to_move(a, b, me).unwrap(), 0);
+                }
+            }
+            self.sync().await;
+        }
+        (self.gone, self.off, self.back) = Default::default();
+    }
+
+    /// The first device copies what it just wrote, and its connection ends between the copies and those writes. The
+    /// second, which has read both logs, goes on with the move until the first is back.
+    async fn hand_over(&mut self) {
+        use teisync_merge::Op::{MapSetAdd, SetAdd};
+
+        let (from, to) = (self.from, self.to);
+        self.sync().await;
+        for _ in 0..self.rand.below(20) {
+            let n = self.rand.below(self.ids.len());
+            if self.live(0, from, n) {
+                self.trashed[n] = false;
+                self.tally(0, from, n);
+            }
+        }
+        self.w.later(1);
+        self.w.copy(0, from, to, |_, _| ());
+        self.w.act(0, Event::LocalWrite(to)).await;
+        let s = &self.w.devs[0].store;
+        let (sent, unheard) = (s.pending(to, 1).unwrap().is_empty(), s.pending(from, 1_000).unwrap());
+        if !sent || s.refused_copies(from, to).unwrap() > 0 {
+            return;
+        }
+        let counts = unheard.iter().flat_map(|cs| &cs.ops).filter(|op| !matches!(op, SetAdd { .. } | MapSetAdd { .. }));
+        let loose: BTreeSet<_> = counts.filter_map(teisync_merge::Op::record).collect();
+        self.loose.extend((0..self.ids.len()).filter(|n| loose.contains(&self.ids[*n])));
+        self.w.disconnect(0);
+        self.lead = 1;
+        for _ in 0..=self.rand.below(3) {
+            self.w.act(1, Event::CatchUp(from)).await;
+            self.w.act(1, Event::CatchUp(to)).await;
+            self.round().await;
+        }
+        self.lead = 0;
+        self.sync().await;
+    }
+
+    /// The app writes a few notes in the target, the first under note `n` and each under the one before.
+    fn chain(&mut self, n: usize) {
+        let mut under = n;
+        for _ in 0..=self.rand.below(4) {
+            let at = self.ids.len();
+            self.ids.push(teisync_foundation::RecordId::new_v7(10_000 + at as u64));
+            let text = self.words("typed");
+            self.text.push(text.clone());
+            self.next.push(Some(under));
+            self.more.push(None);
+            self.tallies.push(Tallies::default());
+            self.trashed.push(false);
+            self.unknown.push(false);
+            self.write(0, self.to, |x, ids| {
+                x.create_with_id("note", ids[at], [("body", text.into()), ("next", points_at(ids[under]))])
+            });
+            if !Self::apart(at) {
+                under = at;
+            }
+        }
+    }
+
+    /// Adds an element again that was taken away. Both devices know of that, so the add comes after it.
+    async fn again(&mut self, i: usize) {
+        if self.gone.is_empty() {
+            return;
+        }
+        let Gone { space, elem } = self.gone.swap_remove(self.rand.below(self.gone.len()));
+        for d in 0..2 {
+            self.w.act(d, Event::LocalWrite(space)).await;
+        }
+        let (n, key, name) = elem.clone();
+        for d in 0..2 {
+            let row = self.w.devs[d].store.get(space, "note", self.ids[n]).unwrap();
+            let Some(has) = row.filter(|r| !r.deleted).map(|r| Tallies::of(&r)) else { return };
+            if key.map_or(Some(&has.tags), |k| has.marks.get(k)).is_some_and(|m| m.contains(&name)) {
+                return;
+            }
+        }
+        let t = &mut self.tallies[n];
+        key.map_or(&mut t.tags, |k| t.marks.entry(k.into()).or_default()).insert(name.clone());
+        if space == self.from {
+            self.trashed[n] = false;
+        } else {
+            self.back.insert(elem);
+        }
+        self.write(i, space, |x, ids| match key {
+            None => x.set_add("note", ids[n], "tags", name),
+            Some(key) => x.map_set_add("note", ids[n], "marks", key, name),
+        });
+        self.w.act(i, Event::LocalWrite(space)).await;
+    }
+
+    /// An element of note `n` shown in `space` was taken away there.
+    fn took(&mut self, space: SpaceId, elem: Elem) {
+        if space == self.to {
+            self.gone.retain(|g| g.elem != elem);
+            self.off.insert(elem.clone());
+        }
+        if space == self.to || !self.off.contains(&elem) {
+            self.gone.push(Gone { space, elem });
+        }
+    }
+
+    /// Counts something on a note, or adds or takes away an element that shows there.
+    fn tally(&mut self, i: usize, space: SpaceId, n: usize) {
+        let shown = Tallies::of(&self.w.devs[i].store.get(space, "note", self.ids[n]).unwrap().unwrap());
+        let (key, delta) = (["a", "b"][self.rand.below(2)], [-2, 1, 3][self.rand.below(3)]);
+        self.elems += 1;
+        let new = format!("e{}", self.elems);
+        let kind = self.rand.below(6);
+        let t = &mut self.tallies[n];
+        let marks = t.marks.entry(key.into()).or_default();
+        match kind {
+            0 => {
+                t.likes += delta;
+                self.write(i, space, |x, ids| x.add("note", ids[n], "likes", delta));
+            }
+            1 => {
+                *t.votes.entry(key.into()).or_default() += delta;
+                self.write(i, space, |x, ids| x.map_add("note", ids[n], "votes", key, delta));
+            }
+            2 => {
+                t.tags.insert(new.clone());
+                self.write(i, space, |x, ids| x.set_add("note", ids[n], "tags", new));
+            }
+            3 => {
+                marks.insert(new.clone());
+                self.write(i, space, |x, ids| x.map_set_add("note", ids[n], "marks", key, new));
+            }
+            4 => {
+                let Some(old) = shown.tags.first().filter(|_| !self.unknown[n]) else { return };
+                let elem = (n, None, old.clone());
+                if space == self.from && self.back.contains(&elem) {
+                    return;
+                }
+                t.tags.remove(old);
+                self.took(space, elem);
+                self.write(i, space, |x, ids| x.set_remove("note", ids[n], "tags", old.clone()));
+            }
+            _ => {
+                let Some(old) = shown.marks.get(key).and_then(BTreeSet::first).filter(|_| !self.unknown[n]) else {
+                    return;
+                };
+                let elem = (n, Some(key), old.clone());
+                if space == self.from && self.back.contains(&elem) {
+                    return;
+                }
+                marks.remove(old);
+                self.took(space, elem);
+                self.write(i, space, |x, ids| x.map_set_remove("note", ids[n], "marks", key, old.clone()));
+            }
+        }
+    }
+
+    /// Points a note at another that is live beside it, or at none.
+    fn point(&mut self, i: usize, space: SpaceId, n: usize) {
+        let at = Some(self.rand.below(self.ids.len()))
+            .filter(|at| *at != n && !Self::apart(*at) && self.live(i, space, *at));
+        self.next[n] = at;
+        self.write(i, space, |x, ids| x.set("note", ids[n], "next", at.map_or(Value::Null, |at| points_at(ids[at]))));
+    }
+
+    /// A few writes of either device in either space, some while offline; now and then a copy goes to Trash. Those of
+    /// the second in the source are made online: an edit from before a copy that arrives after it is a later write's
+    /// loss, as any two offline writes are. So is what it puts in Trash.
+    async fn edit(&mut self) {
+        for _ in 0..self.rand.below(6) {
+            let (i, n) = (self.lead.max(self.rand.below(2)), self.rand.below(self.ids.len()));
+            let from = self.rand.one_in(2);
+            let space = if from { self.from } else { self.to };
+            let online = self.w.devs[0].online && self.w.devs[1].online;
+            if from && i == 1 && self.lead == 0 && !(online && self.live(0, space, n)) {
+                continue;
+            }
+            if online && self.rand.one_in(4) {
+                self.again(i).await;
+            }
+            if !from && i == 0 && self.live(0, space, n) && !Self::apart(n) && self.rand.one_in(8) {
+                self.chain(n);
+                continue;
+            }
+            if !from && self.unknown[n] {
+                continue;
+            }
+            let mut told = from;
+            if self.live(i, space, n) {
+                if from {
+                    self.trashed[n] = false;
+                }
+                match self.rand.below(8) {
+                    0 => self.point(i, space, n),
+                    3..=5 => self.tally(i, space, n),
+                    6 if !from && Self::apart(n) && (i == 0 || online) => {
+                        self.trashed[n] = true;
+                        self.write(i, space, |x, ids| x.delete("note", ids[n]));
+                        told = true;
+                    }
+                    1 => {
+                        self.more[n] = Some(self.words("more"));
+                        let more = self.more[n].clone().map(Value::from).unwrap_or_default();
+                        self.write(i, space, |x, ids| x.set("note", ids[n], "more", more));
+                    }
+                    _ => {
+                        self.text[n] = self.words("edited");
+                        let body = Value::from(self.text[n].clone());
+                        self.write(i, space, |x, ids| x.set("note", ids[n], "body", body));
+                    }
+                }
+            } else if from
+                && i == 0
+                && self.w.devs[0].store.get(space, "note", self.ids[n]).unwrap().is_some()
+                && self.live(0, self.to, n)
+                && self.rand.one_in(4)
+            {
+                // An editor still open on a note that has left.
+                self.text[n] = self.words("late");
+                let body = Value::from(self.text[n].clone());
+                self.write(0, space, |x, ids| x.set("note", ids[n], "body", body));
+            }
+            if self.w.devs[i].online && (i == 1 && told || self.rand.one_in(2)) {
+                self.w.act(i, Event::LocalWrite(space)).await;
+            }
+        }
+    }
+
+    /// An older build's copies, unsent: records in the order they were made, up to 200 in a change whatever their size,
+    /// with null for a ref to one of a later change.
+    fn old_parts(&mut self) {
+        let to = self.to;
+        let n = self.ids.len();
+        for part in (0..n).collect::<Vec<_>>().chunks(200).take(1 + self.rand.below(2)) {
+            let (text, next, tallies) = (self.text.clone(), self.next.clone(), self.tallies.clone());
+            let last = part[part.len() - 1];
+            self.write(0, to, |x, ids| {
+                x.mutation(teisync_store::LEAVE_MUTATION, 1, Value::from(to.to_string()));
+                part.iter().try_for_each(|&i| {
+                    let next = next[i].filter(|t| *t <= last).map_or(Value::Null, |t| points_at(ids[t]));
+                    let texts = |t: &BTreeSet<String>| Value::List(t.iter().cloned().map(Value::from).collect());
+                    let Tallies { likes, tags, votes, marks } = tallies[i].clone().tidy();
+                    let votes = Value::Map(votes.into_iter().map(|(k, n)| (k, n.into())).collect());
+                    let marks = Value::Map(marks.iter().map(|(k, m)| (k.clone(), texts(m))).collect());
+                    let fields = [
+                        ("body", text[i].clone().into()),
+                        ("next", next),
+                        ("likes", likes.into()),
+                        ("tags", texts(&tags)),
+                        ("votes", votes),
+                        ("marks", marks),
+                    ];
+                    x.create_with_id("note", ids[i], fields)
+                })
+            });
+            // An older build didn't keep what its copies brought.
+            if self.rand.one_in(2) {
+                self.database(0).execute_batch("DELETE FROM _ts_brought").unwrap();
+                self.unknown[..=last].fill(true);
+            }
+        }
+    }
+
+    /// Another connection to a device's database.
+    fn database(&self, i: usize) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.path(i)).unwrap()
+    }
+
+    /// The first device connects, and its database fails for good at some write, if it gets that far. What failed is
+    /// made good when it connects again.
+    async fn reconnect_and_fail(&mut self) {
+        let db = self.database(0);
+        let names = |sql: &str| -> Vec<String> {
+            db.prepare(sql).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+        };
+        let left = self.rand.below(120);
+        db.execute_batch(&format!("CREATE TABLE fault (n); INSERT INTO fault VALUES ({left})")).unwrap();
+        for table in names("SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 4) = '_ts_'") {
+            for what in ["INSERT", "UPDATE", "DELETE"] {
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER fault_{what}_{table} BEFORE {what} ON {table} BEGIN \
+                     UPDATE fault SET n = n - 1; SELECT RAISE(ABORT, 'no more') FROM fault WHERE n < 0; END"
+                ))
+                .unwrap();
+            }
+        }
+        self.w.devs[0].fault = Some(false);
+        self.w.reconnect(0).await;
+        self.w.devs[0].fault = None;
+        for name in names("SELECT name FROM sqlite_master WHERE type = 'trigger' AND substr(name, 1, 6) = 'fault_'") {
+            db.execute_batch(&format!("DROP TRIGGER {name}")).unwrap();
+        }
+        db.execute_batch("DROP TABLE fault").unwrap();
+    }
+
+    /// Notes the app imported into the target before it was updated, unsent: in the order they were made, 100 in a
+    /// change whatever their size, with refs to one another across the changes.
+    fn old_import(&mut self) {
+        let (to, first, n) = (self.to, self.ids.len(), 100 + self.rand.below(200));
+        self.ids.extend((0..n as u64).map(|i| teisync_foundation::RecordId::new_v7(1_000 + i)));
+        for i in first..first + n {
+            let text = self.words("guest");
+            self.text.push(text);
+            let at = Some(first + self.rand.below(n)).filter(|at| *at != i && !Self::apart(*at));
+            self.next.push(at);
+            self.more.push(None);
+            self.tallies.push(Tallies { likes: self.rand.below(3) as i64, ..Tallies::default() });
+            self.trashed.push(false);
+            self.unknown.push(false);
+        }
+        for part in (first..first + n).collect::<Vec<_>>().chunks(100) {
+            let (text, next, tallies) = (self.text.clone(), self.next.clone(), self.tallies.clone());
+            self.write(0, to, |x, ids| {
+                x.mutation(teisync_store::IMPORT_MUTATION, 1, Value::Null);
+                part.iter().try_for_each(|&i| {
+                    let next = next[i].map_or(Value::Null, |t| points_at(ids[t]));
+                    let likes = tallies[i].likes.into();
+                    x.create_with_id(
+                        "note",
+                        ids[i],
+                        [("body", text[i].clone().into()), ("next", next), ("likes", likes)],
+                    )
+                })
+            });
+        }
+    }
+
+    /// One round of `Client::leave_with` on the device that leads, with writes and stops in between. Whether nothing is
+    /// left.
+    async fn round(&mut self) -> bool {
+        let (from, to, lead) = (self.from, self.to, self.lead);
+        let me = teisync_store::Author::Account(self.w.devs[lead].account);
+        let records = self.w.devs[lead].store.records_created_by(from, me).unwrap();
+        for chunk in self.w.devs[lead].store.move_chunks(from, to, &records).unwrap() {
+            self.w.later(1);
+            self.w.devs[lead].store.copy_records(from, to, &chunk).unwrap();
+            if self.rand.one_in(3) {
+                self.edit().await;
+            }
+            if self.rand.one_in(8) {
+                return false;
+            }
+        }
+        self.w.later(1);
+        self.w.devs[lead].store.finish_moved(from, to, me).unwrap();
+        if self.rand.one_in(3) {
+            self.edit().await;
+        }
+        if !self.w.devs[lead].online {
+            return false;
+        }
+        self.w.act(lead, Event::LocalWrite(to)).await;
+        self.w.act(lead, Event::CatchUp(to)).await;
+        let s = &self.w.devs[lead].store;
+        if s.refused_copies(from, to).unwrap() > 0 || !s.pending(to, 1).unwrap().is_empty() {
+            return false;
+        }
+        for chunk in records.chunks(teisync_store::LEAVE_CHUNK) {
+            self.w.later(1);
+            self.w.devs[lead].store.mark_moved_of(from, to, me, chunk).unwrap();
+            if self.rand.one_in(3) {
+                self.edit().await;
+            }
+        }
+        self.w.act(lead, Event::LocalWrite(from)).await;
+        self.w.act(lead, Event::CatchUp(from)).await;
+        let s = &self.w.devs[lead].store;
+        let refused = s.refused_copies(from, to).unwrap() + s.refused_marks(from, to).unwrap();
+        s.left_to_move(from, to, me).unwrap() + refused == 0
+    }
+
+    /// What is wrong at the end, for each device.
+    fn wrong(&self) -> Vec<String> {
+        let mut wrong = vec![];
+        for (d, dev) in self.w.devs.iter().enumerate() {
+            let left = dev.store.list(self.from, "note", false).unwrap().len();
+            if left > 0 {
+                wrong.push(format!("device {d}: {left} left behind"));
+            }
+            for (i, id) in self.ids.iter().enumerate() {
+                let Some(row) = dev.store.get(self.to, "note", *id).unwrap().filter(|r| !r.deleted) else {
+                    if !self.trashed[i] {
+                        wrong.push(format!("device {d}: note {i} is missing"));
+                    }
+                    continue;
+                };
+                if self.trashed[i] {
+                    wrong.push(format!("device {d}: note {i} came out of Trash"));
+                    continue;
+                }
+                let (got, want) = (Tallies::of(&row), self.tallies[i].clone().tidy());
+                if got != want && !self.loose.contains(&i) {
+                    wrong.push(format!("device {d}: note {i} has {got:?}, not {want:?}"));
+                }
+                let same = [
+                    ("body", self.text[i].clone().into()),
+                    ("next", self.next[i].map_or(Value::Null, |t| points_at(self.ids[t]))),
+                    ("more", self.more[i].clone().map(Value::from).unwrap_or_default()),
+                ];
+                wrong.extend(
+                    same.iter()
+                        .filter(|(field, want)| row.get(field) != *want)
+                        .map(|(field, _)| format!("device {d}: {field} of note {i}")),
+                );
+                if row.created.is_none() {
+                    wrong.push(format!("device {d}: note {i} has no author"));
+                }
+            }
+            wrong.extend(refusals(&dev.store).into_iter().map(|r| format!("device {d}: {r:?}")));
+        }
+        wrong
+    }
+}
+
+/// Random moves: two devices of the account write in both spaces at every step, an older build's changes wait in the
+/// outbox (copies it may know nothing about, or an import whose refs cross them) with what the app wrote under them, or
+/// the notes went round by a third space before, devices go offline and are restarted, the move stops halfway and
+/// goes on, now and then by the other device; with the default limit and lower ones, readable and private. In the end every record is live in the target
+/// alone, or in Trash there if it was put there last, with the newest of what was written to it anywhere and everything
+/// counted and collected once. `MOVE_SEEDS=1-500` runs others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn random_moves_keep_every_records_newest_values() {
+    let seeds = std::env::var("MOVE_SEEDS").unwrap_or("1-12".into());
+    let (first, last) = seeds.split_once('-').unwrap();
+    let mut bad = vec![];
+    for seed in first.parse::<u64>().unwrap()..=last.parse().unwrap() {
+        let mut m = RandomMove::new(seed).await;
+        let trip = m.rand.one_in(4);
+        if trip {
+            m.trip().await;
+        } else if m.rand.one_in(2) {
+            m.w.disconnect(0);
+            m.old_parts();
+        }
+        if m.rand.one_in(3) {
+            m.w.disconnect(0);
+            m.old_import();
+        }
+        if !m.w.devs[0].online && m.rand.one_in(2) {
+            let n = m.rand.below(m.ids.len());
+            if !RandomMove::apart(n) && m.live(0, m.to, n) {
+                m.chain(n);
+            }
+        }
+        for _ in 0..12 {
+            m.edit().await;
+            // (The other device knows nothing of what a record had that came back.)
+            if !trip && m.rand.one_in(8) {
+                m.hand_over().await;
+            }
+            let i = m.rand.below(2);
+            match m.rand.below(6) {
+                0 => m.restart(i).await,
+                1 if m.w.devs[i].online => m.w.disconnect(i),
+                _ if i == 0 && !m.w.devs[0].online && m.rand.one_in(2) => m.reconnect_and_fail().await,
+                _ if !m.w.devs[i].online => m.w.reconnect(i).await,
+                _ => {}
+            }
+            // `leave_with` copies nothing before the device is connected and has read both logs.
+            if m.w.devs[0].online {
+                m.w.act(0, Event::CatchUp(m.from)).await;
+                m.w.act(0, Event::CatchUp(m.to)).await;
+                m.round().await;
+            }
+        }
+        m.sync().await;
+        let mut done = false;
+        for _ in 0..40 {
+            if m.round().await {
+                done = true;
+                m.sync().await;
+                let me = teisync_store::Author::Account(m.w.devs[0].account);
+                if m.w.devs[0].store.left_to_move(m.from, m.to, me).unwrap() == 0 {
+                    break;
+                }
+            }
+            m.sync().await;
+        }
+        let wrong = m.wrong();
+        if !done || !wrong.is_empty() {
+            bad.push(format!("seed {seed}: done {done}, {} wrong: {:?}", wrong.len(), &wrong[..wrong.len().min(5)]));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 /// Notes whose title and body are one merge group (design §4.2).

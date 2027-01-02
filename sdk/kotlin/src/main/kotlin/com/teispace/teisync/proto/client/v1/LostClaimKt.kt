@@ -35,7 +35,8 @@ public object LostClaimKt {
 
     /**
      * ```
-     * The change that made it (16 bytes): the id its write returned.
+     * The change that made it (16 bytes): the id its write returned, or a new one if it was refused and went again
+     * (WriteReply.change_id).
      * ```
      *
      * `bytes change_id = 1;`
@@ -49,7 +50,8 @@ public object LostClaimKt {
       }
     /**
      * ```
-     * The change that made it (16 bytes): the id its write returned.
+     * The change that made it (16 bytes): the id its write returned, or a new one if it was refused and went again
+     * (WriteReply.change_id).
      * ```
      *
      * `bytes change_id = 1;`

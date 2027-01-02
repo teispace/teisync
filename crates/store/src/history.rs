@@ -526,7 +526,8 @@ impl Store {
     /// add, once (undoing the change again on this device leaves it alone until the undo is undone). A create or
     /// restore isn't undone while the record holds series chunks its delete would take for good. Undoing the undo
     /// redoes the change. Only records of collections with `history_days` are undone.
-    /// [`StoreError::Unknown`] when the change isn't in any history (never seen here, refused, or pruned).
+    /// [`StoreError::Unknown`] when the change isn't in any history (never seen here, refused, or pruned). Take the id
+    /// from [`Store::history`]: a write that went again after a refusal has a new one.
     pub fn undo(&mut self, change: ChangeId) -> Result<Undone, StoreError> {
         let rows: Vec<UndoRow> = {
             let mut st = self

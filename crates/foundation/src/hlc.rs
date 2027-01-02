@@ -45,7 +45,8 @@ impl Hlc {
     }
 
     /// The next reading after this one at the same or a later time.
-    fn successor(self) -> Self {
+    #[must_use]
+    pub const fn successor(self) -> Self {
         if self.counter() == u16::MAX { Self::new(self.ms() + 1, 0) } else { Self(self.0 + 1) }
     }
 }
