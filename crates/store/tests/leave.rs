@@ -1049,6 +1049,32 @@ fn a_change_refused_over_and_over_is_listed() {
     assert!(s.get(mine, "note", b).unwrap().is_none());
 }
 
+/// On a device that moves nothing: what the app wrote before the change that makes the record it points at goes again
+/// behind that one, with its stamp, and shows all along. Refused there too (the record is in Trash by then), it is
+/// undone and listed, and waits no more.
+#[test]
+fn a_write_refused_again_behind_the_record_it_points_at_is_undone_and_listed() {
+    let (mut s, _, _, mine) = linked();
+    let id = RecordId::new_v7(1);
+    s.write(mine, |w| w.set("note", id, "next", at(id))).unwrap();
+    s.write(mine, |w| w.create_with_id("note", id, [("body", "a".into())])).unwrap();
+    let next = |s: &Store| s.get(mine, "note", id).unwrap().unwrap().get("next");
+    let first = s.pending(mine, 10).unwrap().remove(0);
+    s.reject(first.change_id, "invalid", "missing_ref").unwrap();
+    assert_eq!(next(&s), at(id));
+    assert_eq!(s.couldnt_sync().unwrap().len(), 0);
+    let waiting = s.pending(mine, 10).unwrap();
+    let [made, again] = waiting.as_slice() else { panic!("{waiting:?}") };
+    assert_eq!((&again.ops, again.hlc), (&first.ops, first.hlc));
+
+    s.ack(made.change_id, Seq(1)).unwrap();
+    s.reject(again.change_id, "invalid", "missing_ref").unwrap();
+    assert_eq!(next(&s), Value::Null);
+    assert_eq!(s.pending(mine, 10).unwrap().len(), 0);
+    let listed = s.couldnt_sync().unwrap();
+    assert_eq!(listed.iter().map(|(cs, ..)| &cs.ops).collect::<Vec<_>>(), [&first.ops]);
+}
+
 /// What a refused change of a move counted was never brought: copied again, it comes along once, and so does what the
 /// source counted since; what was counted on the copy stays.
 #[test]

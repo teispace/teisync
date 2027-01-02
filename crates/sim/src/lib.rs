@@ -1150,6 +1150,9 @@ impl Sim {
         let frame = decode_frame(bytes).map_err(err("decode frame"))?;
         let msg = self.devs[i].codec.decode(frame).map_err(err("client decode"))?;
         if let Some(msg) = msg {
+            // What a refused change wrote can go again in others of the device's own, behind the change that makes the
+            // note it points at: those are new in its outbox.
+            let waiting = matches!(msg, Incoming::PushResult { .. }).then(|| self.outbox(i)).transpose()?;
             if let Incoming::PushResult { results, .. } = &msg {
                 for (change, o) in results {
                     match o {
@@ -1189,6 +1192,13 @@ impl Sim {
                 self.log(format!("dev{i} got error {kind:?}: {message}"));
             }
             self.event(i, Event::Received(msg))?;
+            if let Some(waiting) = waiting {
+                for (space, c) in self.outbox(i)?.difference(&waiting).copied().collect::<Vec<_>>() {
+                    self.log(format!("dev{i}: change {c} takes the place of a refused one"));
+                    self.devs[i].committed.insert(c);
+                    self.committed(i, space, c)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1905,6 +1915,18 @@ impl Sim {
             self.event(i, Event::LocalWrite(board))?;
         }
         Ok(())
+    }
+
+    /// The changes in device `i`'s outbox, with their spaces.
+    fn outbox(&self, i: usize) -> R<BTreeSet<(SpaceId, ChangeId)>> {
+        let rows = self.devs[i].store.query("SELECT space, change_id FROM _ts_outbox", &[]).map_err(err("outbox"))?;
+        rows.iter()
+            .map(|row| match row.as_slice() {
+                [Value::Bytes(space), Value::Bytes(c)] => SpaceId::from_slice(space).zip(ChangeId::from_slice(c)),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| format!("dev{i}: an outbox row without its ids"))
     }
 
     /// Records change `c` that device `i` just committed in `space`, as its outbox holds it, and checks the device
