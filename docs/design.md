@@ -1214,6 +1214,8 @@ margin = { tag = 3, type = "i64", visibility = "roles:[1]" }
       aside (kept sealed at rest, never sealed with), so the branch's keys of those numbers count. In an MLS space, a
       group that took a commit of a lost epoch is then out of step, and the device joins again.
 
+      How far the device is with the server's log is stored with the event that says so, so a restart loses no entry.
+
       Two devices of an account can start the same epoch, or the same space, when a restore loses the first start. The
       entries that start one (the first entry, `Rotate`, `Follow`) are therefore signed with a fresh random nonce, so
       the second start is another entry and shows as a fork. The signature format and its check don't change. A second

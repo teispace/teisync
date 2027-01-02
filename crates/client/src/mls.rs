@@ -3924,9 +3924,14 @@ mod tests {
     /// after a restart.
     #[test]
     fn a_failed_write_while_taking_the_branch_is_made_up_for_at_the_next_handshake() {
-        for write in
-            ["INSERT ON _ts_key_mls", "DELETE ON _ts_key_epoch", "DELETE ON _ts_key_member", "INSERT ON _ts_key_member"]
-        {
+        for write in [
+            "INSERT ON _ts_key_mls",
+            "DELETE ON _ts_key_epoch",
+            "INSERT ON _ts_meta WHEN NEW.k = 'key:received-wraps'",
+            "INSERT ON _ts_meta WHEN NEW.k = 'key:restore-set-aside'",
+            "DELETE ON _ts_key_member",
+            "INSERT ON _ts_key_member",
+        ] {
             for restarts in [false, true] {
                 let what = format!("{write}, restarts: {restarts}");
                 let disk = Disk::new();
@@ -3956,6 +3961,78 @@ mod tests {
                 let kept = phone.store.keyring_secret("restore-set-aside").unwrap();
                 assert!(kept.is_some_and(|k| !k.is_empty()), "the lost epoch's key stays kept, {what}");
             }
+        }
+    }
+
+    /// How far a device is with a restored server's log is stored with the event that says so: when that write fails and
+    /// the app restarts, it reads the event again. At each event of a removal made again on the server's branch (and as
+    /// the device takes the branch, its cursor back at 0), and of one the members post back.
+    #[test]
+    fn a_failed_write_while_reading_a_restored_servers_log_loses_no_entry() {
+        for relayed in [false, true] {
+            let mut failures = 0;
+            for at in 0.. {
+                let disk = Disk::new();
+                let (mut w, [mut phone, mut laptop, _, mut c1], bob, alice) = a_lost_removal(&disk);
+                let space = w.space;
+                let have;
+                if relayed {
+                    // The laptop's epoch is the one a second restore loses; the phone has read it.
+                    restored(&mut w, &mut phone);
+                    let removal = phone.ring.remove_events(space, bob).unwrap();
+                    w.post(&mut [&mut phone, &mut laptop, &mut c1], removal.clone());
+                    phone.ring.caught_up(&mut phone.store, space).unwrap();
+                    w.catch_up(&mut phone);
+                    let back = w.log.len() - removal.len();
+                    w.log.truncate(back);
+                    restored(&mut w, &mut phone);
+                    have = back;
+                    let relay = phone.ring.relay_events(space).unwrap().unwrap();
+                    assert_eq!(relay.len(), 2, "the removal and its epoch");
+                    w.log.extend(relay);
+                } else {
+                    restored(&mut w, &mut phone);
+                    have = w.log.len();
+                    let removal = phone.ring.remove_events(space, bob).unwrap();
+                    w.post(&mut [&mut laptop, &mut c1], removal);
+                }
+                let cursor = if at == 0 { 0 } else { have + at };
+                if cursor > w.log.len() {
+                    break;
+                }
+                disk.fail(&format!(
+                    "INSERT ON _ts_meta WHEN NEW.k = 'key:restore-resync' \
+                     AND (SELECT max(cursor) FROM _ts_key_space) = {cursor}"
+                ));
+                // Up to the head, and the end of the pull's answer.
+                loop {
+                    let have = phone.ring.key_cursor(space).unwrap().0;
+                    let (next, seq) = (w.log.get(have as usize), Seq(have + 1));
+                    let failed = match next {
+                        Some(e) => phone.ring.receive(&mut phone.store, space, seq, e).is_err(),
+                        None => phone.ring.caught_up(&mut phone.store, space).is_err(),
+                    };
+                    if failed {
+                        failures += 1;
+                        disk.heal();
+                        drop(phone);
+                        phone = disk.open(&alice);
+                        Keyring::granted(&phone.ring, &mut phone.store, &[listed(space)]).unwrap();
+                    } else if next.is_none() {
+                        break;
+                    }
+                }
+                let what = format!("at {cursor}, relayed: {relayed}");
+                assert!(!phone.ring.resyncs(space), "{what}: in step");
+                if relayed {
+                    assert!(phone.ring.current(space).is_some(), "{what}: it seals again");
+                    assert!(phone.ring.wrap_spaces().contains(&space), "{what}: the keys go back too");
+                } else {
+                    settle(&mut w, &mut [&mut phone, &mut laptop, &mut c1], &what);
+                }
+            }
+            // Each of the two entries; and taking the branch, and the end of the answer that reads it again.
+            assert_eq!(failures, if relayed { 2 } else { 4 }, "relayed: {relayed}");
         }
     }
 

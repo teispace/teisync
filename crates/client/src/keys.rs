@@ -1788,6 +1788,19 @@ impl StoreKeyring {
         .flatten()
     }
 
+    /// What `step` makes of `space`. Back in step, what the server lacked goes back: certificates, the epoch keys given
+    /// to this account, and an admin's or rotator's keys for the members its lost entries added.
+    fn stepped(&self, space: SpaceId, step: Step) -> Stepped {
+        match step {
+            Step::Set(r) | Step::Branch(r) => Stepped::On(r),
+            Step::Done(epoch, from) => {
+                let mut due = self.due_back(space);
+                due.extend(self.wrap_again(space, epoch, from).unwrap_or_default());
+                Stepped::Done(due)
+            }
+        }
+    }
+
     /// A forked space whose server branch is now safe to take: it has every account this device saw removed (or
     /// leave) after the fork out of the space, or added again on the branch, and an epoch newer than any key this
     /// device holds. Then the branch becomes this device's log (its keys all stay), and the space reads the key log
@@ -1823,7 +1836,6 @@ impl StoreKeyring {
                     .collect()
             })
             .unwrap_or_default();
-        let sealed = store.keyring_set_aside(space, &aside)?;
         // Their wraps aren't posted back either: the branch has its own keys of those numbers.
         let received: Vec<(SpaceId, Vec<u8>)> = self
             .read(|s| {
@@ -1837,10 +1849,11 @@ impl StoreKeyring {
                     .collect()
             })
             .unwrap_or_default();
-        store.set_keyring_secret(RECEIVED, &parked_bytes(&received))?;
         let mut kept = self.read(|s| s.set_aside.clone()).unwrap_or_default();
-        kept.extend(sealed.into_iter().map(|(e, b)| (space, [&e.to_be_bytes()[..], &b].concat())));
-        store.set_keyring_secret(SET_ASIDE, &parked_bytes(&kept))?;
+        store.keyring_set_aside(space, &aside, |sealed| {
+            kept.extend(sealed.into_iter().map(|(e, b)| (space, [&e.to_be_bytes()[..], &b].concat())));
+            vec![(RECEIVED, parked_bytes(&received)), (SET_ASIDE, parked_bytes(&kept))]
+        })?;
         // Here too, before what can still fail: tried again, it finds them set aside.
         self.write(|s| {
             for e in &aside {
@@ -2851,6 +2864,36 @@ enum Step {
     Done(u32, u64),
 }
 
+/// What a [`Step`] leaves to store and to hold.
+enum Stepped {
+    /// The space's state now.
+    On(Resync),
+    /// Back in step, with what the server lacked to post back to it.
+    Done(Vec<(SpaceId, Vec<u8>)>),
+}
+
+impl Stepped {
+    /// The keyring secrets it changes, from every space's state and what is due back to them.
+    fn secrets(
+        &self,
+        space: SpaceId,
+        mut resync: BTreeMap<SpaceId, Resync>,
+        mut due: Vec<(SpaceId, Vec<u8>)>,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        match self {
+            Self::On(r) => {
+                resync.insert(space, r.clone());
+                vec![(RESYNC, crate::resync::to_bytes(&resync))]
+            }
+            Self::Done(back) => {
+                resync.remove(&space);
+                due.extend(back.iter().cloned());
+                vec![(RESYNC, crate::resync::to_bytes(&resync)), (WRAPS_DUE, parked_bytes(&due))]
+            }
+        }
+    }
+}
+
 pub(crate) enum Applied {
     Member(u64, Vec<u8>, Log),
     Device(DeviceId, SignPublic, SignPublic),
@@ -3188,6 +3231,12 @@ impl Keyring for StoreKeyring {
             }
             None => {}
         }
+        // Stored with the cursor: the entry it comes from isn't read again, also after a restart.
+        let stepped = step.map(|step| self.stepped(space, step));
+        if let Some(st) = &stepped {
+            let (resync, due) = self.read(|s| (s.resync.clone(), s.wraps_due.clone())).unwrap_or_default();
+            u.secrets = st.secrets(space, resync, due);
+        }
         store.keyring_update(space, &u)?;
         let own = matches!(KeyPayload::from_bytes(payload), Ok(KeyPayload::Device(c))
             if c.account == self.account.identity_public());
@@ -3233,37 +3282,26 @@ impl Keyring for StoreKeyring {
                 // Kept above.
                 Some(Applied::Child(_)) | None => {}
             }
-        });
-        match step {
-            None => {}
-            Some(Step::Set(r)) => {
-                // Relaying: the next batch may be due.
-                changed |= r.phase == Phase::Relaying;
-                self.write(|s| {
-                    s.resync.insert(space, r);
-                });
-                self.save_resync(store)?;
-            }
-            Some(Step::Branch(r)) => {
-                self.write(|s| {
-                    s.resync.insert(space, r);
-                });
-                self.save_resync(store)?;
-                // The engine reads the log again when the space is back to reading (`resyncing`).
-                changed |= self.adopt_if_safe(store, space)?;
-            }
-            Some(Step::Done(epoch, from)) => {
-                // What it lacked goes back: certificates, the epoch keys given to this account, and an admin's or
-                // rotator's keys for the members its lost entries added.
-                let mut due = self.due_back(space);
-                due.extend(self.wrap_again(space, epoch, from).unwrap_or_default());
-                self.write(|s| {
+            match &stepped {
+                None => {}
+                Some(Stepped::On(r)) => {
+                    s.resync.insert(space, r.clone());
+                }
+                Some(Stepped::Done(due)) => {
                     s.resync.remove(&space);
-                    s.wraps_due.extend(due);
-                });
-                self.save_resync(store)?;
-                changed = true;
+                    s.wraps_due.extend(due.iter().cloned());
+                }
             }
+        });
+        // Back in step, or relaying: the next batch may be due.
+        changed |= match &stepped {
+            None => false,
+            Some(Stepped::On(r)) => r.phase == Phase::Relaying,
+            Some(Stepped::Done(_)) => true,
+        };
+        if matches!(&stepped, Some(Stepped::On(r)) if r.fork.is_some()) {
+            // The engine reads the log again when the space is back to reading (`resyncing`).
+            changed |= self.adopt_if_safe(store, space)?;
         }
         if given {
             self.keep_received(store, space, payload)?;
