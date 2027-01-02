@@ -1677,15 +1677,15 @@ impl StoreKeyring {
     }
 
     /// The epochs committed by another device of this account whose tree this device kept and whose turn to ask the
-    /// server for came at `now_ms`: ask whether it has each, then [`Self::mls_tree_checked`]. [`Self::mls_turn_in`]
-    /// says when the next one's turn comes. After a restart only the wait for the account's devices before it begins
-    /// again; with the committer revoked in the log there is none.
+    /// server for came at `now_ms`, a space's newest first: ask whether it has each, then [`Self::mls_tree_checked`].
+    /// [`Self::mls_turn_in`] says when the next one's turn comes. After a restart only the wait for the account's devices
+    /// before it begins again; with the committer revoked in the log there is none.
     pub fn mls_trees_to_check(&self, now_ms: u64) -> Vec<(SpaceId, u32)> {
         let me = self.account().identity_public();
         let mut due = Vec::new();
         for (space, sp) in &mut self.mls.lock().spaces {
             let log = self.log(*space);
-            for (epoch, t) in sp.trees.iter_mut().filter(|(e, t)| !t.owed && sp.meta.tree_in_log(**e)) {
+            for (epoch, t) in sp.trees.iter_mut().rev().filter(|(e, t)| !t.owed && sp.meta.tree_in_log(**e)) {
                 let revoked = log.as_ref().is_some_and(|l| sp.meta.committer_revoked(*epoch, l, &me));
                 let at = now_ms.saturating_add(t.wait(revoked));
                 // (A clock set back doesn't make the turn come later than that.)
@@ -1762,12 +1762,13 @@ impl StoreKeyring {
     }
 
     /// The epochs whose ratchet tree this device owes the server (it committed them, or another device of its account
-    /// did and the server has none, [`Self::mls_trees_to_check`]): upload [`Self::mls_tree_bytes`] for each, then
+    /// did and the server has none, [`Self::mls_trees_to_check`]), a space's newest first, so one the server keeps
+    /// failing on doesn't hold up those after it: upload [`Self::mls_tree_bytes`] for each, then
     /// [`Self::mls_tree_uploaded`]. They survive a restart, and go unsent once the server would keep them no more.
     pub fn mls_uploads(&self) -> Vec<(SpaceId, u32)> {
         let inner = self.mls.lock();
         let owed = |sp: &SpaceMls| -> Vec<u32> {
-            sp.trees.iter().filter(|(e, t)| t.owed && sp.meta.tree_in_log(**e)).map(|(e, _)| *e).collect()
+            sp.trees.iter().rev().filter(|(e, t)| t.owed && sp.meta.tree_in_log(**e)).map(|(e, _)| *e).collect()
         };
         inner.spaces.iter().flat_map(|(s, sp)| owed(sp).into_iter().map(|e| (*s, e))).collect()
     }
