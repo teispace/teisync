@@ -2946,7 +2946,9 @@ public nonisolated struct Teisync_Client_V1_WriteReply: Sendable {
   /// there already).
   public var created: [Data] = []
 
-  /// The change id (16 bytes); empty when the write changed nothing.
+  /// The change id (16 bytes); empty when the write changed nothing. A change refused because it points at a record of
+  /// a later change goes again under a new id: match by record, or read METHOD_PENDING and METHOD_COULDNT_SYNC afresh
+  /// before acting on ids.
   public var changeID: Data = Data()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -6147,7 +6149,7 @@ public nonisolated struct Teisync_Client_V1_LocalChange: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// Its change id (16 bytes).
+  /// Its change id (16 bytes): not the one its write returned if it was refused and went again (WriteReply.change_id).
   public var changeID: Data = Data()
 
   /// The space (16 bytes).
@@ -6207,7 +6209,7 @@ public nonisolated struct Teisync_Client_V1_CouldntSyncReply: Sendable {
   public init() {}
 }
 
-/// A change the server refused. A write that went again after a refusal has a new id.
+/// A change the server refused.
 public nonisolated struct Teisync_Client_V1_CouldntSync: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -6345,8 +6347,8 @@ public nonisolated struct Teisync_Client_V1_LostClaim: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  /// The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
-  /// id.
+  /// The change that made it (16 bytes): the id its write returned, or a new one if it was refused and went again
+  /// (WriteReply.change_id).
   public var changeID: Data = Data()
 
   /// The space (16 bytes).

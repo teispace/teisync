@@ -12,7 +12,7 @@ public inline fun couldntSync(block: com.teispace.teisync.proto.client.v1.Couldn
   com.teispace.teisync.proto.client.v1.CouldntSyncKt.Dsl._create(com.teispace.teisync.proto.client.v1.CouldntSync.newBuilder()).apply { block() }._build()
 /**
  * ```
- * A change the server refused. A write that went again after a refusal has a new id.
+ * A change the server refused.
  * ```
  *
  * Protobuf type `teisync.client.v1.CouldntSync`

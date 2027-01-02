@@ -2303,7 +2303,9 @@ teisync-server (one binary; roles: api, gateway, worker; any mix per node)
       that one: a part of a move or an import, what the app wrote under its records, and what it wrote under those.
       Where two parts point at each other, or one at a later one, they are cut into changes anew, together and in the
       order of their refs. Nothing goes again more than 16 times: it is listed under "Couldn't sync" then. The refused
-      change is undone and what goes in its place written in one transaction, so a move never finds half of it.
+      change is undone and what goes in its place written in one transaction, so a move never finds half of it. What
+      goes again has a new change id, as the server has answered the old one. So an app that keeps the id a write
+      returned matches by record, or reads the pending changes and "Couldn't sync" afresh before it acts on ids.
     - Files attached to moved records stay held by `from` alone: once out of it, the leaver can't download them until
       `to` holds them, which nothing does yet.
 - **Read API.** Readable and server spaces' records, one collection a page at a time, decoded by the schema, for

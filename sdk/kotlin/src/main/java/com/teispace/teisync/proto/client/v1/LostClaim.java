@@ -30,8 +30,8 @@ public  final class LostClaim extends
   private com.google.protobuf.ByteString changeId_;
   /**
    * <pre>
-   * The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
-   * id.
+   * The change that made it (16 bytes): the id its write returned, or a new one if it was refused and went again
+   * (WriteReply.change_id).
    * </pre>
    *
    * <code>bytes change_id = 1;</code>
@@ -43,8 +43,8 @@ public  final class LostClaim extends
   }
   /**
    * <pre>
-   * The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
-   * id.
+   * The change that made it (16 bytes): the id its write returned, or a new one if it was refused and went again
+   * (WriteReply.change_id).
    * </pre>
    *
    * <code>bytes change_id = 1;</code>
@@ -57,8 +57,8 @@ public  final class LostClaim extends
   }
   /**
    * <pre>
-   * The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
-   * id.
+   * The change that made it (16 bytes): the id its write returned, or a new one if it was refused and went again
+   * (WriteReply.change_id).
    * </pre>
    *
    * <code>bytes change_id = 1;</code>
@@ -555,8 +555,8 @@ public  final class LostClaim extends
 
     /**
      * <pre>
-     * The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
-     * id.
+     * The change that made it (16 bytes): the id its write returned, or a new one if it was refused and went again
+     * (WriteReply.change_id).
      * </pre>
      *
      * <code>bytes change_id = 1;</code>
@@ -568,8 +568,8 @@ public  final class LostClaim extends
     }
     /**
      * <pre>
-     * The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
-     * id.
+     * The change that made it (16 bytes): the id its write returned, or a new one if it was refused and went again
+     * (WriteReply.change_id).
      * </pre>
      *
      * <code>bytes change_id = 1;</code>
@@ -583,8 +583,8 @@ public  final class LostClaim extends
     }
     /**
      * <pre>
-     * The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
-     * id.
+     * The change that made it (16 bytes): the id its write returned, or a new one if it was refused and went again
+     * (WriteReply.change_id).
      * </pre>
      *
      * <code>bytes change_id = 1;</code>

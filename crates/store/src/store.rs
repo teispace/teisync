@@ -329,7 +329,8 @@ impl Store {
     /// except local-only data (a local space, a `sync = false` collection), which is applied and never uploaded.
     /// Returns `f`'s result and the change id (`None` when nothing goes to the server). A write of more than
     /// [`MAX_CHANGE_OPS`] ops for the server, which would refuse it, fails with [`StoreError::TooLarge`] and changes
-    /// nothing.
+    /// nothing. A change refused because it points at a record of a later change goes again under a new id: match by
+    /// record, or read [`Store::pending_summary`] and [`Store::couldnt_sync`] afresh before acting on ids.
     pub fn write<R>(
         &mut self,
         space: SpaceId,
@@ -884,7 +885,7 @@ impl Store {
         Ok((pending, u64::try_from(refused).unwrap_or(0)))
     }
 
-    /// Changes the server refused: (change, code, message). A write that went again after a refusal has a new id.
+    /// Changes the server refused: (change, code, message). One that went again before has a new id ([`Store::write`]).
     pub fn couldnt_sync(&self) -> Result<Vec<(ChangeSet, String, String)>, StoreError> {
         let mut st = self.conn.prepare_cached("SELECT body, code, message FROM _ts_couldnt_sync")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?)))?;

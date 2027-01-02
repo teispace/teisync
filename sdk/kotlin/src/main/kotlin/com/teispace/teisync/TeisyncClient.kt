@@ -807,7 +807,11 @@ public class TeisyncClient(
         call(Method.METHOD_SET_TOKEN, setTokenRequest { this.token = token })
     }
 
-    /** Writes [ops] in one local transaction, with an optional [mutation] intent; the change syncs in the background. */
+    /**
+     * Writes [ops] in one local transaction, with an optional [mutation] intent; the change syncs in the background.
+     * A change refused because it points at a record of a later change goes again under a new id: match by record, or
+     * read [pending] and [couldntSync] afresh before acting on ids.
+     */
     public suspend fun write(space: ByteString, ops: List<WriteOp>, mutation: MutationCall? = null): WriteReply {
         val request = writeRequest {
             this.space = space
@@ -1438,10 +1442,7 @@ public class TeisyncClient(
         return PendingReply.parseFrom(call(Method.METHOD_PENDING, request)).changesList
     }
 
-    /**
-     * The changes the server refused for good, with its code and reason. A write that went again after a refusal has a
-     * new id.
-     */
+    /** The changes the server refused for good, with its code and reason. */
     public suspend fun couldntSync(): List<CouldntSync> =
         CouldntSyncReply.parseFrom(call(Method.METHOD_COULDNT_SYNC, couldntSyncRequest {})).changesList
 

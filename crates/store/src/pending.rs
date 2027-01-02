@@ -11,7 +11,8 @@ use crate::{ChangeTags, Store, StoreError};
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct PendingChange {
-    /// The change, to pass to [`Store::discard_pending`].
+    /// The change, to pass to [`Store::discard_pending`]: not the id its write returned if it was refused and went
+    /// again ([`Store::write`]).
     pub change_id: ChangeId,
     /// Its space.
     pub space: SpaceId,

@@ -777,7 +777,9 @@ impl Client {
     }
 
     /// Writes in one local transaction; the change syncs in the background. More than 10,000 ops for the server in one
-    /// write fail with [`ErrorKind::TooLarge`] and change nothing.
+    /// write fail with [`ErrorKind::TooLarge`] and change nothing. A change refused because it points at a record of a
+    /// later change goes again under a new id: match by record, or read [`Client::pending_summary`] and
+    /// [`Store::couldnt_sync`] afresh before acting on ids.
     pub fn write<R>(
         &self,
         space: SpaceId,

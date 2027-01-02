@@ -766,7 +766,9 @@ message WriteReply {
   // The ids of the records made by Create, Append and Ensure ops, in op order (an Ensure's also when the record was
   // there already).
   repeated bytes created = 1;
-  // The change id (16 bytes); empty when the write changed nothing.
+  // The change id (16 bytes); empty when the write changed nothing. A change refused because it points at a record of
+  // a later change goes again under a new id: match by record, or read METHOD_PENDING and METHOD_COULDNT_SYNC afresh
+  // before acting on ids.
   bytes change_id = 2;
 }
 
@@ -2174,7 +2176,7 @@ message RedeemInviteReply {
 
 // A local change set, as an app shows it: what it wrote where.
 message LocalChange {
-  // Its change id (16 bytes).
+  // Its change id (16 bytes): not the one its write returned if it was refused and went again (WriteReply.change_id).
   bytes change_id = 1;
   // The space (16 bytes).
   bytes space = 2;
@@ -2199,7 +2201,7 @@ message CouldntSyncReply {
   repeated CouldntSync changes = 1;
 }
 
-// A change the server refused. A write that went again after a refusal has a new id.
+// A change the server refused.
 message CouldntSync {
   // The change.
   LocalChange change = 1;
@@ -2255,8 +2257,8 @@ message LostClaimsReply {
 
 // One first_wins write that lost.
 message LostClaim {
-  // The change that made it (16 bytes): the id its write returned. A write that went again after a refusal has a new
-  // id.
+  // The change that made it (16 bytes): the id its write returned, or a new one if it was refused and went again
+  // (WriteReply.change_id).
   bytes change_id = 1;
   // The space (16 bytes).
   bytes space = 2;

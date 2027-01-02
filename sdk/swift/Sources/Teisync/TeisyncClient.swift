@@ -663,7 +663,8 @@ public final class TeisyncClient: @unchecked Sendable {
     }
 
     /// Writes `ops` in one local transaction, with an optional `mutation` intent (for servers that re-run it); the
-    /// change syncs in the background.
+    /// change syncs in the background. A change refused because it points at a record of a later change goes again
+    /// under a new id: match by record, or read `pending()` and `couldntSync()` afresh before acting on ids.
     @discardableResult
     public func write(space: Data, _ ops: [WriteOp], mutation: MutationCall? = nil) async throws -> WriteReply {
         var req = Teisync_Client_V1_WriteRequest()
@@ -2307,8 +2308,7 @@ public final class TeisyncClient: @unchecked Sendable {
         return reply.changes
     }
 
-    /// The changes the server refused for good, with its code and reason. A write that went again after a refusal has
-    /// a new id.
+    /// The changes the server refused for good, with its code and reason.
     public func couldntSync() async throws -> [CouldntSync] {
         let reply: Teisync_Client_V1_CouldntSyncReply =
             try await call(.couldntSync, Teisync_Client_V1_CouldntSyncRequest())
