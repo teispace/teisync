@@ -161,6 +161,9 @@ struct State {
     chain: Vec<IdentityLink>,
     /// Spaces opened private here ([`StoreKeyring::open_private`]) whose key log hasn't reached this device yet.
     starts: BTreeSet<SpaceId>,
+    /// Those of `starts` that stay private whatever the server lists them as ([`StoreKeyring::start_private`]), and
+    /// whether this account created the space (its log then starts with this account's own entry).
+    own_starts: BTreeMap<SpaceId, bool>,
     /// The rules policies taken, per space (design §7.3).
     policies: BTreeMap<SpaceId, SpacePolicy>,
     /// Each private space's kind, from the handshakes: an admin's device makes the space's rules policy from it.
@@ -239,6 +242,8 @@ pub struct StoreKeyring {
     /// This device's registration is on the way, the first or one the server lost: nothing sealed goes up before the
     /// server answers it.
     registering: AtomicBool,
+    /// [`Self::was_restored`].
+    restored: AtomicBool,
     /// When a space's keys move to an MLS group, and how often an MLS space gets a post-quantum rotation (#186).
     group_keys: RwLock<GroupKeysPolicy>,
     /// This device's MLS groups (#186).
@@ -266,6 +271,7 @@ const PENDING_ROOT: &str = "pending-root";
 const RESETS: &str = "resets";
 const REMOVALS: &str = "removal-requests";
 const STARTS: &str = "starts";
+const OWN_STARTS: &str = "own-starts";
 const CHILDREN: &str = "parked-children";
 const POLICIES: &str = "rules-policies";
 const RESYNC: &str = "restore-resync";
@@ -323,6 +329,10 @@ fn spaces_from(b: &[u8]) -> Result<BTreeSet<SpaceId>, KeysError> {
         return Err(KeysError::Crypto(CryptoError::Malformed("pending starts")));
     }
     Ok(chunks.iter().map(|c| SpaceId::from_bytes(*c)).collect())
+}
+
+fn own_starts_bytes(own: &BTreeMap<SpaceId, bool>) -> Vec<u8> {
+    parked_bytes(&own.iter().map(|(space, created)| (*space, vec![u8::from(*created)])).collect::<Vec<_>>())
 }
 
 pub(crate) fn epoch_ctx(space: SpaceId, epoch: u32) -> Vec<u8> {
@@ -397,6 +407,8 @@ impl StoreKeyring {
         if let Some(b) = store.keyring_secret(STARTS)? {
             st.starts = spaces_from(&b)?;
         }
+        // (A store of an earlier version has none.)
+        st.own_starts = kept(OWN_STARTS)?.into_iter().map(|(space, created)| (space, created == [1])).collect();
         st.box_pending = store.keyring_secret(BOX_PENDING)?.is_some_and(|v| v == [1]);
         st.pq_registered = store.keyring_secret(PQ_REGISTERED)?.is_some_and(|v| v == [1]);
         if let Some(sealed) = store.keyring_secret(PREVIOUS_ROOTS)? {
@@ -434,6 +446,7 @@ impl StoreKeyring {
             retired: AtomicBool::new(false),
             registers: AtomicBool::new(false),
             registering: AtomicBool::new(false),
+            restored: AtomicBool::new(false),
             group_keys: RwLock::new(GroupKeysPolicy::default()),
             #[cfg(feature = "mls")]
             mls: crate::mls::MlsState::default(),
@@ -690,6 +703,12 @@ impl StoreKeyring {
             (PREVIOUS_BOXES, Some(seal_at_rest(vault, "previous-boxes", &[], &previous_boxes)?)),
             (IDENTITY_CHAIN, Some(chain)),
         ];
+        // Another device may have started one of these under the new root key already: what this one couldn't take then is
+        // read again. (Of what it took, it takes nothing twice.)
+        let started = self.read(|s| s.own_starts.keys().copied().collect::<Vec<_>>()).unwrap_or_default();
+        for space in started.into_iter().filter(|space| !self.holds_any_key(*space)) {
+            store.keyring_rewind(space, Seq::ZERO, None)?;
+        }
         store.keyring_reseal(&resealed, &secrets)?;
         self.retired.store(true, Ordering::Relaxed);
         Ok(())
@@ -702,6 +721,21 @@ impl StoreKeyring {
             log.sign(&self.account, Action::BindPq { account: self.account.identity_public(), boxk: to.boxk, pq })?;
         log.apply(e.clone())?;
         Ok(Some(e))
+    }
+
+    /// The entries that move this account to the box key of `to` in `log` (`set`: the log names another), with its ML-KEM
+    /// key.
+    fn move_box(&self, log: &mut Log, to: &Recipient, set: bool) -> Result<Vec<Vec<u8>>, KeysError> {
+        let mut out = Vec::new();
+        if set {
+            let set = log.sign(&self.account, Action::SetBox { boxk: to.boxk })?;
+            log.apply(set.clone())?;
+            out.push(KeyPayload::Member(set).to_bytes()?);
+        }
+        if let Some(bind) = self.bind_pq(log, to)? {
+            out.push(KeyPayload::Member(bind).to_bytes()?);
+        }
+        Ok(out)
     }
 
     /// Whether a box key made here still has to reach the server ([`Self::set_box_pending`]).
@@ -727,6 +761,11 @@ impl StoreKeyring {
     /// Asks for another [`Self::take_top_up`] check (the last one failed).
     pub fn want_top_up(&self) {
         self.write(|s| s.top_up = true);
+    }
+
+    /// Whether the server was restored ([`Self::restore`]) since this keyring was opened.
+    pub fn was_restored(&self) -> bool {
+        self.restored.load(Ordering::Relaxed)
     }
 
     /// This device's id.
@@ -862,14 +901,7 @@ impl StoreKeyring {
         if out.is_empty() && !older && !self.read(|s| self.unbound_pq(s, &log)).unwrap_or(false) {
             return Ok(None);
         }
-        if older {
-            let set = log.sign(&self.account, Action::SetBox { boxk: to.boxk })?;
-            log.apply(set.clone())?;
-            out.push(KeyPayload::Member(set).to_bytes()?);
-        }
-        if let Some(bind) = self.bind_pq(&mut log, &to)? {
-            out.push(KeyPayload::Member(bind).to_bytes()?);
-        }
+        out.extend(self.move_box(&mut log, &to, older)?);
         if member.is_none() {
             return Ok(Some(out));
         }
@@ -1286,14 +1318,34 @@ impl StoreKeyring {
     /// Opens `space` as private on this device: marks it private ([`Self::mark_private`]), so writes wait for a key
     /// and never go out plain, and keeps a pending start of its key log until the log reaches this device
     /// ([`Self::pending_starts`]). Both are stored, so a restart before the first connection resumes it. Calling it
-    /// again changes nothing.
+    /// again changes nothing. A space that was private here before for another reason stays so whatever the server lists
+    /// it as ([`Self::start_private`]).
     pub fn open_private(&self, store: &mut Store, space: SpaceId) -> Result<(), KeysError> {
+        if self.is_private(space) && !self.start_pending(space) {
+            return self.start_private(store, space, false);
+        }
         self.mark_private(store, space)?;
         let mut starts = self.read(|s| s.starts.clone()).unwrap_or_default();
         if starts.insert(space) {
             store.set_keyring_secret(STARTS, &spaces_bytes(&starts))?;
             self.write(|s| s.starts = starts);
         }
+        Ok(())
+    }
+
+    /// [`Self::open_private`] for a space this device creates (`created`) or starts because the app says it is private: it
+    /// stays private here whatever the server lists it as. The log of one it created counts only when it starts with this
+    /// account's own entry. Stored in one transaction.
+    pub fn start_private(&self, store: &mut Store, space: SpaceId, created: bool) -> Result<(), KeysError> {
+        let (mut starts, mut own) = self.read(|s| (s.starts.clone(), s.own_starts.clone())).unwrap_or_default();
+        starts.insert(space);
+        *own.entry(space).or_default() |= created;
+        let secrets = vec![(STARTS, spaces_bytes(&starts)), (OWN_STARTS, own_starts_bytes(&own))];
+        store.keyring_update(space, &KeyringUpdate { private: true, secrets, ..KeyringUpdate::default() })?;
+        self.write(|s| {
+            s.private.insert(space);
+            (s.starts, s.own_starts) = (starts, own);
+        });
         Ok(())
     }
 
@@ -1304,12 +1356,29 @@ impl StoreKeyring {
         self.read(|s| s.starts.iter().map(|space| (*space, s.logs.contains_key(space))).collect()).unwrap_or_default()
     }
 
-    /// Forgets the pending start of `space` (its key log reached this device).
+    /// Forgets the pending start of `space` (its key log reached this device). It stays private here.
     pub fn drop_start(&self, store: &mut Store, space: SpaceId) -> Result<(), KeysError> {
-        let mut starts = self.read(|s| s.starts.clone()).unwrap_or_default();
-        if starts.remove(&space) {
-            store.set_keyring_secret(STARTS, &spaces_bytes(&starts))?;
-            self.write(|s| s.starts = starts);
+        let (mut starts, mut own) = self.read(|s| (s.starts.clone(), s.own_starts.clone())).unwrap_or_default();
+        if starts.remove(&space) | own.remove(&space).is_some() {
+            let secrets = vec![(STARTS, spaces_bytes(&starts)), (OWN_STARTS, own_starts_bytes(&own))];
+            store.keyring_update(space, &KeyringUpdate { secrets, ..KeyringUpdate::default() })?;
+            self.write(|s| (s.starts, s.own_starts) = (starts, own));
+        }
+        Ok(())
+    }
+
+    /// Takes [`Self::start_private`] back for a space that wasn't created after all, whose id nobody was given. It stays
+    /// private when this device has keys or a log of it, or writes that wait: those never go up plain.
+    pub fn undo_start(&self, store: &mut Store, space: SpaceId) -> Result<(), KeysError> {
+        self.drop_start(store, space)?;
+        if !self.holds_any_key(space)
+            && self.log(space).is_none()
+            && store.pending_within(space, 1, usize::MAX)?.is_empty()
+        {
+            store.keyring_unmark_private(space)?;
+            self.write(|s| {
+                s.private.remove(&space);
+            });
         }
         Ok(())
     }
@@ -1360,15 +1429,16 @@ impl StoreKeyring {
         Ok(KeyPayload::Device(self.cert(now_ms)).to_bytes()?)
     }
 
-    /// The events that start a new private space: the membership log's genesis (this account as admin) and the
-    /// binding of its ML-KEM key, this device's certificate, and a first epoch key wrapped (hybrid) to this account.
+    /// The events that start a new private space: the membership log's genesis (this account as admin), its move to the
+    /// account's newest box key when that isn't the one the root key derives (the server must have it:
+    /// [`Self::box_pending`]), the binding of its ML-KEM key, this device's certificate, and a first epoch key wrapped
+    /// (hybrid) to that box key.
     pub fn create_events(&self, space: SpaceId, now_ms: u64) -> Result<Vec<Vec<u8>>, KeysError> {
         let mut log = Log::genesis(space, &self.account)?;
-        let to = Recipient::hybrid(self.account.box_public(), self.account.pq_public().clone());
+        let to = self.box_recipient();
         let mut out = vec![KeyPayload::Member(log.entries()[0].clone()).to_bytes()?];
-        if let Some(bind) = self.bind_pq(&mut log, &to)? {
-            out.push(KeyPayload::Member(bind).to_bytes()?);
-        }
+        // The log starts at the box key the root key derives: the account moves on to its newest before any key is wrapped.
+        out.extend(self.move_box(&mut log, &to, to.boxk != self.account.box_public())?);
         let key = EpochKey::generate(space, 0)?;
         let me = self.account.identity_public();
         out.push(self.device_event(now_ms)?);
@@ -1642,6 +1712,7 @@ impl StoreKeyring {
     /// log again from the start, and this device's certificate goes to each again. Nothing this device verified is
     /// dropped; nothing is sealed in those spaces until the server's log extends this device's again.
     pub fn restore(&self, store: &mut Store) -> Result<Vec<SpaceId>, StoreError> {
+        self.restored.store(true, Ordering::Relaxed);
         // Read now: the spaces the account is in, by the last handshake or by the log as this device has it, and those
         // whose log wasn't read up to the entry that names it. One it left keeps its log here and isn't asked for;
         // should the account be let back in, that log too is read from the start, whatever its server lost.
@@ -2603,6 +2674,14 @@ impl StoreKeyring {
     fn check(&self, st: &State, space: SpaceId, p: KeyPayload) -> Option<Applied> {
         match p {
             KeyPayload::Member(e) => {
+                // The log of a space this account created starts with its own entry, whoever sends another.
+                if !st.logs.contains_key(&space) && st.own_starts.get(&space) == Some(&true) {
+                    let mut mine = st.previous.iter().map(AccountKeys::identity_public);
+                    let by = e.author();
+                    if by != self.account.identity_public() && !mine.any(|a| a == by) {
+                        return None;
+                    }
+                }
                 let mut log =
                     st.logs.get(&space).cloned().unwrap_or_else(|| Log::replay(space, []).unwrap_or_default());
                 let index = e.index();
@@ -3133,7 +3212,8 @@ impl Keyring for StoreKeyring {
     /// and of which this device has no key and no log: a space's mode is fixed, so it is plain here again, and the
     /// changes that arrive for it open. Unless writes wait in it: made while it was private here, they never go up
     /// plain, so it stays private (and its writes stay on this device) until the app discards them; the next
-    /// handshake looks again. The pending start is kept either way, as the record that it was asked for.
+    /// handshake looks again. The pending start is kept either way, as the record that it was asked for. One this device
+    /// created or started ([`Self::start_private`]) stays private whatever it is listed as.
     fn granted(&self, store: &mut Store, grants: &[SpaceGrant]) -> Result<(), StoreError> {
         self.write(|s| {
             for g in grants.iter().filter(|g| g.mode == SpaceMode::Private) {
@@ -3144,7 +3224,9 @@ impl Keyring for StoreKeyring {
         for space in self.forked() {
             self.adopt_if_safe(store, space)?;
         }
-        let opened = self.read(|s| s.starts.clone()).unwrap_or_default();
+        let opened: BTreeSet<SpaceId> = self
+            .read(|s| s.starts.iter().filter(|space| !s.own_starts.contains_key(space)).copied().collect())
+            .unwrap_or_default();
         for g in grants.iter().filter(|g| g.mode != SpaceMode::Private && opened.contains(&g.space)) {
             let space = g.space;
             let known = self
@@ -4145,6 +4227,122 @@ mod tests {
         assert!(!d1.is_private(other) && d1.start_pending(other));
     }
 
+    /// A space this device created or started stays private whatever it is listed as, also after a restart, when the app
+    /// opens it too, and once its start is dropped.
+    #[test]
+    fn a_space_started_here_stays_private_whatever_it_is_listed_as() {
+        let alice = Arc::new(AccountKeys::generate().unwrap());
+        for created in [true, false] {
+            for mode in [SpaceMode::Readable, SpaceMode::Server] {
+                let mut s = store();
+                let mut d = StoreKeyring::open(&mut s, alice.clone()).unwrap();
+                let space = SpaceId::new_v7(1);
+                let status = teisync_foundation::SpaceStatus::Active;
+                let grant = SpaceGrant { space, kind: "notes".into(), mode, status, role: 1, parent: None };
+                d.start_private(&mut s, space, created).unwrap();
+                for step in 0..3 {
+                    d.granted(&mut s, std::slice::from_ref(&grant)).unwrap();
+                    assert!(d.is_private(space) && d.current(space).is_none(), "{created} {mode:?} {step}");
+                    assert_eq!(d.pending_starts(), [(space, false)]);
+                    match step {
+                        0 => d.open_private(&mut s, space).unwrap(),
+                        1 => d.start_private(&mut s, space, false).unwrap(),
+                        _ => d.drop_start(&mut s, space).unwrap(),
+                    }
+                    d = StoreKeyring::open(&mut s, alice.clone()).unwrap();
+                }
+                d.granted(&mut s, std::slice::from_ref(&grant)).unwrap();
+                assert!(d.is_private(space) && d.pending_starts().is_empty());
+            }
+        }
+    }
+
+    /// The log of a space this account created starts with the account's own entry: another's log for it, with a key for
+    /// this account, counts for nothing. One that another device of the account started does.
+    #[test]
+    fn a_created_space_takes_no_log_that_another_account_started() {
+        let (mut sa, mut s2, mut sm) = (store(), store(), store());
+        let alice = Arc::new(AccountKeys::generate().unwrap());
+        let d1 = StoreKeyring::open(&mut sa, alice.clone()).unwrap();
+        let mallory = StoreKeyring::open(&mut sm, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let space = SpaceId::new_v7(1);
+        let mut other = mallory.create_events(space, 1).unwrap();
+        feed(&mallory, &mut sm, space, &other, 0);
+        other.extend(mallory.add_events(space, &d1.card().unwrap(), 2).unwrap());
+        d1.start_private(&mut sa, space, true).unwrap();
+        let d1 = StoreKeyring::open(&mut sa, alice.clone()).unwrap();
+        feed(&d1, &mut sa, space, &other, 0);
+        assert!(d1.log(space).is_none() && d1.current(space).is_none() && !d1.holds_any_key(space));
+        assert_eq!(d1.pending_starts(), [(space, false)]);
+        let d2 = StoreKeyring::open(&mut s2, alice).unwrap();
+        feed(&d1, &mut sa, space, &d2.create_events(space, 1).unwrap(), other.len() as u64);
+        assert!(d1.current(space).is_some());
+        assert_eq!(d1.pending_starts(), [(space, true)]);
+    }
+
+    /// Another device of the account moved to a new root key and started the space under it. This device read that log before
+    /// it heard of the move: it takes it once it moved too.
+    #[test]
+    fn a_log_started_under_the_accounts_new_root_key_is_read_again_after_the_move() {
+        use teisync_crypto::identity::IdentityChange;
+        for created in [true, false] {
+            let (mut s1, mut s2) = (store(), store());
+            let alice = Arc::new(AccountKeys::generate().unwrap());
+            let d1 = StoreKeyring::open(&mut s1, alice.clone()).unwrap();
+            let space = SpaceId::new_v7(1);
+            d1.start_private(&mut s1, space, created).unwrap();
+            let new = AccountKeys::generate().unwrap();
+            let p1 = d1.device.public();
+            let to = [(s1.device_id(), Recipient { boxk: p1.boxk, pq: p1.pq })];
+            let change = IdentityChange::new(&alice, &new, &to, 7).unwrap();
+            let moved = Arc::new(AccountKeys::from_root(new.root().clone()));
+            let d2 = StoreKeyring::open(&mut s2, moved).unwrap();
+            let log = d2.create_events(space, 1).unwrap();
+            feed(&d2, &mut s2, space, &log, 0);
+            feed(&d1, &mut s1, space, &log, 0);
+            assert!(d1.current(space).is_none());
+            d1.adopt_identity(&mut s1, &new, change.link()).unwrap();
+            let d1 = StoreKeyring::open(&mut s1, Arc::new(new)).unwrap();
+            catch_up(&d1, &mut s1, space, &log);
+            assert!(d1.current(space).is_some_and(|k| k.secret() == d2.current(space).unwrap().secret()), "{created}");
+        }
+    }
+
+    /// A space that was private here before the app opens it (an earlier version created it, say) stays so whatever it is
+    /// listed as. One that was never created is as if it had never been started, unless writes wait in it.
+    #[test]
+    fn a_private_space_the_app_opens_stays_private_and_one_never_created_leaves_nothing() {
+        let schema = r#"
+            version = 1
+            [collections.note]
+            id = 1
+            fields = { body = { tag = 1, type = "text" } }
+        "#;
+        let schema = Arc::new(Schema::from_toml(schema).unwrap());
+        let (mut s, space) = (Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap(), SpaceId::new_v7(1));
+        let d = StoreKeyring::open(&mut s, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let (mode, status) = (SpaceMode::Readable, teisync_foundation::SpaceStatus::Active);
+        let grant = SpaceGrant { space, kind: "notes".into(), mode, status, role: 1, parent: None };
+        d.mark_private(&mut s, space).unwrap();
+        d.open_private(&mut s, space).unwrap();
+        d.granted(&mut s, &[grant]).unwrap();
+        assert!(d.is_private(space) && d.start_pending(space));
+
+        let other = SpaceId::new_v7(2);
+        d.start_private(&mut s, other, true).unwrap();
+        d.undo_start(&mut s, other).unwrap();
+        let again = StoreKeyring::open(&mut s, d.account.clone()).unwrap();
+        for d in [&d, &again] {
+            assert!(!d.is_private(other) && !d.start_pending(other) && d.is_private(space));
+        }
+
+        let written = SpaceId::new_v7(3);
+        d.start_private(&mut s, written, true).unwrap();
+        s.write(written, |w| w.create("note", [("body", "waits".into())])).unwrap();
+        d.undo_start(&mut s, written).unwrap();
+        assert!(d.is_private(written) && !d.start_pending(written));
+    }
+
     #[test]
     fn a_new_root_key_moves_the_account_and_the_old_one_reads_nothing_new() {
         use teisync_crypto::identity::IdentityChange;
@@ -4222,6 +4420,34 @@ mod tests {
         assert_eq!(certified(s1.device_id()), Some(new.identity_public()), "the moved identity certifies its device");
         assert_eq!(certified(sb.device_id()), Some(bob.account().identity_public()), "and takes no one else's");
         assert_eq!(bob.device_public(space, sb.device_id()), Some(bob.device.public().sign));
+    }
+
+    /// Once the account's box key moved, a new space's log names the newest one, and its first key goes to that.
+    #[test]
+    fn a_new_space_starts_at_the_newest_box_key() {
+        let mut sa = store();
+        let alice = StoreKeyring::open(&mut sa, Arc::new(AccountKeys::generate().unwrap())).unwrap();
+        let me = alice.account.identity_public();
+        for moves in 0..3u32 {
+            if moves > 0 {
+                alice.rotate_box(&mut sa, &[]).unwrap();
+            }
+            let newest = alice.box_recipient();
+            assert_eq!(newest.boxk == alice.account.box_public(), moves == 0);
+            let space = SpaceId::new_v7(u64::from(moves) + 1);
+            let created = alice.create_events(space, 1).unwrap();
+            feed(&alice, &mut sa, space, &created, 0);
+            let wraps = created.iter().filter_map(|e| match KeyPayload::from_bytes(e).unwrap() {
+                KeyPayload::Epoch(w) => Some((w.to(), w.recipient())),
+                _ => None,
+            });
+            assert_eq!(wraps.collect::<Vec<_>>(), [(me, newest.boxk)]);
+            let log = alice.log(space).unwrap();
+            assert_eq!((log.member(&me).unwrap().boxk, log.epoch()), (newest.boxk, 0));
+            assert_eq!(log.recipient(&me), Some(newest));
+            assert_eq!(alice.current(space).unwrap().epoch, 0);
+            assert!(!alice.stale_spaces().contains(&space), "nothing is left to move there");
+        }
     }
 
     #[test]
