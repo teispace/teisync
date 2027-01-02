@@ -6,7 +6,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -181,7 +181,7 @@ async fn a_new_device_of_an_account_in_no_space_starts_one() {
         } else {
             registered(&phone, 2).await;
         }
-        for _ in 0..40 {
+        for _ in 0..120 {
             if granted(&server, &alice).await.unwrap().contains(&device(&tablet)) {
                 break;
             }
@@ -194,15 +194,18 @@ async fn a_new_device_of_an_account_in_no_space_starts_one() {
 }
 
 /// A way to `addr` that stops the first key events of a space while `broken`: the server is busy (1), or takes them and
-/// its answer is lost (2).
-async fn way_to(addr: String, broken: Arc<AtomicU8>) -> String {
+/// its answer is lost (2). `tried` counts those it stopped.
+async fn way_to(addr: String, broken: Arc<AtomicU8>, tried: Arc<AtomicUsize>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let way = listener.local_addr().unwrap().to_string();
     let forward = move |req: axum::extract::Request| {
-        let (addr, broken) = (addr.clone(), broken.clone());
+        let (addr, broken, tried) = (addr.clone(), broken.clone(), tried.clone());
         async move {
             let (head, body) = req.into_parts();
             let broken = if head.uri.path().ends_with("/keys") { broken.load(Ordering::SeqCst) } else { 0 };
+            if broken != 0 {
+                tried.fetch_add(1, Ordering::SeqCst);
+            }
             if broken == 1 {
                 return (StatusCode::SERVICE_UNAVAILABLE, axum::body::Bytes::new());
             }
@@ -230,7 +233,8 @@ async fn writes_to_a_space_that_hasnt_started_wait_and_go_up_sealed() {
     let server = common::start_with(SCHEMA, &sqlite).await;
     let (alice, keys) = (common::subject("alice"), Arc::new(AccountKeys::generate().unwrap()));
     let broken = Arc::new(AtomicU8::new(0));
-    let way = way_to(server.addr.clone(), broken.clone()).await;
+    let tried = Arc::new(AtomicUsize::new(0));
+    let way = way_to(server.addr.clone(), broken.clone(), tried.clone()).await;
     let phone = || async {
         let c = Client::open(
             Config::new(Arc::new(Schema::from_toml(SCHEMA).unwrap()))
@@ -258,7 +262,9 @@ async fn writes_to_a_space_that_hasnt_started_wait_and_go_up_sealed() {
         let (note, _) = a.write(space, |w| w.create("note", [("body", text.as_str().into())])).unwrap();
         if how == 1 {
             for _ in 0..2 {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                // Connected, and the start was tried again since.
+                let before = tried.load(Ordering::SeqCst);
+                eventually("the start is tried again", || tried.load(Ordering::SeqCst) > before).await;
                 assert_eq!(a.private_state(space).unwrap(), PrivateState::Waiting);
                 assert_eq!(a.read(|s| s.pending(space, 10)).unwrap().len(), 1, "it waits here");
                 drop(a);
@@ -269,7 +275,8 @@ async fn writes_to_a_space_that_hasnt_started_wait_and_go_up_sealed() {
         eventually("the space started", || a.private_state(space).unwrap() == PrivateState::Private).await;
         eventually("the other device reads it", || body(&laptop, space, note) == Some(Value::from(text.as_str())))
             .await;
-        assert_eq!(a.read(|s| s.pending(space, 10)).unwrap().len(), 0);
+        // (The other device may have it before this one hears that the server took it.)
+        eventually("the server took it", || a.read(|s| s.pending(space, 10)).unwrap().is_empty()).await;
         written.push(text);
     }
     assert_eq!(a.read(teisync::Store::couldnt_sync).unwrap().len(), 0, "accepted sealed, not refused as plain");
@@ -282,4 +289,80 @@ async fn writes_to_a_space_that_hasnt_started_wait_and_go_up_sealed() {
         assert!(!db.windows(text.len()).any(|w| w == text.as_bytes()), "the server never sees {text:?}");
     }
     drop((a, laptop, server));
+}
+
+/// A space this device created, and one the app started, listed as readable before its key log started: what is written
+/// there waits on the device, and goes up sealed once it is listed as private. The server never sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_listed_as_readable_before_it_started_sends_nothing_plain() {
+    // On SQLite even in the MySQL and Postgres jobs: the test reads and changes the database file.
+    let sqlite = common::Options { sqlite: true, ..common::Options::default() };
+    let mut server = common::start_with(SCHEMA, &sqlite).await;
+    let (alice, keys) = (common::subject("alice"), Arc::new(AccountKeys::generate().unwrap()));
+    let phone = open(&server, "phone", &alice, &keys).await;
+    registered(&phone, 1).await;
+    drop(phone);
+    let mut made = Vec::new();
+    for (kind, mode) in [("notes", "private"), ("board", "readable")] {
+        let body = format!(
+            r#"{{"tenant":"{}","kind":"{kind}","mode":"{mode}","members":[{{"subject":"{alice}","role":1}}]}}"#,
+            common::TENANT
+        );
+        let (status, out) = common::http(&server.addr, "POST", "/v1/admin/spaces", common::ADMIN, &body).await;
+        assert_eq!(status, 201, "{out}");
+        let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+        made.push(out["id"].as_str().unwrap().parse::<SpaceId>().unwrap());
+    }
+    let (started, readable) = (made[0], made[1]);
+    let created = {
+        // Never connected, so that nothing but these two calls starts the spaces.
+        let way = way_to(server.addr.clone(), Arc::new(AtomicU8::new(1)), Arc::default()).await;
+        let phone = Client::open(
+            Config::new(Arc::new(Schema::from_toml(SCHEMA).unwrap()))
+                .path(server.dir.join("phone.db"))
+                .token(common::token(&alice))
+                .account(keys.clone())
+                .server(format!("http://{way}")),
+            WsTransport::new(format!("ws://{way}/v1/sync")),
+        )
+        .unwrap();
+        phone.start_private_space(started).await.unwrap_err();
+        phone.create_private_space("notes").await.unwrap()
+    };
+    let spaces = [created, started];
+    let mut notes = Vec::new();
+    for mode in [1, 0] {
+        assert!(server.terminate(Duration::from_secs(10)).await.is_some());
+        let db = rusqlite::Connection::open(server.dir.join("data.db")).unwrap();
+        assert_eq!(db.execute("UPDATE spaces SET mode = ?1 WHERE kind = 'notes'", [mode]).unwrap(), 2);
+        drop(db);
+        server.restart(&sqlite).await;
+        let phone = open(&server, "phone", &alice, &keys).await;
+        if mode == 1 {
+            for space in spaces {
+                assert_eq!(phone.private_state(space).unwrap(), PrivateState::NotPrivateOnServer);
+                notes.push(phone.write(space, |w| w.create("note", [("body", "a secret".into())])).unwrap().0);
+            }
+            // A later change to a space that is readable went up: nothing of the earlier ones did.
+            phone.write(readable, |w| w.create("note", [("body", "for all".into())])).unwrap();
+            eventually("the later change is up", || phone.read(|s| s.pending(readable, 10)).unwrap().is_empty()).await;
+            for space in spaces {
+                assert_eq!(phone.read(|s| s.pending(space, 10)).unwrap().len(), 1, "it waits here");
+            }
+        } else {
+            let laptop = open(&server, "laptop", &alice, &keys).await;
+            for (space, note) in spaces.into_iter().zip(&notes) {
+                eventually("the other device reads it", || {
+                    body(&laptop, space, *note) == Some(Value::from("a secret"))
+                })
+                .await;
+            }
+        }
+        let mut db = Vec::new();
+        for suffix in ["", "-wal"] {
+            db.extend(std::fs::read(server.dir.join(format!("data.db{suffix}"))).unwrap_or_default());
+        }
+        assert!(!db.windows(8).any(|w| w == b"a secret"), "the server never sees it (listed as mode {mode})");
+    }
+    drop(server);
 }

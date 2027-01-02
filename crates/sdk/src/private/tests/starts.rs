@@ -181,6 +181,91 @@ async fn a_failed_start_is_finished_by_the_background_task() {
     assert!(keys.ring.log(space).is_some());
 }
 
+/// A space the app created or started stays private when the server lists it as readable before its log started.
+#[tokio::test]
+async fn a_space_with_a_pending_start_stays_private_when_listed_as_readable() {
+    for created in [true, false] {
+        let (keys, _) = offline_keys();
+        let mut keys = Arc::into_inner(keys).unwrap();
+        start_server(&mut keys, None, |_, line| line.contains("/keys ").then_some(Some("503 Service Unavailable")))
+            .await;
+        let space = SpaceId::new_v7(1);
+        if created {
+            keys.create_space(space, "notes").await.unwrap();
+        } else {
+            keys.start_space(space).await.unwrap_err();
+        }
+        let (kind, mode) = ("notes".into(), SpaceMode::Readable);
+        let grant = SpaceGrant { space, kind, mode, status: SpaceStatus::Active, role: 1, parent: None };
+        keys.ring.granted(&mut keys.store.lock().unwrap(), &[grant]).unwrap();
+        assert!(keys.ring.is_private(space), "created: {created}");
+    }
+}
+
+/// The server refused the space for good after it left a first request unanswered: nothing is left to start.
+#[tokio::test]
+async fn a_space_the_server_refused_leaves_no_start() {
+    for (answer, kept) in [("403 Forbidden", false), ("429 Too Many Requests", true)] {
+        let (keys, _) = offline_keys();
+        let mut keys = Arc::into_inner(keys).unwrap();
+        let mut asked = false;
+        start_server(&mut keys, None, move |_, line| {
+            line.starts_with("POST /v1/spaces ").then(|| std::mem::replace(&mut asked, true).then_some(answer))
+        })
+        .await;
+        let space = SpaceId::new_v7(1);
+        keys.create_space(space, "notes").await.unwrap_err();
+        assert_eq!(!keys.ring.pending_starts().is_empty(), kept, "{answer}");
+        assert!(keys.ring.is_private(space), "{answer}");
+    }
+}
+
+/// A server that doesn't answer ends the pass: the next start isn't tried on it, and an app's create isn't held up.
+#[tokio::test]
+async fn a_server_that_doesnt_answer_ends_the_pass_over_pending_starts() {
+    let (keys, _) = offline_keys();
+    let mut keys = Arc::into_inner(keys).unwrap();
+    let state = start_server(&mut keys, None, |_, line| line.contains("/keys ").then_some(None)).await;
+    let mut grants = Vec::new();
+    for n in 1..=5 {
+        let (space, kind) = (SpaceId::new_v7(n), "notes".into());
+        keys.keep_start(space, true).unwrap();
+        let (mode, status) = (SpaceMode::Private, SpaceStatus::Active);
+        grants.push(SpaceGrant { space, kind, mode, status, role: u32::from(ROLE_ADMIN), parent: None });
+    }
+    keys.store.lock().unwrap().set_grants(AccountId::new_random(), &grants).unwrap();
+    assert!(matches!(keys.resume_starts().await, Err(Error::Network(_))));
+    assert_eq!(state.lock().unwrap().lines.iter().filter(|l| l.contains("/keys ")).count(), 1);
+}
+
+/// Two devices moved the account's box key at once and the server kept the other's: this device has nothing to give, and
+/// its background task goes on. It goes on too when the server refuses the box.
+#[tokio::test]
+async fn the_background_task_goes_on_when_the_server_has_another_box_key() {
+    for other_key in [true, false] {
+        let (keys, _) = offline_keys();
+        let mut keys = Arc::into_inner(keys).unwrap();
+        let (new, _) = offline_keys_of(Arc::new(AccountKeys::from_root(keys.ring.account().root().clone())));
+        let kept = other_device(&keys)();
+        if other_key {
+            keys.ring.rotate_box(&mut keys.store.lock().unwrap(), &[]).unwrap();
+        } else {
+            keys.ring.add_box(&mut keys.store.lock().unwrap(), &kept).unwrap();
+        }
+        let refuse = |_: &mut Started, line: &str| line.starts_with("PUT ").then_some(Some("409 Conflict"));
+        let state = start_server(&mut keys, Some(kept), refuse).await;
+        state.lock().unwrap().devices = [&keys, &*new].map(|k| k.ring.cert(1)).into();
+        let space = SpaceId::new_v7(1);
+        keys.keep_start(space, false).unwrap();
+        listed(&keys, space);
+        keys.ring.want_top_up();
+        let passed = keys.announce().await;
+        let puts = state.lock().unwrap().lines.iter().filter(|l| l.starts_with("PUT ")).count();
+        assert_eq!((passed.is_ok(), puts), if other_key { (true, 0) } else { (false, 1) });
+        assert!(keys.ring.log(space).is_some(), "the pending start is finished");
+    }
+}
+
 /// The background task leaves a start alone that was finished while it waited, and tries one again that the server was
 /// too busy for.
 #[tokio::test]
@@ -197,7 +282,7 @@ async fn a_start_is_posted_until_the_server_has_it_and_no_more() {
     .await;
     let posts = || state.lock().unwrap().lines.iter().filter(|l| l.contains("/keys ")).count();
     let space = SpaceId::new_v7(1);
-    keys.keep_start(space).unwrap();
+    keys.keep_start(space, false).unwrap();
     listed(&keys, space);
     let one = keys.rekeying.lock().await;
     let finished = async {
@@ -209,7 +294,7 @@ async fn a_start_is_posted_until_the_server_has_it_and_no_more() {
     assert_eq!(posts(), 1);
 
     let space = SpaceId::new_v7(2);
-    keys.keep_start(space).unwrap();
+    keys.keep_start(space, false).unwrap();
     listed(&keys, space);
     keys.resume_starts().await.unwrap_err();
     assert!(keys.ring.log(space).is_none());
@@ -252,7 +337,7 @@ async fn creating_a_space_publishes_no_box() {
         assert_eq!(e.kind(), if pending { ErrorKind::Retry } else { ErrorKind::Forbidden }, "{e}");
         assert_eq!(keys.ring.pending_starts(), []);
         // One that is on the server already waits: for the next pass, or for the next connection.
-        keys.keep_start(opened).unwrap();
+        keys.keep_start(opened, false).unwrap();
         listed(&keys, opened);
         assert_eq!(keys.resume_starts().await.is_err(), pending);
         assert_eq!(keys.start_refused.lock().unwrap().contains(&opened), !pending);

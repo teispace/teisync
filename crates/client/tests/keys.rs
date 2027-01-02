@@ -265,3 +265,56 @@ fn a_kept_space_settles_at_the_restored_servers_head() {
     assert!(!asked.iter().any(|m| matches!(m, Outgoing::PullKeys { .. })), "{asked:?}");
     assert_eq!(ring.settling_spaces(), vec![]);
 }
+
+/// What is written to a space this device created, while the server lists it as readable and its key log hasn't started,
+/// waits here. It goes up once there is a key, and only sealed.
+#[test]
+fn writes_to_a_created_space_listed_as_readable_wait_and_go_up_sealed() {
+    let schema = r#"
+        version = 1
+        [collections.note]
+        id = 1
+        fields = { body = { tag = 1, type = "text" } }
+    "#;
+    let schema = Arc::new(Schema::from_toml(schema).unwrap());
+    let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+    let ring = Arc::new(StoreKeyring::open(&mut store, Arc::new(AccountKeys::generate().unwrap())).unwrap());
+    let mut engine = SyncEngine::new(1).with_keyring(ring.clone());
+    let space = SpaceId::new_v7(1);
+    ring.start_private(&mut store, space, true).unwrap();
+    let grant = SpaceGrant {
+        space,
+        kind: "notes".into(),
+        mode: SpaceMode::Readable,
+        status: SpaceStatus::Active,
+        role: 1,
+        parent: None,
+    };
+    let welcome = Incoming::Welcome {
+        server_ms: 0,
+        account: AccountId::from_bytes([1; 16]),
+        spaces: vec![grant],
+        feed: None,
+        backend_epoch: [0; 16],
+    };
+    let mut step = |store: &mut Store, ev| sent(&engine.handle(store, 0, ev).unwrap());
+    step(&mut store, Event::Start);
+    step(&mut store, Event::Connected);
+    step(&mut store, Event::Received(welcome));
+    store.write(space, |w| w.create("note", [("body", "milk".into())])).unwrap();
+    let pushes = |out: Vec<Outgoing>| -> Vec<_> {
+        let changes = out.into_iter().filter_map(|m| match m {
+            Outgoing::Push { changes, .. } => Some(changes),
+            _ => None,
+        });
+        changes.flatten().collect()
+    };
+    assert_eq!(pushes(step(&mut store, Event::LocalWrite(space))), []);
+    assert_eq!(store.pending(space, 10).unwrap().len(), 1);
+    let mut went = Vec::new();
+    for (seq, payload) in (1..).zip(ring.create_events(space, 1).unwrap()) {
+        let event = Incoming::KeyEvent { space, seq: Seq(seq), prev: Seq(seq - 1), payload };
+        went.extend(pushes(step(&mut store, Event::Received(event))));
+    }
+    assert!(matches!(&went[..], [teisync_client::Envelope::Sealed(_)]), "{went:?}");
+}

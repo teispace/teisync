@@ -1602,10 +1602,12 @@ impl Client {
     ///
     /// [`Error::NoAccountKey`] ([`ErrorKind::Retry`]), with nothing created, while this device doesn't have the account's
     /// newest key (it just signed in with a recovery code, say): another of the account's devices hands it over when it is
-    /// online. Any other refusal, with nothing created either, when the server doesn't have the key this device holds.
+    /// online. After a server restore it may be refused ([`ErrorKind::Forbidden`]), with nothing created either, until the
+    /// app restarts or the account's key moves on.
     ///
     /// When only the start fails for now, this returns the id all the same: the space is there, and this device starts it
     /// by itself when it can. After a network error the space may be there too; then it is listed and started like that.
+    /// A space this device created stays private here whatever the server lists it as: nothing in it goes up plain.
     #[cfg(feature = "private")]
     pub async fn create_private_space(&self, kind: &str) -> Result<SpaceId, Error> {
         let k = self.keys()?;
@@ -1616,7 +1618,8 @@ impl Client {
 
     /// Starts the key log of a private space the app's backend created (through the admin API) with this
     /// account as an admin member: makes the first epoch key and makes this account the log's admin. When it fails the
-    /// start stays pending, as with [`Client::open_private_space`].
+    /// start stays pending, as with [`Client::open_private_space`], and the space stays private here whatever the server
+    /// lists it as.
     ///
     /// Also for a space that [`Client::create_private_space`] of an earlier version made and then failed to start: it is
     /// listed, never gets to [`PrivateState::Private`] by itself, and can't be deleted before it started.

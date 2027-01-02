@@ -1713,7 +1713,8 @@ public final class TeisyncClient: @unchecked Sendable {
     ///
     /// Throws `.retry` while this device doesn't have the account's newest key (it just signed in with a recovery code,
     /// say): another of the account's devices hands it over when it is online. Try again after its `retryAfterMs`;
-    /// nothing was created. Writes to a new space wait on this device until its first key exists; when the network fails
+    /// nothing was created. After a server restore it may throw `.forbidden` until the app restarts or the account's key
+    /// moves on. Writes to a new space wait on this device until its first key exists; when the network fails
     /// before that, this device goes on by itself later.
     public func createPrivateSpace(kind: String) async throws -> Data {
         var req = Teisync_Client_V1_CreatePrivateSpaceRequest()

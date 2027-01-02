@@ -2235,8 +2235,9 @@ public class TeisyncClient(
      *
      * Throws [ErrorCode.ERROR_CODE_RETRY] while this device doesn't have the account's newest key (it just signed in with a
      * recovery code, say): another of the account's devices hands it over when it is online. Try again after its
-     * `retryAfterMs`; nothing was created. Writes to a new space wait on this device until its first key exists; when the
-     * network fails before that, this device goes on by itself later.
+     * `retryAfterMs`; nothing was created. After a server restore it may throw [ErrorCode.ERROR_CODE_FORBIDDEN] until the
+     * app restarts or the account's key moves on. Writes to a new space wait on this device until its first key exists;
+     * when the network fails before that, this device goes on by itself later.
      */
     public suspend fun createPrivateSpace(kind: String): ByteString =
         CreatePrivateSpaceReply.parseFrom(call(Method.METHOD_CREATE_PRIVATE_SPACE, createPrivateSpaceRequest { this.kind = kind })).space

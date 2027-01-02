@@ -924,7 +924,8 @@ impl Keys {
     /// upgraded, and refuse classic grants from then on).
     async fn top_up(&self) -> Result<(), Error> {
         let Some(current) = self.fetch_box().await? else { return Ok(()) };
-        if current.generation() != self.ring.box_generation() {
+        // Also when two devices made a key at once and the server kept the other's: the server takes no other then.
+        if current.boxk() != self.ring.box_public() {
             return Ok(());
         }
         let keep = self.active_boxes().await?;
@@ -1062,7 +1063,7 @@ impl Keys {
                 }
             }
         }
-        self.top_up_due().await?;
+        go_on(&mut first, self.top_up_due().await)?;
         self.resync_posts().await?;
         go_on(&mut first, self.epochs().await)?;
         // Someone claimed an invite code of a space this account administers: invite their card as the code
@@ -1675,12 +1676,22 @@ impl Keys {
         self.ready_to_start().await?;
         if !self.post_space(space, kind).await? {
             // No answer: it may be there. Asked again, the server takes this for a retry.
-            self.keep_start(space)?;
-            if !self.post_space(space, kind).await? {
-                return Err(Error::Network("the server didn't say whether it created the space".into()));
+            self.keep_start(space, true)?;
+            match self.post_space(space, kind).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(Error::Network("the server didn't say whether it created the space".into()));
+                }
+                Err(e) => {
+                    // Refused for good: there is no space to start.
+                    if !may_pass_later(&e) {
+                        self.ring.drop_start(&mut self.store.lock().unwrap_or_else(PoisonError::into_inner), space)?;
+                    }
+                    return Err(e);
+                }
             }
         }
-        self.keep_start(space)?;
+        self.keep_start(space, true)?;
         match self.post_start(space).await {
             Err(e) if may_pass_later(&e) => {
                 self.changed.notify_one();
@@ -1702,10 +1713,11 @@ impl Keys {
         }
     }
 
-    /// Opens `space` as private here, with a pending start until its key log is here ([`Keys::resume_starts`]).
-    fn keep_start(&self, space: SpaceId) -> Result<(), Error> {
+    /// Makes `space`, which this device `created` or starts for the app, private here for good, with a pending start until
+    /// its key log is here ([`Keys::resume_starts`]).
+    fn keep_start(&self, space: SpaceId, created: bool) -> Result<(), Error> {
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(self.ring.open_private(&mut store, space)?)
+        Ok(self.ring.start_private(&mut store, space, created)?)
     }
 
     /// Opens `space` as private here (see [`Client::open_private_space`](crate::Client::open_private_space)) and
@@ -1728,7 +1740,8 @@ impl Keys {
     /// and posts the first key events of the others once the last handshake listed them as private with this
     /// account as admin. A conflict (another device of the account started the log first; it comes on the sync
     /// connection) or another refusal (the space changed on the server since) isn't posted again until the next
-    /// connection. A failure in one space doesn't hold up the others; the first comes back, so the pass is retried.
+    /// connection. What every space would meet (the network, a busy server) ends the pass, which is retried: an app's
+    /// create waits for this one meanwhile.
     async fn resume_starts(&self) -> Result<(), Error> {
         if self.ring.pending_starts().is_empty() {
             return Ok(());
@@ -1766,9 +1779,7 @@ impl Keys {
                 Err(e @ Error::Server { .. }) if !may_pass_later(&e) => {
                     self.start_refused.lock().unwrap_or_else(PoisonError::into_inner).insert(space);
                 }
-                Err(e) => {
-                    first.get_or_insert(e);
-                }
+                r => go_on(&mut first, r)?,
             }
         }
         first.map_or(Ok(()), Err)
@@ -1811,7 +1822,7 @@ impl Keys {
     /// Starts the key log of a space that is on the server already.
     pub(crate) async fn start_space(&self, space: SpaceId) -> Result<(), Error> {
         self.ensure_registered().await?;
-        self.keep_start(space)?;
+        self.keep_start(space, false)?;
         let _one = self.rekeying.lock().await;
         self.ready_to_start().await?;
         self.post_start(space).await

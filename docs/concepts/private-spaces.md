@@ -12,7 +12,11 @@ client.add_account(space, friend, teisync::keys::ROLE_WRITER).await?;
 ```
 
 Creating a space needs the network and the account's newest key. A device that just signed in with a recovery code may
-still wait for it: the call then fails with a retryable error, and works once another of the account's devices was online.
+still wait for it: the call then fails with a retryable error, and works once another of the account's devices was online. After a server
+restore it may be refused until the app restarts or the account's key moves on.
+
+A space that a device created or started stays private there, whatever the server lists it as: what is written to it waits
+on the device until it can be sealed.
 
 A private space starts with the first events of its key log. One that is listed for the account but never gets to
 `PrivateState::Private` may lack them: an app's backend made it, or an earlier version of the SDK failed while creating
