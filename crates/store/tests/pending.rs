@@ -262,3 +262,59 @@ fn a_write_of_too_many_ops_is_refused_at_once() {
     let local = s.create_local_space("t").unwrap();
     names(&mut s, local, MAX_CHANGE_OPS + 1).unwrap();
 }
+
+/// A space the account is about to leave takes no writes that would sync, whatever others do, until whoever closed it
+/// says that the account stays, or the server lists the account's spaces after it was asked; also after a restart.
+#[test]
+fn a_closed_space_refuses_writes_until_it_is_opened_or_dropped() {
+    use teisync_foundation::{SpaceGrant, SpaceMode, SpaceStatus};
+    use teisync_store::Leaving;
+    let path = std::env::temp_dir().join(format!("teisync-closed-{}.db", ChangeId::new_random()));
+    let open = || teisync_store::Store::open(&path, schema(), clock()).unwrap();
+    let mut s = open();
+    let (space, other) = (SpaceId::new_v7(1), SpaceId::new_v7(2));
+    let account = teisync_foundation::AccountId::new_random();
+    let status = SpaceStatus::Active;
+    let grant = SpaceGrant { space, kind: "t".into(), mode: SpaceMode::Private, status, role: 1, parent: None };
+    let list = [grant];
+    let write = |s: &mut teisync_store::Store, space| s.write(space, |w| w.create("task", [("name", "a".into())]));
+    let refused = |s: &mut teisync_store::Store| matches!(write(s, space), Err(teisync_store::StoreError::Invalid(_)));
+    s.set_grants(account, &list).unwrap();
+
+    assert!(s.close_space(space).unwrap());
+    assert!(!s.close_space(space).unwrap(), "someone else is at it");
+    s.set_grants(account, &list).unwrap();
+    assert!(refused(&mut s), "a list from before the answer");
+    write(&mut s, other).unwrap();
+    s.open_space(space).unwrap();
+    write(&mut s, space).unwrap();
+
+    // No answer, and still a member by the next list.
+    assert!(s.close_space(space).unwrap());
+    s.leave_unanswered(space).unwrap();
+    assert!(refused(&mut s));
+    s.set_grants(account, &list).unwrap();
+    write(&mut s, space).unwrap();
+
+    // Stopped before the answer: closed when it starts again, and whoever asks again takes it over.
+    assert!(s.close_space(space).unwrap());
+    drop(s);
+    let mut s = open();
+    assert_eq!(s.leaving(space), Some(Leaving::Unanswered));
+    assert!(refused(&mut s));
+    assert!(s.close_space(space).unwrap());
+
+    // Out: closed until the device drops the space, and nobody asks again.
+    s.space_left(space).unwrap();
+    assert!(refused(&mut s) && !s.close_space(space).unwrap());
+    s.set_grants(account, &[]).unwrap();
+    assert_eq!(s.leaving(space), Some(Leaving::Gone));
+    write(&mut s, space).unwrap();
+    // Back in it later.
+    s.set_grants(account, &list).unwrap();
+    assert_eq!(s.leaving(space), None);
+    drop(s);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}

@@ -1150,6 +1150,9 @@ impl Sim {
         let frame = decode_frame(bytes).map_err(err("decode frame"))?;
         let msg = self.devs[i].codec.decode(frame).map_err(err("client decode"))?;
         if let Some(msg) = msg {
+            // What a refused change wrote can go again in others of the device's own, behind the change that makes the
+            // note it points at: those are new in its outbox.
+            let waiting = matches!(msg, Incoming::PushResult { .. }).then(|| self.outbox(i)).transpose()?;
             if let Incoming::PushResult { results, .. } = &msg {
                 for (change, o) in results {
                     match o {
@@ -1188,7 +1191,28 @@ impl Sim {
             if let Incoming::Error { kind, message, .. } = &msg {
                 self.log(format!("dev{i} got error {kind:?}: {message}"));
             }
+            let refused: Vec<ChangeId> = match (&msg, &waiting) {
+                (Incoming::PushResult { results, .. }, Some(waiting)) => results
+                    .iter()
+                    .filter(|(c, o)| {
+                        matches!(o, PushOutcome::Rejected { retryable: false, .. })
+                            && waiting.iter().any(|(_, w)| w == c)
+                    })
+                    .map(|(c, _)| *c)
+                    .collect(),
+                _ => Vec::new(),
+            };
             self.event(i, Event::Received(msg))?;
+            if let Some(waiting) = waiting {
+                let mut new = Vec::new();
+                for (space, c) in self.outbox(i)?.difference(&waiting).copied().collect::<Vec<_>>() {
+                    self.log(format!("dev{i}: change {c} takes the place of a refused one"));
+                    self.devs[i].committed.insert(c);
+                    self.committed(i, space, c)?;
+                    new.push(c);
+                }
+                self.refused_or_again(i, &refused, &new)?;
+            }
         }
         Ok(())
     }
@@ -1905,6 +1929,40 @@ impl Sim {
             self.event(i, Event::LocalWrite(board))?;
         }
         Ok(())
+    }
+
+    /// The changes in device `i`'s outbox, with their spaces.
+    fn outbox(&self, i: usize) -> R<BTreeSet<(SpaceId, ChangeId)>> {
+        let rows = self.devs[i].store.query("SELECT space, change_id FROM _ts_outbox", &[]).map_err(err("outbox"))?;
+        rows.iter()
+            .map(|row| match row.as_slice() {
+                [Value::Bytes(space), Value::Bytes(c)] => SpaceId::from_slice(space).zip(ChangeId::from_slice(c)),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| format!("dev{i}: an outbox row without its ids"))
+    }
+
+    /// Each change of device `i` the server just `refused` is in "Couldn't sync", or goes again whole in one of the
+    /// `new` ones, which hold nothing else: what a device writes in the place of a change is the app's, op for op. Only
+    /// what was taken out of a set since is taken out again, as a removal names the changes whose adds it saw.
+    fn refused_or_again(&self, i: usize, refused: &[ChangeId], new: &[ChangeId]) -> R<()> {
+        let listed = self.devs[i].store.couldnt_sync().map_err(err("couldn't sync"))?;
+        let mut new: Vec<ChangeId> = new.iter().filter(|n| !self.history.only_takes_out(**n, new)).copied().collect();
+        for c in refused {
+            let again = new.iter().position(|n| self.history.same_write(*c, *n));
+            if let Some(n) = again {
+                new.remove(n);
+            }
+            let listed = listed.iter().any(|(cs, ..)| cs.change_id == *c);
+            if listed == again.is_some() {
+                return Err(format!("dev{i}: refused change {c}: listed {listed}, goes again {}", again.is_some()));
+            }
+        }
+        match new.first() {
+            Some(n) => Err(format!("dev{i}: change {n} takes the place of no refused one")),
+            None => Ok(()),
+        }
     }
 
     /// Records change `c` that device `i` just committed in `space`, as its outbox holds it, and checks the device

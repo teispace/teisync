@@ -133,7 +133,9 @@ public  final class WriteReply extends
   private com.google.protobuf.ByteString changeId_;
   /**
    * <pre>
-   * The change id (16 bytes); empty when the write changed nothing.
+   * The change id (16 bytes); empty when the write changed nothing. A change refused because it points at a record of
+   * a later change goes again under a new id: match by record, or read METHOD_PENDING and METHOD_COULDNT_SYNC afresh
+   * before acting on ids.
    * </pre>
    *
    * <code>bytes change_id = 2;</code>
@@ -145,7 +147,9 @@ public  final class WriteReply extends
   }
   /**
    * <pre>
-   * The change id (16 bytes); empty when the write changed nothing.
+   * The change id (16 bytes); empty when the write changed nothing. A change refused because it points at a record of
+   * a later change goes again under a new id: match by record, or read METHOD_PENDING and METHOD_COULDNT_SYNC afresh
+   * before acting on ids.
    * </pre>
    *
    * <code>bytes change_id = 2;</code>
@@ -158,7 +162,9 @@ public  final class WriteReply extends
   }
   /**
    * <pre>
-   * The change id (16 bytes); empty when the write changed nothing.
+   * The change id (16 bytes); empty when the write changed nothing. A change refused because it points at a record of
+   * a later change goes again under a new id: match by record, or read METHOD_PENDING and METHOD_COULDNT_SYNC afresh
+   * before acting on ids.
    * </pre>
    *
    * <code>bytes change_id = 2;</code>
@@ -375,7 +381,9 @@ public  final class WriteReply extends
 
     /**
      * <pre>
-     * The change id (16 bytes); empty when the write changed nothing.
+     * The change id (16 bytes); empty when the write changed nothing. A change refused because it points at a record of
+     * a later change goes again under a new id: match by record, or read METHOD_PENDING and METHOD_COULDNT_SYNC afresh
+     * before acting on ids.
      * </pre>
      *
      * <code>bytes change_id = 2;</code>
@@ -387,7 +395,9 @@ public  final class WriteReply extends
     }
     /**
      * <pre>
-     * The change id (16 bytes); empty when the write changed nothing.
+     * The change id (16 bytes); empty when the write changed nothing. A change refused because it points at a record of
+     * a later change goes again under a new id: match by record, or read METHOD_PENDING and METHOD_COULDNT_SYNC afresh
+     * before acting on ids.
      * </pre>
      *
      * <code>bytes change_id = 2;</code>
@@ -401,7 +411,9 @@ public  final class WriteReply extends
     }
     /**
      * <pre>
-     * The change id (16 bytes); empty when the write changed nothing.
+     * The change id (16 bytes); empty when the write changed nothing. A change refused because it points at a record of
+     * a later change goes again under a new id: match by record, or read METHOD_PENDING and METHOD_COULDNT_SYNC afresh
+     * before acting on ids.
      * </pre>
      *
      * <code>bytes change_id = 2;</code>

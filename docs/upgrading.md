@@ -40,8 +40,33 @@ it. A change an older app build queued with more is refused by the server for go
 with the reason; the app's other changes go on. A backend write of more is answered `400`. Servers can set another
 limit (`[limits] max_change_ops`), but the SDK keeps to 10,000.
 
-Moves (`leave_with`) and imports of records that come to more than 1 MiB together no longer end in "Couldn't sync": they
-go in changes that fit. A record over the limit by itself still does.
+Moves (`leave_with`) and imports of large records no longer end in "Couldn't sync" for being over 1 MiB together: they
+go in changes that fit. Parts an older app build left in the outbox are cut up when the server refuses them. Parts it
+already refused are written by the next `leave_with` or `import_local`, which also gives moved records back the strict
+refs an older build cleared because the record they point at moved in a later change. That needs the source space: once
+an older build has left a private space, or the app has deleted the local one, there is nothing to restore from.
+
+`leave_with` now writes nothing until the device is connected and has caught up: offline it returns with `pending`
+above 0 (the records to move) and no copies in the outbox. Call it again when it is above 0, as before. While it leaves
+a private space, writes in that space fail with `invalid`. They do until the outcome is known: when the server's answer
+to the leave doesn't come within the timeout, the call returns with `pending` 1 and the space opens again, or is gone,
+with the server's next list of spaces. A call after one whose answer was lost returns `left`. When no connection to
+the server can be made, the leave was never sent and the space opens at once. A leave request that a proxy holds up for
+longer than that can still take effect after the space opened again.
+
+What is done to a copy in the target while a move goes on stays, and a copy put in Trash there stays there unless its
+record was written in the source later. Four things don't come along with `leave_with`: a field another device set in
+the source before the record was copied, when this device hears of it only after (the copy's value wins); what is
+counted, or added to or taken from a set, on a record after it left the source; what a device counted in the source and
+copied, when its connection ends before the source's change is sent and another device goes on with the move; and what
+another device of the account wrote in the source and this one hasn't heard of when it leaves, which stays behind or
+shows under "Couldn't sync" on that device. After going back to an earlier build, moving records to the same space a
+second time may count twice what counters hold.
+
+A move that an older build left half done goes on as it did there, for the records it had copied already (and for copies
+a device has from a snapshot, or that another device made of a record that came back): each round sets the copy's counts
+to the source's, so what was counted on the copy is lost, and an element taken out of a set in the source stays in the
+copy.
 
 A push that changes many large records takes more round trips: the server takes changes to 8 MiB of stored records a
 push (`[sync] max_push_stored_bytes`), and devices send the rest at once. An app build from before this upgrade waits

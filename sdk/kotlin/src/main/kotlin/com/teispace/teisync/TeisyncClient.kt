@@ -807,7 +807,11 @@ public class TeisyncClient(
         call(Method.METHOD_SET_TOKEN, setTokenRequest { this.token = token })
     }
 
-    /** Writes [ops] in one local transaction, with an optional [mutation] intent; the change syncs in the background. */
+    /**
+     * Writes [ops] in one local transaction, with an optional [mutation] intent; the change syncs in the background.
+     * A change refused because it points at a record of a later change goes again under a new id: match by record, or
+     * read [pending] and [couldntSync] afresh before acting on ids.
+     */
     public suspend fun write(space: ByteString, ops: List<WriteOp>, mutation: MutationCall? = null): WriteReply {
         val request = writeRequest {
             this.space = space
@@ -1488,7 +1492,8 @@ public class TeisyncClient(
     /**
      * This device's `first_wins` writes that lost to an earlier one in the server's order, oldest first, so the app
      * can tell the person ("that name was taken"). [changes] names the changes in `lostClaimsList` as it happens;
-     * this list keeps them until [dismissLostClaims]. A write still pending shows as written, tentatively. Local.
+     * this list keeps them until [dismissLostClaims]. A write still pending shows as written, tentatively. A write
+     * that went again after a refusal has a new id. Local.
      */
     public suspend fun lostClaims(): List<LostClaim> =
         LostClaimsReply.parseFrom(call(Method.METHOD_LOST_CLAIMS, lostClaimsRequest {})).claimsList
@@ -1516,7 +1521,8 @@ public class TeisyncClient(
     /**
      * Drops pending changes (`LocalChange.changeId` from [pending]) and undoes them on this device, at the person's
      * request: what they touched goes back to what the server confirmed plus the changes still pending. Ids no longer
-     * pending are skipped. A change already on its way may still reach the server: [stop] first to be sure. Local.
+     * pending are skipped, so take them from the newest list: a write that went again after a refusal has a new id. A
+     * change already on its way may still reach the server: [stop] first, then read [pending], to be sure. Local.
      */
     public suspend fun discardPending(changes: List<ByteString>) {
         call(Method.METHOD_DISCARD_PENDING, discardPendingRequest { this.changes.addAll(changes) })
@@ -1672,7 +1678,8 @@ public class TeisyncClient(
      * Undoes a change from [history] with a new change that syncs like any write: fields back to their earlier values, a
      * create to Trash, a delete restored. A field that changed again since stays as it is and is listed in `skippedList`,
      * so an undo never overwrites a later edit; undoing the undo redoes the change. Throws [TeisyncException] with
-     * `ERROR_CODE_NOT_FOUND` when the change isn't in any history on this device.
+     * `ERROR_CODE_NOT_FOUND` when the change isn't in any history on this device. Take the id from [history]: a write
+     * that went again after a refusal has a new one.
      */
     public suspend fun undo(changeId: ByteString): Undone =
         UndoReply.parseFrom(call(Method.METHOD_UNDO, undoRequest { this.changeId = changeId }))
@@ -2363,7 +2370,17 @@ public class TeisyncClient(
      * records per change. Records others created stay, and so do key-value entries and series chunks; only records
      * this device holds move. The copies in [to] go first and the server takes them (it waits up to [timeoutMs] in
      * all; sync must be on) before [from] lets go; a refused copy (`refused`) stops it there. It leaves [from] when it
-     * is private and nothing was refused. Files of moved records stay held by [from] alone. A readable or server space's membership is the app's
+     * is private and nothing was refused. What the app writes in [from] meanwhile comes along; from the last check on,
+     * writes in a private [from] throw INVALID until the account is out. When the server's answer to the leave doesn't
+     * come in time, `pending` is above 0 and [from] stays closed until the server's next list of spaces.
+     *
+     * What anyone changes on a copy in [to] meanwhile stays, and a copy put in Trash there stays there, unless its
+     * record was written in [from] since. Three things don't come along: a field another device set in [from] before
+     * the record was copied, heard of only after (the copy's value wins); what is counted, or added to or taken from a
+     * set, on a record after it left [from]; and what another device of the account wrote in [from] and this one hasn't
+     * heard of when it leaves, which stays behind or is refused on that device.
+     *
+     * Files of moved records stay held by [from] alone. A readable or server space's membership is the app's
      * backend's, so there it stops after the moves. Call it again when `pending` is above 0 or leaving failed: it moves
      * nothing twice. Throws INVALID before the account is known (the first connection, or `accountRoot` for a private
      * space) or when [from] and [to] are the same.

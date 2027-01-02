@@ -12,7 +12,8 @@ public interface LostClaimOrBuilder extends
 
   /**
    * <pre>
-   * The change that made it (16 bytes): the id its write returned.
+   * The change that made it (16 bytes): the id its write returned, or a new one if it was refused and went again
+   * (WriteReply.change_id).
    * </pre>
    *
    * <code>bytes change_id = 1;</code>

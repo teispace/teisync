@@ -63,6 +63,8 @@ pub(crate) fn drop_visible(tx: &Connection, schema: &Schema, space: SpaceId) -> 
     }
     // A kv collection the schema no longer has.
     tx.exec("DELETE FROM _ts_kv WHERE space = ?1", [s])?;
+    // A move back here would start from nothing.
+    tx.exec("DELETE FROM _ts_brought WHERE space = ?1", [s])?;
     Ok(tags)
 }
 

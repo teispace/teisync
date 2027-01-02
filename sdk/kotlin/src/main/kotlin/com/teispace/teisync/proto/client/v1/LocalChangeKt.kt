@@ -35,7 +35,7 @@ public object LocalChangeKt {
 
     /**
      * ```
-     * Its change id (16 bytes).
+     * Its change id (16 bytes): not the one its write returned if it was refused and went again (WriteReply.change_id).
      * ```
      *
      * `bytes change_id = 1;`
@@ -49,7 +49,7 @@ public object LocalChangeKt {
       }
     /**
      * ```
-     * Its change id (16 bytes).
+     * Its change id (16 bytes): not the one its write returned if it was refused and went again (WriteReply.change_id).
      * ```
      *
      * `bytes change_id = 1;`

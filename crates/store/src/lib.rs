@@ -10,9 +10,11 @@
 //!
 //! The store is synchronous and owns one connection; the client runs it on its own thread.
 
+mod again;
 mod applied;
 mod asof;
 mod authors;
+mod brought;
 mod cipher;
 mod claims;
 mod codec;
@@ -29,6 +31,7 @@ mod history;
 mod import;
 mod keys;
 mod leave;
+mod leaving;
 mod left;
 mod local;
 mod pending;
@@ -66,6 +69,7 @@ pub use history::{FieldChange, HistoryEntry, SkipReason, TrashItem, UndoSkip, Un
 pub use import::{Duplicate, IMPORT_BATCH, IMPORT_MUTATION, Imported};
 pub use keys::{DeviceRow, KeyringRows, KeyringUpdate, MlsRow, MlsWrite};
 pub use leave::{LEAVE_CHUNK, LEAVE_MUTATION, RecordRef};
+pub use leaving::Leaving;
 pub use left::{LEFT_MESSAGE, LeftSpace};
 pub use local::{CopyFilter, LocalSpace};
 pub use pending::{PendingChange, PendingTarget, PendingTouch};
