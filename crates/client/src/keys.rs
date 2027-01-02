@@ -76,6 +76,10 @@ pub enum KeysError {
     /// joined, or under a rotation that hasn't arrived here yet).
     #[error("no key for the space or its epoch on this device")]
     NoKey,
+    /// This device is still reading the space's keys (again, after a server restore): what it would hand out now lacks
+    /// some. Try again later.
+    #[error("this device is still reading the space's keys: try again later")]
+    StillReading,
     /// The account isn't a member of the space (any more): the sender of a sealed notice, or this account sealing.
     #[error("not a member of the space")]
     NotMember,
@@ -1145,6 +1149,19 @@ impl StoreKeyring {
             .then_some(key)
     }
 
+    /// Whether keys of `space` are on their way to this device: it reads the log again, the restored server's log isn't the
+    /// one it has, or the key of the log's newest epoch isn't here yet. Never for a space the account isn't in.
+    fn keys_behind(&self, space: SpaceId) -> bool {
+        let me = self.account.identity_public();
+        self.read(|s| {
+            let Some(log) = s.logs.get(&space) else { return false };
+            self.in_space(s, space, &me)
+                && (s.resync.get(&space).is_some_and(|r| r.phase != Phase::Relaying)
+                    || !s.epochs.contains_key(&(space, log.epoch())))
+        })
+        .unwrap_or(false)
+    }
+
     /// The log of `space`'s parent, when it has one and this account is a member of it by that log. A log of a parent
     /// this account left stops where it left, so it says nothing about the parent now.
     fn parent_log<'a>(&self, s: &'a State, log: &Log) -> Option<&'a Log> {
@@ -1193,6 +1210,9 @@ impl StoreKeyring {
         if self.log(parent).is_some_and(|l| l.parent().is_some()) {
             return Err(KeysError::Membership("the parent has a parent itself: parents are one level deep"));
         }
+        if self.keys_behind(space) || self.keys_behind(parent) {
+            return Err(KeysError::StillReading);
+        }
         let under = self
             .newest_key(parent)
             .ok_or(KeysError::Membership("this device isn't in the parent space, or waits for its newest key"))?;
@@ -1217,6 +1237,10 @@ impl StoreKeyring {
         let mut log = self.admin_log(space)?;
         if log.parent().is_none() {
             return Err(KeysError::Membership("the space has no parent"));
+        }
+        // (An admin outside the parent isn't given the parent's keys, and waits for none.)
+        if self.keys_behind(space) && self.read(|s| self.parent_log(s, &log).is_some()).unwrap_or(false) {
+            return Err(KeysError::StillReading);
         }
         // Its own members still lack the keys of epochs the parent's members started: nobody can hand them out later.
         let mut out = self.hand_out(space, &mut log)?.unwrap_or_default();
@@ -1564,6 +1588,10 @@ impl StoreKeyring {
         entry: Entry,
         card: &AccountCard,
     ) -> Result<Vec<Vec<u8>>, KeysError> {
+        // Nobody hands out later what is left out here.
+        if self.keys_behind(space) {
+            return Err(KeysError::StillReading);
+        }
         let keys: Vec<EpochKey> = self
             .read(|s| s.epochs.range((space, 0)..=(space, u32::MAX)).map(|(_, k)| k.clone()).collect())
             .unwrap_or_default();
@@ -1691,6 +1719,9 @@ impl StoreKeyring {
     /// newest epoch key this device holds, so any admin device of the space can act on a claim.
     pub fn new_invite(&self, space: SpaceId, role: u16, history: bool) -> Result<NewInvite, KeysError> {
         self.admin_log(space)?;
+        if self.keys_behind(space) {
+            return Err(KeysError::StillReading);
+        }
         let key = self
             .read(|s| current_epoch(s, space).and_then(|e| s.epochs.get(&(space, e)).cloned()))
             .flatten()
@@ -4713,6 +4744,80 @@ mod tests {
         let ab = d1.account_box(&[(s2.device_id(), Recipient { boxk: p2.boxk, pq: p2.pq })]).unwrap().unwrap();
         d2.add_box(&mut s2, &ab).unwrap();
         assert_eq!((d2.box_generation(), d2.box_public()), (1, d1.box_public()));
+    }
+
+    /// The entry that starts an epoch comes before its key. In between a device hands out no history, which would lack that
+    /// key for good: not to a new member or invitee, for a code, or under a parent. What needs no older key goes on.
+    #[test]
+    fn history_is_handed_out_once_the_newest_key_is_here() {
+        let (mut s1, mut s2) = (store(), store());
+        let account = Arc::new(AccountKeys::generate().unwrap());
+        let d1 = StoreKeyring::open(&mut s1, account.clone()).unwrap();
+        let d2 = StoreKeyring::open(&mut s2, account).unwrap();
+        let card = || AccountCard::new(&AccountKeys::generate().unwrap()).unwrap();
+        let [space, parent, other] = [1, 2, 3].map(SpaceId::new_v7);
+        let mut logs = [space, parent, other].map(|sp| (sp, d1.create_events(sp, 1).unwrap()));
+        let all = |logs: &[(SpaceId, Vec<Vec<u8>>)], s1: &mut Store, s2: &mut Store| {
+            for (sp, log) in logs {
+                catch_up(&d1, s1, *sp, log);
+                catch_up(&d2, s2, *sp, log);
+            }
+        };
+        all(&logs, &mut s1, &mut s2);
+        let bob = card();
+        logs[0].1.extend(d1.add_events(space, &bob, 2).unwrap());
+        logs[2].1.extend(d1.attach_events(other, parent).unwrap());
+        all(&logs, &mut s1, &mut s2);
+        // The other device starts an epoch in the first space, and in the last one, under its parent. The entry comes alone.
+        let next = d2.invite_events(space, &card(), 2, false).unwrap();
+        let entry = |e: &Vec<u8>| matches!(KeyPayload::from_bytes(e), Ok(KeyPayload::Member(_)));
+        let entries = next.iter().take_while(|e| entry(e)).count();
+        logs[0].1.extend_from_slice(&next[..entries]);
+        let under = d2.invite_events(other, &card(), 2, false).unwrap();
+        let under_entries = under.iter().take_while(|e| entry(e)).count();
+        logs[2].1.extend_from_slice(&under[..under_entries]);
+        all(&logs, &mut s1, &mut s2);
+        assert!(d1.epoch(space, 1).is_none() && d1.epoch(other, 1).is_none());
+        let waits = |r: Result<(), KeysError>| matches!(r, Err(KeysError::StillReading));
+        let history = || {
+            [
+                d1.add_events(space, &card(), 2).map(drop),
+                d1.invite_events(space, &card(), 2, true).map(drop),
+                d1.new_invite(space, 2, true).map(drop),
+                d1.attach_events(space, parent).map(drop),
+                d1.detach_events(other).map(drop),
+            ]
+        };
+        for (i, r) in history().into_iter().enumerate() {
+            assert!(waits(r), "{i}");
+        }
+        assert!(d1.invite_events(space, &card(), 2, false).is_ok());
+        assert!(d1.remove_events(space, bob.identity()).is_ok());
+        logs[0].1.extend_from_slice(&next[entries..]);
+        logs[2].1.extend_from_slice(&under[under_entries..]);
+        all(&logs, &mut s1, &mut s2);
+        for (i, r) in history().into_iter().enumerate() {
+            assert!(r.is_ok(), "{i}: {r:?}");
+        }
+
+        // The server was restored: once its log is read again. One that goes another way than this device's has epochs
+        // whose keys this device doesn't take yet.
+        let mut branch = logs[0].1.clone();
+        let more = d2.invite_events(space, &card(), 2, false).unwrap();
+        feed(&d2, &mut s2, space, &more, branch.len() as u64);
+        branch.extend(more);
+        let remove = d1.remove_events(space, bob.identity()).unwrap();
+        for (goes_on, log) in [(true, logs[0].1.clone()), (false, branch)] {
+            if !goes_on {
+                feed(&d1, &mut s1, space, &remove, logs[0].1.len() as u64);
+            }
+            d1.restore(&mut s1).unwrap();
+            assert!(waits(d1.add_events(space, &card(), 2).map(drop)));
+            catch_up(&d1, &mut s1, space, &log);
+            d1.caught_up(&mut s1, space).unwrap();
+            let add = d1.add_events(space, &card(), 2).map(drop);
+            assert!(if goes_on { add.is_ok() } else { waits(add) }, "{goes_on}");
+        }
     }
 
     #[test]

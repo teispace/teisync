@@ -53,7 +53,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use teisync_client::SyncStatus;
-use teisync_client::{Keyring, StoreKeyring};
+use teisync_client::{Keyring, KeysError, StoreKeyring};
 use teisync_crypto::delivery::{AccountBox, AccountCard};
 use teisync_crypto::identity::{IdentityChange, IdentityLink};
 use teisync_crypto::invite::InviteCode;
@@ -1072,7 +1072,12 @@ impl Keys {
         // do once it synced.
         for (space, claim) in self.ring.claims() {
             // Nothing to post (the claimant is in the space already, or the claim no longer checks out here): drop it.
-            if let Ok(Some(events)) = self.ring.claim_events(space, &claim) {
+            let events = self.ring.claim_events(space, &claim);
+            // The space's keys still come: the claim waits for them.
+            if matches!(events, Err(KeysError::StillReading)) {
+                continue;
+            }
+            if let Ok(Some(events)) = events {
                 match self.post(space, events).await {
                     // The log moved on: try again once it synced.
                     Err(Error::Server { status: 409, .. }) => continue,
@@ -1234,10 +1239,11 @@ impl Keys {
     /// the events it missed to arrive on the sync connection, then builds and posts the change again on the new
     /// head, up to [`CATCH_UP_TRIES`] times within [`CATCH_UP`]. A change that is no longer valid at the new head
     /// fails as building it does (the last admin leaving, say); the conflict comes back only when this device
-    /// didn't catch up in time (offline, say).
-    pub(crate) async fn caught_up<F>(&self, mut attempt: impl FnMut() -> F) -> Result<(), Error>
+    /// didn't catch up in time (offline, say). One that can't be built while the space's keys still come
+    /// ([`KeysError::StillReading`]) waits for them as long, however many events bring them.
+    pub(crate) async fn caught_up<F, T>(&self, mut attempt: impl FnMut() -> F) -> Result<T, Error>
     where
-        F: Future<Output = Result<(), Error>>,
+        F: Future<Output = Result<T, Error>>,
     {
         let deadline = tokio::time::Instant::now() + CATCH_UP;
         let mut tries = 1;
@@ -1245,6 +1251,13 @@ impl Keys {
             // Watch from before the attempt, so events that land while it runs count.
             let mut moved = self.received.subscribe();
             match attempt().await {
+                Err(e @ Error::Keys(KeysError::StillReading)) => {
+                    if tokio::time::Instant::now() >= deadline
+                        || !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(())))
+                    {
+                        return Err(e);
+                    }
+                }
                 Err(e @ Error::Server { status: 409, .. }) if tries < CATCH_UP_TRIES => {
                     tries += 1;
                     if !matches!(tokio::time::timeout_at(deadline, moved.changed()).await, Ok(Ok(()))) {
@@ -1273,21 +1286,17 @@ impl Keys {
         build: impl Fn() -> Result<Vec<Vec<u8>>, Error>,
         asked: &AtomicBool,
     ) -> Result<(), Error> {
+        let deadline = tokio::time::Instant::now() + CATCH_UP;
         self.caught_up(|| async {
-            self.settled(space).await;
+            self.settled_by(space, deadline).await;
             self.post_asking(space, build()?, asked).await
         })
         .await
     }
 
-    /// Waits (up to [`CATCH_UP`]) until this device applied the key events it posted to `space` itself. A change
-    /// built before then would miss them: an add after a remove would wrap the epochs before the remove's
-    /// rotation, and the new member couldn't read what is sealed with the new one.
-    async fn settled(&self, space: SpaceId) {
-        self.settled_by(space, tokio::time::Instant::now() + CATCH_UP).await;
-    }
-
-    /// [`Keys::settled`] until `deadline`.
+    /// Waits (until `deadline`) until this device applied the key events it posted to `space` itself. A change built
+    /// before then would miss them: an add after a remove would wrap the epochs before the remove's rotation, and the new
+    /// member couldn't read what is sealed with the new one.
     async fn settled_by(&self, space: SpaceId, deadline: tokio::time::Instant) {
         loop {
             let mut moved = self.received.subscribe();
@@ -1614,7 +1623,8 @@ impl Keys {
         ttl: Duration,
     ) -> Result<CreatedInvite, Error> {
         self.ensure_registered().await?;
-        let draft = self.ring.new_invite(space, role, history).map_err(Error::Keys)?;
+        let draft =
+            self.caught_up(|| async { self.ring.new_invite(space, role, history).map_err(Error::Keys) }).await?;
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
         let body = json!({
             "id": hex(&draft.id),
@@ -3318,12 +3328,182 @@ mod tests {
         }
     }
 
+    /// Alice's device in a space she runs, whose server was restored and has gone on from there with two epochs of another
+    /// device of hers. She removed Dan there again, and the device took that log: it reads it from the start, and has the
+    /// first epoch's key so far. Returns what the server holds too.
+    #[cfg(feature = "mls")]
+    async fn reading_again(space: SpaceId) -> (Arc<Keys>, Arc<Mutex<KeyLogs>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let account = Arc::new(AccountKeys::generate().unwrap());
+        let (keys, _) = offline_keys_of(account.clone());
+        let mut keys = Arc::into_inner(keys).unwrap();
+        keys.url = format!("http://{}", listener.local_addr().unwrap());
+        registered(&keys).await;
+        let dan = new_card();
+        let mut log = keys.ring.create_events(space, 1).unwrap();
+        take(&keys.ring, &mut keys.store.lock().unwrap(), space, &log);
+        let add = keys.ring.add_events(space, &dan, 2).unwrap();
+        take(&keys.ring, &mut keys.store.lock().unwrap(), space, &add);
+        log.extend(add);
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+        let other = StoreKeyring::open(&mut store, account).unwrap();
+        take(&other, &mut store, space, &log);
+        for _ in 0..2 {
+            let next = other.invite_events(space, &new_card(), 2, false).unwrap();
+            take(&other, &mut store, space, &next);
+            log.extend(next);
+        }
+        {
+            let remove = keys.ring.remove_events(space, dan.identity()).unwrap();
+            let mut store = keys.store.lock().unwrap();
+            take(&keys.ring, &mut store, space, &remove);
+            keys.ring.restore(&mut store).unwrap();
+            take(&keys.ring, &mut store, space, &log);
+            keys.ring.caught_up(&mut store, space).unwrap();
+        }
+        let logs = Arc::new(Mutex::new(KeyLogs::default()));
+        logs.lock().unwrap().logs.insert(space, log);
+        key_server(listener, logs.clone());
+        keys.post(space, keys.ring.remove_events(space, dan.identity()).unwrap()).await.unwrap();
+        assert_eq!(keys.ring.key_cursor(space), Some(Seq(0)));
+        assert!(keys.ring.epoch(space, 0).is_some() && keys.ring.epoch(space, 1).is_none());
+        (Arc::new(keys), logs)
+    }
+
+    #[cfg(feature = "mls")]
+    fn new_card() -> teisync_crypto::delivery::AccountCard {
+        teisync_crypto::delivery::AccountCard::new(&AccountKeys::generate().unwrap()).unwrap()
+    }
+
+    /// The sync connection of `keys`: brings what `logs` has of `space`, one event after the other, and says when that was
+    /// all.
+    #[cfg(feature = "mls")]
+    async fn sync_slowly(keys: &Keys, logs: &Mutex<KeyLogs>, space: SpaceId) {
+        let ring = crate::Ring {
+            inner: keys.ring.clone(),
+            changed: keys.changed.clone(),
+            received: keys.received.clone(),
+            unregistered: Mutex::new(None),
+        };
+        loop {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let at = ring.key_cursor(space).unwrap().0;
+            let next = logs.lock().unwrap().logs[&space].get(usize::try_from(at).unwrap()).cloned();
+            match next {
+                Some(e) => drop(ring.receive(&mut keys.store.lock().unwrap(), space, Seq(at + 1), &e).unwrap()),
+                None => drop(ring.caught_up(&mut keys.store.lock().unwrap(), space).unwrap()),
+            }
+        }
+    }
+
+    /// Who is added while this device reads the space's log again gets the key of every epoch, as someone added before or
+    /// after does. So does who is invited with the history, by the app or for an invite code.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_member_added_while_the_log_is_read_again_gets_every_key() {
+        let space = SpaceId::new_v7(1);
+        for how in ["writer", "reader", "invited"] {
+            let (keys, logs) = reading_again(space).await;
+            let newcomer = Arc::new(AccountKeys::generate().unwrap());
+            let card = teisync_crypto::delivery::AccountCard::new(&newcomer).unwrap();
+            let add = keys.change(space, || {
+                Ok(match how {
+                    "writer" => keys.ring.add_events(space, &card, 2)?,
+                    "reader" => keys.ring.add_events(space, &card, 3)?,
+                    _ => keys.ring.invite_events(space, &card, 2, true)?,
+                })
+            });
+            let started = std::time::Instant::now();
+            tokio::select! {
+                added = add => added.unwrap(),
+                () = sync_slowly(&keys, &logs, space) => unreachable!(),
+            }
+            assert!(started.elapsed() < CATCH_UP / 2, "{how}: it goes on once the log is read");
+            let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+            let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+            let ring = StoreKeyring::open(&mut store, newcomer).unwrap();
+            take(&ring, &mut store, space, &logs.lock().unwrap().logs[&space]);
+            let newest = ring.log(space).unwrap().epoch();
+            assert_eq!(newest, 3);
+            for epoch in 0..=newest {
+                let has = ring.epoch(space, epoch).map(|k| *k.secret().expose());
+                assert!(has.is_some(), "{how}: epoch {epoch}");
+                assert_eq!(has, keys.ring.epoch(space, epoch).map(|k| *k.secret().expose()), "{how}: epoch {epoch}");
+            }
+        }
+    }
+
+    /// Someone claimed a code that offers the history while this device waits for the newest key: the claim is kept, and they
+    /// are invited once the key is here.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_claim_waits_for_the_newest_key() {
+        use teisync_crypto::delivery::KeyPayload;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let account = Arc::new(AccountKeys::generate().unwrap());
+        let (keys, _) = offline_keys_of(account.clone());
+        let mut keys = Arc::into_inner(keys).unwrap();
+        keys.url = format!("http://{}", listener.local_addr().unwrap());
+        registered(&keys).await;
+        let space = SpaceId::new_v7(1);
+        let mut log = keys.ring.create_events(space, 1).unwrap();
+        take(&keys.ring, &mut keys.store.lock().unwrap(), space, &log);
+        let code = keys.ring.new_invite(space, 2, true).unwrap();
+        let bob = new_card();
+        let card = bob.to_bytes().unwrap();
+        let mac = code.code.key().mac(&code.id, &card);
+        let (id, offer, escrow, epoch) = (code.id, code.offer.clone(), code.escrow.clone(), code.epoch);
+        let claim = teisync_crypto::invite::InviteClaim { id, offer, escrow, epoch, card, mac };
+        let schema = Arc::new(Schema::from_toml("version = 1").unwrap());
+        let mut store = Store::open_in_memory(schema, Arc::new(SystemClock)).unwrap();
+        let other = StoreKeyring::open(&mut store, account).unwrap();
+        take(&other, &mut store, space, &log);
+        let mut next = vec![claim.to_bytes().unwrap()];
+        take(&other, &mut store, space, &next);
+        next.extend(other.invite_events(space, &new_card(), 2, false).unwrap());
+        let entry = |e: &Vec<u8>| matches!(KeyPayload::from_bytes(e), Ok(KeyPayload::Member(_)));
+        let entries = next.iter().rposition(entry).unwrap() + 1;
+        log.extend(next.iter().cloned());
+        let logs = Arc::new(Mutex::new(KeyLogs::default()));
+        logs.lock().unwrap().logs.insert(space, log);
+        key_server(listener, logs);
+        let invited = || keys.ring.log(space).unwrap().invitation(&bob.identity()).is_some();
+        take(&keys.ring, &mut keys.store.lock().unwrap(), space, &next[..entries]);
+        keys.announce().await.unwrap();
+        assert!(keys.ring.claims().len() == 1 && !invited());
+        take(&keys.ring, &mut keys.store.lock().unwrap(), space, &next[entries..]);
+        keys.announce().await.unwrap();
+        assert!(keys.ring.claims().is_empty() && invited());
+    }
+
+    /// When the log doesn't come (the device is offline, say), nothing is posted, and the app hears to try again later.
+    #[cfg(feature = "mls")]
+    #[tokio::test]
+    async fn a_member_isnt_added_while_the_log_doesnt_come() {
+        let space = SpaceId::new_v7(1);
+        let (keys, logs) = reading_again(space).await;
+        let held = || logs.lock().unwrap().logs[&space].len();
+        let before = held();
+        let started = std::time::Instant::now();
+        let card = new_card();
+        let added = keys.change(space, || Ok(keys.ring.add_events(space, &card, 2)?)).await.unwrap_err();
+        let waited = started.elapsed();
+        assert!(matches!(added, Error::Keys(KeysError::StillReading)), "{added:?}");
+        assert_eq!(added.kind(), ErrorKind::Retry);
+        assert!(waited >= CATCH_UP && waited < CATCH_UP + Duration::from_secs(5), "{waited:?}");
+        assert_eq!(held(), before);
+        // Someone is removed all the same: that hands out no older key.
+        let who = keys.ring.log(space).unwrap().invited().next().unwrap().0;
+        keys.post(space, keys.ring.remove_events(space, who).unwrap()).await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_change_gives_the_conflict_back_when_the_log_never_catches_up() {
         let (keys, _) = offline_keys();
         let tries = AtomicU64::new(0);
         let start = tokio::time::Instant::now();
-        let r = keys
+        let r: Result<(), Error> = keys
             .caught_up(|| async {
                 tries.fetch_add(1, Ordering::Relaxed);
                 Err(conflict())
@@ -3334,7 +3514,7 @@ mod tests {
 
         // Other failures come back at once, unretried.
         let tries = AtomicU64::new(0);
-        let r = keys
+        let r: Result<(), Error> = keys
             .caught_up(|| async {
                 tries.fetch_add(1, Ordering::Relaxed);
                 Err(Error::Server { status: 403, message: "not an admin".into(), kind: None, retry_after_ms: None })
@@ -3345,7 +3525,7 @@ mod tests {
 
         // A log that keeps moving under it: at most CATCH_UP_TRIES tries.
         let tries = AtomicU64::new(0);
-        let r = keys
+        let r: Result<(), Error> = keys
             .caught_up(|| async {
                 tries.fetch_add(1, Ordering::Relaxed);
                 keys.received.send_modify(|n| *n += 1);
